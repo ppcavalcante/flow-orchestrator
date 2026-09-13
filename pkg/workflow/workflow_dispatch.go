@@ -191,6 +191,31 @@ func RunSpecificForHost(ctx context.Context, store *SQLiteStore, reg *Registry, 
 	return runNext(ctx, store, reg, ownerID, host, workflowID, defaultMaxAttempts)
 }
 
+// RunSpecific claims + drives the SPECIFICALLY REQUESTED GENERIC (unbound) run `workflowID`, and nothing else —
+// the generic counterpart of RunSpecificForHost, completing the drive matrix (generic/host × oldest/specific).
+// It drives ONLY an unbound row (owner_host IS NULL) with that id through the SAME atomic, capped, fenced
+// dispatch lifecycle, and returns ran=false (ErrNoWork's outcome) with NO fallback to other work when the
+// requested run is absent, terminal, HOST-BOUND (use RunSpecificForHost for those), claimed-live elsewhere,
+// over a shared cap, or of a type this worker has not registered. `workflowID` must be non-empty.
+//
+// This lets an authorization-aware worker drive exactly the pending generic rows it admitted (e.g. after
+// comparing a frozen per-run policy in the row's input against the graph it can build) and leave the rest
+// pending+untouched for another worker — WITHOUT the RunNext-claims-oldest-then-MarkForRetry churn that would
+// bump `attempts` on correctly-held work and busy-loop. Every fired schedule is a generic row, so this is also
+// the intended way to selectively drive scheduled runs.
+func RunSpecific(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, workflowID string) (ran bool, err error) {
+	if store == nil {
+		return false, fmt.Errorf("%w: RunSpecific requires a non-nil store", ErrValidation)
+	}
+	if reg == nil {
+		return false, fmt.Errorf("%w: RunSpecific requires a non-nil registry", ErrValidation)
+	}
+	if workflowID == "" {
+		return false, fmt.Errorf("%w: RunSpecific requires a non-empty workflowID", ErrValidation)
+	}
+	return runNext(ctx, store, reg, ownerID, "", workflowID, defaultMaxAttempts)
+}
+
 // runNext is RunNext's body with an explicit maxAttempts retry budget (DF-4). Internal so RunNext's public
 // signature stays frozen while the Pool injects its own budget. host=="" is a generic claim; host!="" scopes
 // the claim to a designated host; wantID!="" narrows it to a specific requested run (§14.B2) — the ONLY

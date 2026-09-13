@@ -271,6 +271,22 @@ func (s *SQLiteStore) ClaimSpecificForHost(ownerID, host, workflowID string) (Wo
 	return s.claimNext(ownerID, host, workflowID, nil)
 }
 
+// ClaimSpecific claims the SPECIFICALLY REQUESTED GENERIC (unbound) run `workflowID` through the same atomic,
+// capped, fenced claim as ClaimNext — and NOTHING ELSE. It is the generic counterpart of ClaimSpecificForHost:
+// the `owner_host IS NULL` predicate (host=="") means only an UNBOUND row is claimable, and the `workflow_id`
+// predicate narrows the scan to that single row, so an unavailable requested run fails CLOSED with ErrNoWork
+// (never a fallback to other work) when it is: absent, terminal, HOST-BOUND (use ClaimSpecificForHost for those),
+// claimed-live under another owner, or currently over a shared cap. Reclaim of a lapsed generic row is supported.
+// `workflowID` must be non-empty. This completes the claim matrix (generic/host × oldest/specific); it lets a
+// worker drive exactly the pending generic rows it admitted (e.g. by a frozen per-run policy) and leave the rest
+// pending+untouched, without the RunNext-oldest-then-MarkForRetry churn that inflates `attempts`.
+func (s *SQLiteStore) ClaimSpecific(ownerID, workflowID string) (WorkItem, error) {
+	if err := validateWorkflowID(workflowID); err != nil {
+		return WorkItem{}, err
+	}
+	return s.claimNext(ownerID, "", workflowID, nil)
+}
+
 // claimNext is the shared claim body. host=="" is a GENERIC claim (owner_host IS NULL — every pre-B2 row, so
 // byte-behavior-unchanged); host!="" is a HOST-SCOPED claim (owner_host = host). wantID!="" narrows the scan to
 // the single requested row (workflow_id = wantID), so an unavailable/at-cap/terminal/other-host requested row
