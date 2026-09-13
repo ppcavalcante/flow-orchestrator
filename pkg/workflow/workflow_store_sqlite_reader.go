@@ -59,7 +59,7 @@ func OpenSQLiteReader(path string) (*SQLiteReader, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if err := validateSQLiteReaderSchema(db); err != nil {
-		db.Close() //nolint:errcheck // preserve the schema/open failure
+		db.Close() //nolint:errcheck,gosec // preserve the schema/open failure
 		return nil, err
 	}
 	return &SQLiteReader{store: &SQLiteStore{db: db, dur: sqliteDurability{mp: true}}}, nil

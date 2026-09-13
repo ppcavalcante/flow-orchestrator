@@ -20,7 +20,7 @@ func TestSQLiteReader_ClosedWALFidelityAndClose(t *testing.T) {
 	path := filepath.Join(dir, "state.db")
 	writer, err := NewSQLiteStore(path, WithMultiProcess())
 	require.NoError(t, err)
-	t.Cleanup(func() { writer.Close() })
+	t.Cleanup(func() { _ = writer.Close() }) //nolint:errcheck // test cleanup
 	fixture := fullFixture(t)
 	require.NoError(t, writer.Save(fixture))
 	queued, err := writer.Enqueue(fixture.GetWorkflowID(), "triage", nil)
@@ -53,7 +53,7 @@ func TestSQLiteReader_ClosedWALFidelityAndClose(t *testing.T) {
 
 	reader, err := OpenSQLiteReader(path)
 	require.NoError(t, err)
-	t.Cleanup(func() { reader.Close() })
+	t.Cleanup(func() { _ = reader.Close() }) //nolint:errcheck // test cleanup
 	ids, err := reader.ListWorkflows()
 	require.NoError(t, err)
 	require.Equal(t, []string{fixture.GetWorkflowID()}, ids)
@@ -137,7 +137,7 @@ func TestSQLiteReader_LoadErrorsReleaseSnapshot(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	writer, err := NewSQLiteStore(path)
 	require.NoError(t, err)
-	t.Cleanup(func() { writer.Close() })
+	t.Cleanup(func() { _ = writer.Close() }) //nolint:errcheck // test cleanup
 	require.NoError(t, writer.Save(NewWorkflowData("valid")))
 	bad := NewWorkflowData("bad")
 	bad.SetNodeStatus("node", Completed)
@@ -146,7 +146,7 @@ func TestSQLiteReader_LoadErrorsReleaseSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	reader, err := OpenSQLiteReader(path)
 	require.NoError(t, err)
-	t.Cleanup(func() { reader.Close() })
+	t.Cleanup(func() { _ = reader.Close() }) //nolint:errcheck // test cleanup
 	_, err = reader.Load("")
 	require.ErrorIs(t, err, ErrValidation)
 	_, err = reader.Load("missing")
@@ -204,13 +204,13 @@ func TestSQLiteReader_CrossProcessCommittedSnapshots(t *testing.T) {
 	require.NoError(t, err)
 	cmd.Stderr = os.Stderr
 	require.NoError(t, cmd.Start())
-	t.Cleanup(func() { cancel(); input.Close(); cmd.Wait() })
+	t.Cleanup(func() { cancel(); _ = input.Close(); _ = cmd.Wait() }) //nolint:errcheck // test cleanup
 	scanner := bufio.NewScanner(output)
 	require.True(t, scanner.Scan())
 	require.Equal(t, "ready", scanner.Text())
 	reader, err := OpenSQLiteReader(path)
 	require.NoError(t, err)
-	t.Cleanup(func() { reader.Close() })
+	t.Cleanup(func() { _ = reader.Close() }) //nolint:errcheck // test cleanup
 	_, err = fmt.Fprintln(input, "churn")
 	require.NoError(t, err)
 	for range 120 {
@@ -289,7 +289,7 @@ func TestSQLiteReader_ProcessFixture(t *testing.T) {
 	}
 	writer, err := NewSQLiteStore(path, WithMultiProcess())
 	require.NoError(t, err)
-	defer writer.Close()
+	defer func() { _ = writer.Close() }() //nolint:errcheck // test cleanup
 	fmt.Println("ready")
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
