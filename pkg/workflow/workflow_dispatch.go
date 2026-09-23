@@ -317,6 +317,12 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go cancelWatcher(runCtx, cancel, done, store, item.WorkflowID)
+	// LEASE HEARTBEAT (2026-09-23 defect D2): leases otherwise renew only on a checkpoint, so ONE node running
+	// longer than the TTL let its lease lapse and a second worker reclaim + re-run it while this one still ran
+	// (fencing blocks the stale checkpoint, not the duplicate external call). Renew for as long as Execute runs;
+	// on ErrFencedOut ownership is already lost, so cancel the drive (it stops at the next level barrier). The
+	// heartbeat exits with Execute, so a PARKED row's lease still lapses to be reclaimed (unchanged).
+	go leaseHeartbeat(runCtx, cancel, done, store, item.WorkflowID, item.Token)
 
 	// M19 ph95 (F-P94-04): a queue child runs in THIS worker — a separate drive from its parent, so the
 	// parent's Registry + drive-stack ctx did NOT cross the dispatch. Thread both back: w.registry=reg so a
@@ -586,4 +592,35 @@ func seedInput(data *WorkflowData, input []byte) error {
 		data.Set(k, v)
 	}
 	return nil
+}
+
+// leaseHeartbeatIntervalForTest overrides the lease heartbeat period (0 = leaseTTL/3). Tests only.
+var leaseHeartbeatIntervalForTest time.Duration
+
+// leaseHeartbeat renews workflowID's lease under token every leaseTTL/3 until `done` closes or runCtx ends.
+// ErrFencedOut (a re-claim superseded us) cancels the drive; any other renew error (e.g. ErrBusy) is transient
+// and retried on the next tick while the lease is still live.
+func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, token FencingToken) {
+	interval := leaseHeartbeatIntervalForTest
+	if interval <= 0 {
+		interval = store.leaseTTL / 3
+	}
+	if interval <= 0 || token == 0 {
+		return // no lease to keep (non-claimed drive)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-runCtx.Done():
+			return
+		case <-ticker.C:
+			if err := store.Renew(workflowID, token); errors.Is(err, ErrFencedOut) {
+				cancel() // lost ownership → stop driving; the successor owns the row.
+				return
+			}
+		}
+	}
 }

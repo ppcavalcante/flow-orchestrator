@@ -424,9 +424,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// parent's failure-wake) behind a saturated cap. So a cancel-set candidate is NEVER cap-gated — it flows
 		// straight to claimLocked + the cancel-terminalize path. (A cancel-set row that is NOT a reclaim target
 		// is handled by its live owner's disposition gate, never reaching here.)
-		occupiesNewSlot := (state == wqPending || (state == wqClaimed && parkedCol.Valid)) && !cancelReqCol.Valid
+		// D1 (2026-09-23): a HOST-SCOPED reclaim of a claimed row is a LAPSED host-bound row (a live one never
+		// matches the reclaim scan). Such a row stopped holding a slot when it lapsed (see claimWouldExceedCap),
+		// so re-driving it must re-acquire one — never an over-cap reclaim.
+		occupiesNewSlot := (state == wqPending || (state == wqClaimed && (parkedCol.Valid || host != ""))) && !cancelReqCol.Valid
 		if occupiesNewSlot && !s.caps.isUnbounded() {
-			overCap, capErr := s.claimWouldExceedCap(ctx, tx, typ, wf)
+			overCap, capErr := s.claimWouldExceedCap(ctx, tx, typ, wf, reclaimNow)
 			if capErr != nil {
 				return WorkItem{}, capErr
 			}
@@ -558,12 +561,18 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 // (type="") is governed by the global cap only (capForType returns capped=false for ""). Returns true iff
 // EITHER gate is at/over its limit. When neither gate applies (this type + global both uncapped) it returns
 // false without querying (the isUnbounded fast-path already short-circuits the common case at the call site).
-func (s *SQLiteStore) claimWouldExceedCap(ctx context.Context, tx *sql.Tx, typ, wf string) (overCap bool, err error) {
+// D1 (2026-09-23): a LAPSED HOST-BOUND claimed row is NOT a running slot. Only its own host may reclaim it,
+// so while that host is dead nobody can resume it — counting it would let a dead host squat a shared slot
+// forever and starve every other worker. (A lapsed GENERIC row stays counted: any worker reclaims it promptly,
+// slot-neutrally.) The lease heartbeat keeps a LIVE drive's lease fresh, so lapse ≈ owner death. When the host
+// returns, its reclaim re-acquires a slot through this same gate (occupiesNewSlot), never bypassing the cap.
+func (s *SQLiteStore) claimWouldExceedCap(ctx context.Context, tx *sql.Tx, typ, wf string, now int64) (overCap bool, err error) {
 	if limit, capped := s.caps.capForType(typ); capped {
 		var running int
 		if qerr := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM work_queue WHERE state='claimed' AND parked IS NULL AND type=? AND workflow_id<>?`,
-			typ, wf).Scan(&running); qerr != nil {
+			`SELECT COUNT(*) FROM work_queue WHERE state='claimed' AND parked IS NULL AND type=? AND workflow_id<>?
+				 AND NOT (owner_host IS NOT NULL AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?))`,
+			typ, wf, now).Scan(&running); qerr != nil {
 			return false, classifyTxErr("claimnext cap count (type)", qerr)
 		}
 		if running >= limit {
@@ -573,8 +582,9 @@ func (s *SQLiteStore) claimWouldExceedCap(ctx context.Context, tx *sql.Tx, typ, 
 	if limit, capped := s.caps.globalCap(); capped {
 		var running int
 		if qerr := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM work_queue WHERE state='claimed' AND parked IS NULL AND workflow_id<>?`,
-			wf).Scan(&running); qerr != nil {
+			`SELECT COUNT(*) FROM work_queue WHERE state='claimed' AND parked IS NULL AND workflow_id<>?
+				 AND NOT (owner_host IS NOT NULL AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?))`,
+			wf, now).Scan(&running); qerr != nil {
 			return false, classifyTxErr("claimnext cap count (global)", qerr)
 		}
 		if running >= limit {

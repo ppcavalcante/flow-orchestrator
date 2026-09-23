@@ -69,6 +69,18 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   §15.R1 — requested by a downstream consumer.)
 
 **Fixed:**
+- **A long-running node no longer loses its lease mid-flight.** Leases were renewed only on a checkpoint, so a
+  single node running longer than the lease TTL (default 30s — e.g. an AI-judge call) let a second worker reclaim
+  and re-run it while the first was still running; fencing rejected the stale checkpoint but not the duplicate
+  external call. `RunNext`/`Pool` drives now run a lease heartbeat (every TTL/3) for as long as `Execute` runs,
+  and a drive whose renew is fenced out (it lost ownership) cancels itself. A parked row's lease still lapses so
+  it is reclaimed as before.
+- **A dead host's host-bound run no longer holds a shared cap slot forever.** Only the owning host may reclaim a
+  host-bound row, yet the cap count still treated its lapsed claim as a running slot — with `Caps{Global: 1}` a
+  dead delivery host silently starved every other worker. A lapsed host-bound claim no longer counts toward
+  per-type/global caps; when its host returns, the reclaim re-acquires a slot through the normal cap gate
+  (backpressure, never an over-cap reclaim). Generic lapsed rows are unchanged (still counted, reclaimed by any
+  worker).
 - A queued sub-workflow child that failed **construction** (unregistered type, factory error, bad seed)
   *before running* stranded its parent parked forever: the worker terminalized the child but never
   delivered the completion trigger, and even a manual re-drive re-parked because the parked-await consulted
