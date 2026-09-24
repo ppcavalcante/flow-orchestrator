@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Every specific-run refusal now has a typed reason, not just a cap refusal.** When `RunSpecific`/
+  `ClaimSpecific`/`RunSpecificForHost`/`ClaimSpecificForHost` cannot claim the requested run for a non-cap reason,
+  they return a `*RunRefusedError` (with the run's type, state, host binding and — when claimed — the live owner)
+  that `errors.Is`-matches one of `ErrRunNotFound` (also matches `ErrNotFound`), `ErrRunTerminal`,
+  `ErrRunBoundElsewhere`, `ErrRunClaimed` or `ErrRunTypeNotRegistered`. **Behavior change for these specific-run
+  APIs:** they previously returned `ran=false, err=nil` for all of these. `RunNext`/`ClaimNext`/`Pool` are unchanged.
+- **`StuckItem.CapBlocked`**: `StuckWork` marks a stuck *pending* row whose per-type or global cap is full right
+  now, so the any-row drive (`RunNext`/`Pool`, which keeps `ran=false, nil`) can be diagnosed too. Purely additive:
+  no new rows, no `Reason` changes.
+- **Undo records — `RecordUndo` / `UndoRecord` / `UndoKey`** (Enhancement 1 as a convention): a forward action
+  records the undo for its own effect when it applies it, under a node-scoped key (`undo:<node>`) that rides the
+  same node-completion checkpoint; that node's compensation reads exactly that record. Bytes are opaque to the
+  engine and stored base64-encoded so they survive every store byte-for-byte. A convention, not enforcement.
 - **A specific run refused by a concurrency cap now says why.** `RunSpecific`/`ClaimSpecific` and
   `RunSpecificForHost`/`ClaimSpecificForHost` return a typed `*CapacityError` (`errors.Is(err, ErrAtCapacity)`)
   when the requested run is admissible except for a cap — naming the refused run, the full cap's scope

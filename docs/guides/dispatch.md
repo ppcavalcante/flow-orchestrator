@@ -388,7 +388,9 @@ paths and timeout — rather than being picked up by any generic worker. Bind a 
   over a shared cap. A run refused **only by a cap** returns a typed `*CapacityError`
   (`errors.Is(err, ErrAtCapacity)`) naming the cap scope, limit and the runs holding the slots, so a
   cap-blocked run is diagnosable instead of a silent `ran=false`; it stays pending (backpressure). `RunNext`/
-  `Pool` keep `ran=false, nil` when everything admissible is cap-blocked. `ClaimSpecificForHost` is the
+  `Pool` keep `ran=false, nil` when everything admissible is cap-blocked. Every other specific-run refusal returns a typed
+  `*RunRefusedError` (`ErrRunNotFound`, `ErrRunTerminal`, `ErrRunBoundElsewhere`, `ErrRunClaimed`,
+  `ErrRunTypeNotRegistered`); for the any-row drive, `StuckWork` marks cap-held rows with `CapBlocked`. `ClaimSpecificForHost` is the
   claim-only primitive (and `RunSpecific`/`ClaimSpecific` the generic-row equivalents).
 - Host-bound runs use the engine's normal **shared caps**, token-bound execution/checkpoints,
   cancellation, bounded retries and durable recovery — no cap bypass, stale-owner writes fenced.

@@ -89,7 +89,8 @@ func TestCapacityReason_OtherRefusalsAndRunNextUnchanged(t *testing.T) {
 	reg := recordingReg(t, &executed)
 
 	ran, err := RunSpecific(context.Background(), s, reg, "w", "ghost")
-	require.NoError(t, err, "an absent run is still a plain ran=false (not a capacity reason)")
+	require.ErrorIs(t, err, ErrRunNotFound, "an absent run gets its own reason, not a capacity reason")
+	require.NotErrorIs(t, err, ErrAtCapacity)
 	require.False(t, ran)
 
 	_, err = s.Enqueue("occupant", "job", nil)

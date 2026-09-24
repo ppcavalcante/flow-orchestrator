@@ -378,6 +378,21 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
+			// A SPECIFIC request that came back empty for a non-cap reason names it (absent / terminal / bound
+			// elsewhere / live owner / unregistered type). Read INSIDE the txn, BEFORE any commit below. Cold path;
+			// the any-row scan (wantID=="") is unchanged.
+			var refusal error
+			if capRefusal != nil {
+				refusal = capRefusal
+			} else if wantID != "" {
+				re, known, rErr := s.specificRefusal(ctx, tx, wantID, host, typeFilter, reclaimNow)
+				if rErr != nil {
+					return WorkItem{}, rErr
+				}
+				if known {
+					refusal = re
+				}
+			}
 			// No runnable item. BUT if this txn terminalized any cancel-set reclaim rows (BLOCKER-2), we
 			// MUST COMMIT so those `cancelled` flips persist — otherwise the defer-rollback discards them and
 			// the crashed-while-cancel-pending row strands in `claimed` limbo (the exact bug the resolution
@@ -388,8 +403,8 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 				}
 				committed = true
 			}
-			if capRefusal != nil {
-				return WorkItem{}, capRefusal // a specific run refused by the cap: a typed reason, not a silent ErrNoWork.
+			if refusal != nil {
+				return WorkItem{}, refusal // a typed reason, not a silent ErrNoWork.
 			}
 			return WorkItem{}, ErrNoWork // empty / no-match / whole claimable set contended away (cancelled rows cleaned up).
 		case scanErr != nil:

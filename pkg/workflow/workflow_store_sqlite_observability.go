@@ -56,6 +56,10 @@ type StuckItem struct {
 	Attempts   int
 	EnqueuedAt int64
 	Reason     StuckReason
+	// CapBlocked (added 2026-09-24) is true for a stuck PENDING row whose per-type or global concurrency cap is
+	// full right now — i.e. the cap, not a missing worker, is what holds it back. Additive: it adds no rows and
+	// changes no Reason. Evaluated by a second read after the stuck scan (not mutually atomic with it).
+	CapBlocked bool
 }
 
 // NodeStatusCount is a per-status node tally for one workflow's journal (OBS-RM-04).
@@ -246,7 +250,47 @@ func (s *SQLiteStore) StuckWork(olderThan int64, registeredTypes []string) ([]St
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("%w: stuck rows: %w", ErrCorruptData, err)
 	}
+	if err := s.markCapBlockedLocked(ctx, out, now); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// markCapBlockedLocked sets CapBlocked on stuck pending items whose cap is currently full, counting running
+// slots with the cap gate's exact predicate. No-op when the store is uncapped. Caller holds s.mu.
+func (s *SQLiteStore) markCapBlockedLocked(ctx context.Context, items []StuckItem, now int64) error {
+	if s.caps.isUnbounded() || len(items) == 0 {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT type, COUNT(*) FROM work_queue
+		WHERE state='claimed' AND parked IS NULL
+		  AND NOT (owner_host IS NOT NULL AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?))
+		GROUP BY type`, now)
+	if err != nil {
+		return fmt.Errorf("%w: stuck cap usage: %w", ErrIO, err)
+	}
+	defer rows.Close() //nolint:errcheck // read-only
+	perType, total := map[string]int{}, 0
+	for rows.Next() {
+		var t string
+		var n int
+		if err := rows.Scan(&t, &n); err != nil {
+			return fmt.Errorf("%w: scan cap usage: %w", ErrCorruptData, err)
+		}
+		perType[t], total = n, total+n
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("%w: cap usage rows: %w", ErrCorruptData, err)
+	}
+	gLimit, gCapped := s.caps.globalCap()
+	for i := range items {
+		if items[i].State != wqPending {
+			continue
+		}
+		l, capped := s.caps.capForType(items[i].Type)
+		items[i].CapBlocked = (capped && perType[items[i].Type] >= l) || (gCapped && total >= gLimit)
+	}
+	return nil
 }
 
 func containsType(set map[string]struct{}, t string) bool {
