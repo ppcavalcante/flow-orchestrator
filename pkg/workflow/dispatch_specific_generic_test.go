@@ -102,7 +102,7 @@ func TestRunSpecific_FailsClosed(t *testing.T) {
 		_, err = s.Enqueue("req", "job", nil)
 		require.NoError(t, err)
 		ran, rerr := RunSpecific(context.Background(), s, reg, "w", "req")
-		require.NoError(t, rerr)
+		require.ErrorIs(t, rerr, ErrAtCapacity, "a cap refusal names its reason (typed), never a silent ran=false")
 		require.False(t, ran, "a requested run over the shared cap is backpressured, not bypassed")
 		require.Empty(t, executed)
 		require.Equal(t, wqPending, wqState(t, s, "req"))

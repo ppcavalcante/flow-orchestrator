@@ -175,6 +175,8 @@ func RunNextForHost(ctx context.Context, store *SQLiteStore, reg *Registry, owne
 // dispatch lifecycle, and returns ran=false (ErrNoWork's outcome) with NO fallback to other work when the
 // requested run is absent, terminal, not bound to `host`, claimed-live elsewhere, over a shared cap, or of a
 // type this worker has not registered. `host` and `workflowID` must be non-empty.
+// A run refused ONLY by a cap instead returns a typed *CapacityError (errors.Is ErrAtCapacity)
+// naming the cap scope, limit and the runs holding the slots — backpressure, the run stays pending.
 func RunSpecificForHost(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, workflowID string) (ran bool, err error) {
 	if store == nil {
 		return false, fmt.Errorf("%w: RunSpecificForHost requires a non-nil store", ErrValidation)
@@ -197,6 +199,8 @@ func RunSpecificForHost(ctx context.Context, store *SQLiteStore, reg *Registry, 
 // dispatch lifecycle, and returns ran=false (ErrNoWork's outcome) with NO fallback to other work when the
 // requested run is absent, terminal, HOST-BOUND (use RunSpecificForHost for those), claimed-live elsewhere,
 // over a shared cap, or of a type this worker has not registered. `workflowID` must be non-empty.
+// A run refused ONLY by a cap instead returns a typed *CapacityError (errors.Is ErrAtCapacity)
+// naming the cap scope, limit and the runs holding the slots — backpressure, the run stays pending.
 //
 // This lets an authorization-aware worker drive exactly the pending generic rows it admitted (e.g. after
 // comparing a frozen per-run policy in the row's input against the graph it can build) and leave the rest

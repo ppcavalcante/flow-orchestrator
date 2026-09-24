@@ -385,7 +385,11 @@ paths and timeout — rather than being picked up by any generic worker. Bind a 
   (host-scoped FIFO); `RunSpecificForHost(ctx, store, reg, ownerID, host, workflowID)` drives one
   **specifically requested** run and nothing else — it **fails closed** (`ran=false`, no fallback to
   other work) when the requested run is absent, terminal, bound to a different host, claimed-live, or
-  over a shared cap. `ClaimSpecificForHost` is the claim-only primitive.
+  over a shared cap. A run refused **only by a cap** returns a typed `*CapacityError`
+  (`errors.Is(err, ErrAtCapacity)`) naming the cap scope, limit and the runs holding the slots, so a
+  cap-blocked run is diagnosable instead of a silent `ran=false`; it stays pending (backpressure). `RunNext`/
+  `Pool` keep `ran=false, nil` when everything admissible is cap-blocked. `ClaimSpecificForHost` is the
+  claim-only primitive (and `RunSpecific`/`ClaimSpecific` the generic-row equivalents).
 - Host-bound runs use the engine's normal **shared caps**, token-bound execution/checkpoints,
   cancellation, bounded retries and durable recovery — no cap bypass, stale-owner writes fenced.
 

@@ -260,7 +260,8 @@ func (s *SQLiteStore) ClaimNextForHost(ownerID, host string, typeFilter ...strin
 // (bound elsewhere or generic), claimed-live under another owner, or currently over a shared cap. It validates
 // the requested row's durable host binding by construction — the `owner_host = host` predicate means a row
 // bound to a different host (or unbound) simply is not claimable here. Reclaim of a lapsed host-bound row is
-// supported (host-scoped, like ClaimNextForHost). `host` and `workflowID` must be non-empty.
+// supported (host-scoped, like ClaimNextForHost). `host` and `workflowID` must be non-empty. The one exception to
+// ErrNoWork: a run refused ONLY by a cap returns a typed *CapacityError (errors.Is ErrAtCapacity) naming why.
 func (s *SQLiteStore) ClaimSpecificForHost(ownerID, host, workflowID string) (WorkItem, error) {
 	if host == "" {
 		return WorkItem{}, fmt.Errorf("%w: ClaimSpecificForHost requires a non-empty host", ErrValidation)
@@ -277,7 +278,8 @@ func (s *SQLiteStore) ClaimSpecificForHost(ownerID, host, workflowID string) (Wo
 // predicate narrows the scan to that single row, so an unavailable requested run fails CLOSED with ErrNoWork
 // (never a fallback to other work) when it is: absent, terminal, HOST-BOUND (use ClaimSpecificForHost for those),
 // claimed-live under another owner, or currently over a shared cap. Reclaim of a lapsed generic row is supported.
-// `workflowID` must be non-empty. This completes the claim matrix (generic/host × oldest/specific); it lets a
+// `workflowID` must be non-empty. (A run refused ONLY by a cap returns a typed *CapacityError, errors.Is
+// ErrAtCapacity, instead of ErrNoWork.) This completes the claim matrix (generic/host × oldest/specific); it lets a
 // worker drive exactly the pending generic rows it admitted (e.g. by a frozen per-run policy) and leave the rest
 // pending+untouched, without the RunNext-oldest-then-MarkForRetry churn that inflates `attempts`.
 func (s *SQLiteStore) ClaimSpecific(ownerID, workflowID string) (WorkItem, error) {
@@ -350,7 +352,8 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	// FakeClock test advances THIS clock to lapse a lease deterministically, and the scan must see it.
 	reclaimNow := s.nowNanos()
 	var tried []string
-	cancelledAny := false // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
+	var capRefusal *CapacityError // set only when a SPECIFIC requested run (wantID) is refused by a cap
+	cancelledAny := false         // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
 	for {
 		excludeClause, excludeArgs := buildNotInFilter(tried)
 		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested FROM work_queue
@@ -384,6 +387,9 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 					return WorkItem{}, classifyTxErr("claimnext cancel-commit", cErr)
 				}
 				committed = true
+			}
+			if capRefusal != nil {
+				return WorkItem{}, capRefusal // a specific run refused by the cap: a typed reason, not a silent ErrNoWork.
 			}
 			return WorkItem{}, ErrNoWork // empty / no-match / whole claimable set contended away (cancelled rows cleaned up).
 		case scanErr != nil:
@@ -434,6 +440,16 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 				return WorkItem{}, capErr
 			}
 			if overCap {
+				if wantID != "" && wf == wantID && capRefusal == nil {
+					// The SPECIFIC requested run is admissible except for the cap: name why (cold path).
+					ce, blocked, rErr := s.capacityRefusal(ctx, tx, typ, wf, reclaimNow)
+					if rErr != nil {
+						return WorkItem{}, rErr
+					}
+					if blocked {
+						capRefusal = ce
+					}
+				}
 				tried = append(tried, wf) // at cap → skip (backpressure); re-scan the rest in-txn for a runnable item.
 				continue
 			}

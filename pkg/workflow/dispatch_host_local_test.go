@@ -308,7 +308,7 @@ func TestB2Security_SpecificRun_FailsClosed(t *testing.T) {
 		_, err = s.EnqueueForHost("req", "job", nil, "host-A")
 		require.NoError(t, err)
 		ran, err := RunSpecificForHost(context.Background(), s, reg, "cli", "host-A", "req")
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrAtCapacity, "a cap refusal names its reason (typed), never a silent ran=false")
 		require.False(t, ran, "a requested run over the shared cap is backpressured, not bypassed")
 		require.Empty(t, executed)
 		require.Equal(t, wqPending, wqState(t, s, "req"))

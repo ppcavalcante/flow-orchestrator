@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **A specific run refused by a concurrency cap now says why.** `RunSpecific`/`ClaimSpecific` and
+  `RunSpecificForHost`/`ClaimSpecificForHost` return a typed `*CapacityError` (`errors.Is(err, ErrAtCapacity)`)
+  when the requested run is admissible except for a cap — naming the refused run, the full cap's scope
+  (`CapScopeType`/`CapScopeGlobal`) and limit, and up to 16 runs holding the slots (the same running-slot set the
+  cap counts). Previously this was a silent `ran=false, err=nil`, indistinguishable from "absent", which made a
+  cap-blocked scheduled run hard to diagnose. It is backpressure, not failure: the run stays pending with no
+  attempt consumed. Other refusals (absent, terminal, other host, claimed-live, unregistered type) keep
+  `ran=false, nil`, and `RunNext`/`ClaimNext`/`Pool` are unchanged (for an any-row scan, "nothing admissible now"
+  is the backoff signal). **Behavior change for these new specific-run APIs:** a caller that treated any error
+  as fatal should treat `ErrAtCapacity` as retry-later. (Requested by a downstream consumer.)
 - **`OpenSQLiteReader(path) (*SQLiteReader, error)`** — an existing-only inspection
   handle exposing `ListWorkflows`, `ListPending`, `WorkflowStatus`, `Load`,
   `ListSchedules`, and `Close`, without the writer initializer or write methods.
