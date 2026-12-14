@@ -11,6 +11,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Keyed admission — `SQLiteStore.EnqueueOrJoin` + `RequireBusinessKey` + `ScheduleSpec.WithBusinessKey`**
+  (M26 R1, requested by a downstream consumer). Racing triggers for one business job now resolve to ONE active
+  run: `EnqueueOrJoin(ctx, Admission{RequestID, WorkflowID, Type, BusinessKey, Input})` atomically replays a
+  known request id (the identical request returns its original decision with `Replayed=true`, also after the
+  winner finished; a different request under that id is `ErrAdmissionRequestConflict`), refuses an unrelated
+  workflow-id collision (`ErrAdmissionIDConflict`), and otherwise joins the key's active run (`Created=false`,
+  input unused, no dispatch slot) or inserts one pending run — recording a receipt in the same commit. The key
+  is held until the run's committed terminal transition (never released by a lease lapse or clock jump).
+  `RequireBusinessKey` makes a type keyed (unkeyed `Enqueue`/`EnqueueForHost`/sub-workflow children/schedules
+  return `ErrBusinessKeyRequired`; enabling it is refused with `ErrBusinessKeyNotQuiescent` while unkeyed
+  active work or schedules exist). A keyed schedule fire joins an active run **before** the cap decision, and
+  keyed schedules are hidden from pre-M26 pollers (which cannot honor a key).
+  `QueuedSubmission.BusinessKey` exposes the key. The invariants are **enforced by the database** (a partial
+  unique index and triggers), so they bind every writer — including older engine binaries, whose unkeyed
+  enqueues of a keyed type fail rather than bypass the rule. Formal model: `specs/M26KeyedAdmission.tla` (in
+  the CI capstones, including older-binary writers) with seven seeded breaks, each checked in CI to still
+  falsify its named property.
+- **Older binaries are fenced once business keys are used.** From a store's first keyed use, the database
+  refuses every lease write by a pre-M26 binary (claim, reclaim, renew, claimed checkpoint, schedule fire) and its
+  settling of a claimed run (its no-claim `MarkDone`/`MarkFailed` checked no lease and would free a live run's
+  key); it then fails loudly until upgraded; before that, older binaries keep working. Direct drives without a
+  claim (`Workflow.Execute`/`Save`/`Delete`) take no lease and are not fenced: keep them off queued keyed ids.
+  **Upgrade every engine before using business keys.** A lease row is no longer ever deleted — any delete
+  (including an older binary's `Release`) becomes an expire that keeps the fencing token, except that a lease a
+  legacy `schedule:`-named workflow may own is kept as it was.
+- **Engine-feature gate** (`ErrStoreFeatureUnsupported`): a store records the persisted-semantics features it
+  relies on (`engine_features`), and the engine refuses to open a store that declares a feature it does not
+  implement — checked before any schema or journal-mode change — so a future feature cannot be silently
+  bypassed by this binary.
 - **Every specific-run refusal now has a typed reason, not just a cap refusal.** When `RunSpecific`/
   `ClaimSpecific`/`RunSpecificForHost`/`ClaimSpecificForHost` cannot claim the requested run for a non-cap reason,
   they return a `*RunRefusedError` (with the run's type, state, host binding and — when claimed — the live owner)
@@ -108,7 +137,7 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   rollback (for example while waiting for a slow owner's drive lock) no longer settles the run either. A
   rollback that did complete always settles it — including one where a compensation failed (`cancelled` for
   an operator cancel), and one a graceful shutdown triggered (`failed`; it used to be left `claimed` and
-  re-driven forever).
+  re-driven forever, which now also held its business key).
 - **The schedules' lease namespace is reserved.** A workflow id starting with `schedule:` is refused
   (`ErrValidation`, also by the database for every writer), so a workflow can no longer share — and steal or
   release — a schedule's lease; deleting a schedule spares a pre-existing workflow of that name.

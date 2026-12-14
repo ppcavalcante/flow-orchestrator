@@ -241,7 +241,7 @@ reclaim scan; a release now only expires the row, keeping its fencing token.)
 **One exception — a saga the shutdown rolled back.** If the cancel reaches a workflow with compensations,
 its saga rolls back on the spot. When that rollback **completes**, nothing is left to resume (a successor
 would only rebuild the same result), so the run is settled `failed` — the same disposition as a rollback a
-node failure triggers. `cancelled` is reserved for an operator's
+node failure triggers — and its business key is freed. `cancelled` is reserved for an operator's
 `CancelRunning`. A rollback the shutdown interrupts before it completes is left `claimed` as above, and a
 successor finishes it.
 
@@ -451,6 +451,76 @@ Read-only recovery/inspection over the durable queue row, independent of any jou
   continuing that sweep — run a **fresh sweep**, or track ids and re-`InspectSubmission` them, where
   concurrent completeness matters. Do not log raw submission `Input` (it is opaque caller payload).
 
+## Keyed admission — one active run per business key (added M26)
+
+A recurring business job is often started by several racing triggers — a timer, an operator, a CLI —
+each with its own request id and possibly a different input. Running each in turn does unwanted work.
+`EnqueueOrJoin` makes the first request win and tells the others which run is active:
+
+```go
+res, err := store.EnqueueOrJoin(ctx, workflow.Admission{
+	RequestID:   "cli-7f3a",          // this request's idempotency id; resend it unchanged on retry
+	WorkflowID:  "nightly-2026-12-14", // the run id to create if this request wins
+	Type:        "nightly-report",
+	BusinessKey: "nightly-report",    // the exclusion key
+	Input:       []byte(`{"by":"cli"}`),
+})
+if err != nil {
+	return err // ErrBusy/ErrIO: retry with the SAME request; the receipt makes that safe
+}
+if !res.Created {
+	fmt.Printf("already running as %s; this request's input was not used\n", res.WorkflowID)
+}
+```
+
+In one immediate write transaction it (1) replays a known `RequestID` — the identical request returns its
+**original** decision with `Replayed=true`, even after the winner finished, and a *different* request under
+that id is `ErrAdmissionRequestConflict`; (2) refuses a proposed `WorkflowID` owned by an unrelated run
+(`ErrAdmissionIDConflict`); (3) **joins** the key's active run — leaving its input and future work untouched,
+consuming no dispatch slot — or inserts one pending run; (4) records the decision as the request's receipt in
+the same commit.
+
+- **The key is held until a committed terminal transition** (`done`/`failed`/`cancelled`): through pending,
+  running, delayed retries, parking, reclaim, cancellation drain and saga rollback. A lease lapse or a clock
+  jump never releases it. A key is an exclusion domain across types within one store.
+- **`RequireBusinessKey(ctx, type)`** makes a type keyed: from then on no unkeyed run of it can be inserted —
+  plain `Enqueue`/`EnqueueForHost`, queued sub-workflow children and unkeyed schedules all return
+  `ErrBusinessKeyRequired`. It is a checked migration: it refuses with `ErrBusinessKeyNotQuiescent` while the
+  type still has non-terminal unkeyed work or an unkeyed schedule.
+- **Schedules:** `ScheduleSpec.WithBusinessKey(key)` keys every fired run. A due fire whose key is active
+  **joins** it — the slot is consumed (a recurring schedule advances, a one-shot is done) but nothing is
+  enqueued — and that check runs **before** the cap decision, so a join is never reported as a cap-missed fire.
+  A keyed schedule is stored so that pollers from engine versions before this release never see it: they
+  cannot honor a key, so they skip it instead of firing it unkeyed (their listings show it, not paused).
+  Run at least one upgraded poller to fire keyed schedules.
+- `InspectSubmission`/`ListSubmissions` expose the run's `BusinessKey`.
+
+**Mixed fleets.** The rules live in the database, so they bind every writer — including an older engine
+binary that has never heard of business keys: a partial unique index allows at most one non-terminal row per
+key; triggers refuse an unkeyed insert for a type `RequireBusinessKey` made keyed (an older binary's plain
+`Enqueue` of that type fails instead of slipping through); and keyed schedules are hidden from older pollers.
+For a type that does **not** require a key, an older binary can still submit unkeyed runs — they are ordinary
+unrelated work, which no key excludes — so call `RequireBusinessKey` when every submission of a type must be
+keyed.
+
+**Upgrade every engine before using business keys.** An older binary cannot keep a key's guarantees while it
+*runs* work (it can fire a keyed schedule unkeyed after a stale scan, and stops renewing a lease when a run is
+cancelled mid-rollback). So from the first keyed use of a store — its first `EnqueueOrJoin`,
+`RequireBusinessKey` or keyed `CreateSchedule` — the database **refuses every lease write by an older binary**:
+it can no longer claim, reclaim, renew, checkpoint a claimed run or fire a schedule — nor settle a claimed run,
+which is then always another engine's — and fails loudly until upgraded. Until that first keyed use, older
+binaries keep working. The fence covers only claimed work: an older binary that drives or saves a workflow
+**directly** (`Workflow.Execute`, `Save`, `Delete` without a claim) takes no lease, so the database cannot tell
+it apart. Never point such direct drives at the workflow ids of queued, keyed runs. Independently of keys, a lease row is never deleted: an older
+binary's lease release becomes an expire that keeps the fencing token, so tokens never restart.
+
+From this release on, the engine also refuses to open a store that declares an engine feature it does
+not implement (`ErrStoreFeatureUnsupported`), before changing anything in it (including its journal mode).
+A store opened before a newer binary declared such a feature is not re-checked while it stays open.
+
+**Retention:** receipts are kept indefinitely for now (bounded pruning is planned); request deduplication is
+promised for as long as a receipt exists.
+
 ## Requirements
 
 - Dispatch requires a **`WithMultiProcess()`** SQLite store — `Enqueue`/`ClaimNext`/the transitions
@@ -458,3 +528,6 @@ Read-only recovery/inspection over the durable queue row, independent of any jou
 - The `work_queue` table is **additive** — shipped tables and the FlatBuffers format are untouched;
   dispatch engages only when you use it. The M25 `owner_host` column is likewise additive (nullable;
   `NULL` = generic), added with the established idempotent `ALTER TABLE` migration.
+  The M26 `business_key` columns (work queue and schedules) are likewise additive and nullable; the keyed
+  admission index, triggers and `type_policies`/`admission_receipts`/`engine_features` tables are created with
+  `IF NOT EXISTS` on every open.

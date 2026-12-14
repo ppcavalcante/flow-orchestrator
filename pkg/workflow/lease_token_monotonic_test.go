@@ -184,6 +184,8 @@ func TestLeaseNamespace_ScheduleLeasePrefixIsReserved(t *testing.T) {
 
 	_, err := s.Enqueue("schedule:x", "job", nil)
 	require.ErrorIs(t, err, ErrValidation, "the API refuses a workflow id in the schedules' lease namespace")
+	_, err = s.EnqueueOrJoin(context.Background(), Admission{RequestID: "r", WorkflowID: "schedule:x", Type: "job", BusinessKey: "k"})
+	require.ErrorIs(t, err, ErrValidation)
 	_, err = s.db.Exec(`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at)
 		VALUES ('schedule:x', 'job', NULL, 1, 'pending', 0, 1)`) // exactly an older binary's Enqueue
 	require.ErrorContains(t, err, sqlReservedIDMsg, "the database refuses it for every writer")

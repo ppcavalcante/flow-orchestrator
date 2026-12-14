@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS leases (
     workflow_id   TEXT PRIMARY KEY,
     owner_id      TEXT NOT NULL,
     expiry        INTEGER NOT NULL,  -- unix-nanos lease deadline; liveness heuristic, NOT safety
-    fencing_token INTEGER NOT NULL   -- monotonic DB-issued token; the SOLE safety arbiter (DEC-M16-D3)
+    fencing_token INTEGER NOT NULL,  -- monotonic DB-issued token; the SOLE safety arbiter (DEC-M16-D3)
+    lease_rev     INTEGER NOT NULL DEFAULT 0 -- M26: bumped by EVERY write of this engine (pre-M26 writers leave it unchanged; see leaseFenceSchema)
 );
 -- M17 (ph80) durable WORK QUEUE for Tier-1 dispatch (DF-1). One row per submitted workflow; a pool
 -- worker ClaimNext()s the oldest pending row of a matching type, rides the M16 fencing CAS on the
@@ -104,6 +105,7 @@ CREATE TABLE IF NOT EXISTS work_queue (
     state           TEXT NOT NULL,          -- pending | claimed | done | failed | cancelled
     attempts        INTEGER NOT NULL DEFAULT 0, -- bumped on each ClaimNext claim
     updated_at      INTEGER NOT NULL,       -- unix-nanos of the last state transition
+    wq_rev          INTEGER NOT NULL DEFAULT 0, -- M26: bumped by every state change of this engine (see leaseFenceSchema)
     cancel_requested INTEGER,               -- M18 ph87: unix-nanos of an operator cancel request; NULL = not requested.
                                             -- The durable INTENT that splits operator-cancel (terminalize cancelled)
                                             -- from AF1 drain/crash (leave claimed). Additive/nullable — no FB change.
@@ -138,6 +140,9 @@ CREATE TABLE IF NOT EXISTS work_queue (
                                             -- host's work is never silently executed elsewhere and keeps its durable
                                             -- identity. Set atomically at EnqueueForHost (admission == enqueue, no
                                             -- theft window). Additive/nullable; orthogonal to the fencing arbiter.
+    business_key    BLOB                    -- M26 R1: the run's exclusion key (NULL = unkeyed). At most one
+                                            -- NON-TERMINAL row per key (idx_wq_active_business_key, created with
+                                            -- the require-key triggers in admissionSchema after the ALTERs below).
 );
 -- PARTIAL index over ONLY claimable rows: the ClaimNext scan (WHERE state='pending' [AND type IN …]
 -- ORDER BY enqueued_at) is fully index-covered, and terminal rows never bloat it.
@@ -180,7 +185,8 @@ CREATE TABLE IF NOT EXISTS schedules (
     paused         INTEGER NOT NULL DEFAULT 0, -- 0 = active, 1 = paused (a paused schedule never fires; SCHED-03)
     created_at     INTEGER NOT NULL,       -- unix-nanos (audit / tiebreak)
     updated_at     INTEGER NOT NULL,       -- unix-nanos of the last fire/lifecycle transition
-    input          BLOB                    -- JSON-object bytes seeded into each fired run (NULL = no input); copied verbatim to work_queue.input at fire (SCHED-INPUT)
+    input          BLOB,                   -- JSON-object bytes seeded into each fired run (NULL = no input); copied verbatim to work_queue.input at fire (SCHED-INPUT)
+    business_key   BLOB                    -- M26 R1: each fired run's business key (NULL = unkeyed); a fire JOINS the key's active run
 );
 -- CLAIMABLE index: the poller scans active, non-paused, due rows oldest-fire-first.
 CREATE INDEX IF NOT EXISTS idx_sched_due ON schedules(next_fire_time) WHERE paused=0;`
@@ -272,12 +278,25 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	// busy_timeout first, then the durability-mode pragmas (journal_mode/synchronous/
 	// fullfsync). No FOREIGN KEY is declared — child-row cleanup is manual-by-design in
 	// Save's clean-overwrite loop + Delete — so foreign_keys is intentionally NOT set.
-	pragmas := append([]string{"PRAGMA busy_timeout=5000"}, dur.pragmas()...)
-	for _, pragma := range pragmas {
+	// M26: the engine-feature gate runs right after busy_timeout and BEFORE the durability pragmas and any DDL —
+	// a binary that will refuse this store must not first change anything in it (journal_mode=WAL is persistent).
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: pragma busy_timeout: %w", ErrIO, err)
+	}
+	if err := checkEngineFeatures(ctx, db); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, err
+	}
+	for _, pragma := range dur.pragmas() {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
 			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 			return nil, fmt.Errorf("%w: pragma %q: %w", ErrIO, pragma, err)
 		}
+	}
+	if _, err := db.ExecContext(ctx, engineFeaturesSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: engine features schema: %w", ErrIO, err)
 	}
 	if _, err := db.ExecContext(ctx, sqliteSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
@@ -337,6 +356,26 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		!strings.Contains(err.Error(), "duplicate column name") {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: owner_host migration: %w", ErrIO, err)
+	}
+	// M26 R1: additive nullable business_key columns (same idempotent ADD COLUMN pattern; NULL = unkeyed, the
+	// prior behaviour), then the keyed-admission index/triggers/tables that reference them. (The engine-feature
+	// gate already ran, before any DDL.)
+	for _, m := range []string{"work_queue ADD COLUMN business_key BLOB", "schedules ADD COLUMN business_key BLOB",
+		"leases ADD COLUMN lease_rev INTEGER NOT NULL DEFAULT 0",
+		"work_queue ADD COLUMN wq_rev INTEGER NOT NULL DEFAULT 0"} {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
+			!strings.Contains(err.Error(), "duplicate column name") {
+			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, admissionSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: admission schema: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, leaseFenceSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: lease fence schema: %w", ErrIO, err)
 	}
 	if _, err := db.ExecContext(ctx, rollbackGuardSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path

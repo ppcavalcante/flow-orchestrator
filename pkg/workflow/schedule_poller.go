@@ -100,8 +100,13 @@ func (s *SQLiteStore) dueScheduleIDs(ctx context.Context) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.nowNanos()
+	// Active = paused 0 (unkeyed) or 2 (keyed, hidden from pre-M26 pollers); each arm rides its own partial index.
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM schedules WHERE paused=0 AND next_fire_time <= ? ORDER BY next_fire_time`, now)
+		`SELECT id FROM (
+		   SELECT id, next_fire_time FROM schedules WHERE paused=0 AND next_fire_time <= ?
+		   UNION ALL
+		   SELECT id, next_fire_time FROM schedules WHERE paused=2 AND next_fire_time <= ?
+		 ) ORDER BY next_fire_time`, now, now)
 	if err != nil {
 		return nil, classifyTxErr("scan due schedules", err)
 	}

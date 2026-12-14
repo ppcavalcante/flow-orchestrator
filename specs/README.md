@@ -344,3 +344,52 @@ clean-dep merge Pending on an unrelated halt", safe because `MergeDepsSatisfied`
 failed/skipped tail). VER-03: the choice path adds **no determinism tax** (`no-determinism-tax`
 analyzer: 0 findings) and the non-choice hot path is byte-identical to the phase-41 baseline
 (277 allocs/op, ~676 KB/op unchanged — this phase changes no Go production code).
+
+## `M26KeyedAdmission.tla` — M26 R1 keyed admission (enqueue-or-join by business key)
+
+Three keyed requests (`EnqueueOrJoin`, each with its own request id and proposed run id) and one keyed
+schedule fire race for one business key; an older engine binary's plain enqueue adds unrelated unkeyed work
+(and its poller would fire the keyed schedule unkeyed if it could see it). Each admission is one immediate write transaction: replay a known
+request id, else join the key's active run, else insert one pending run (a fire also checks the backlog cap,
+**after** the join check). Runs then claim (under the running cap), take a delayed retry (claimed → pending),
+lapse their lease (a liveness event that changes no state) and finish. A crash before commit is "the action did
+not happen"; a crash after commit is covered by request replay.
+
+Invariants: `TypeOK`, `AtMostOneActivePerKey`, `ReceiptsWellFormed`, `CapNeverExceeded`; action property
+`ReceiptsStable` (a committed decision never changes, so a lost response's retry gets the original answer).
+
+```bash
+java -cp /tmp/tla2tools.jar tlc2.TLC -config M26KeyedAdmission.cfg MCM26KeyedAdmission.tla   # No error; 27799 distinct states
+```
+
+### Why this is not theater — M26 R1
+
+Each guard has a seeded break that must falsify, run on TLC v1.7.4 — and `scripts/formal/run_tlc.sh` checks in CI
+that each still falsifies exactly its named property:
+
+| config | seeded break | result |
+|---|---|---|
+| `M26KeyedAdmissionBreakSplit.cfg` | `Atomic = FALSE` — no exclusion: lookup and insert in separate steps and no unique index (the code relies on either) | `AtMostOneActivePerKey` violated |
+| `M26KeyedAdmissionBreakLapse.cfg` | `HoldOnLapse = FALSE` — a lease lapse releases the key | `AtMostOneActivePerKey` violated |
+| `M26KeyedAdmissionBreakReplay.cfg` | `Replay = FALSE` — a known request id is decided again | `ReceiptsStable` violated |
+| `M26KeyedAdmissionBreakOldPoller.cfg` | `HideFromOld = FALSE` — keyed schedules visible to older pollers, which fire them unkeyed | `AtMostOneActivePerKey` violated |
+| `M26KeyedAdmissionBreakTrigger.cfg` | `Trigger = FALSE` — no require-key trigger: an older plain enqueue of a keyed type slips in | `RequiredAdmitsNoUnkeyed` violated |
+| `M26KeyedAdmissionBreakCapOrder.cfg` | `JoinBeforeCap = FALSE` — a fire checks the cap before the key's active run | `NoCapBlockWhileJoinable` violated |
+| `M26KeyedAdmissionBreakClaimCap.cfg` | `ClaimCapGuard = FALSE` — a claim ignores the running cap | `CapNeverExceeded` violated |
+
+The Go implementation carries the same guards as database-level enforcement (a partial unique index on the key
+over `pending`/`claimed` rows and require-key triggers), mutation-tested in
+`pkg/workflow/workflow_store_sqlite_admission_test.go`.
+
+**What this model does not cover** (checked by tests instead, not by TLC):
+
+- **Lease ownership and fencing.** Runs are claimed and finished atomically; there are no fencing tokens, stale
+  owners or lease releases. Token monotonicity across release, the no-unclaimed-settle rule and the heartbeat
+  are covered by `pkg/workflow/lease_token_monotonic_test.go`.
+- **Stale scans by older pollers.** `OldFire` is one atomic step, so it cannot model a poller that scanned a
+  schedule id before the schedule was re-created keyed. The database closes that window by refusing every
+  pre-M26 lease write once keys are used (`pkg/workflow/m26_mixed_fleet_test.go`).
+- **Saga rollback.** A cancelled run finishing compensation on another worker is covered by
+  `TestReclaim_CancelledRunMidRollbackIsResumedNotAbandoned`.
+- **`Atomic = FALSE` (the Split break) also skips receipts**: it shows that exclusion needs the atomic step or
+  the unique index, not that receipts alone would be enough.

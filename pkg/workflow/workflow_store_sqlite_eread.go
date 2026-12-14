@@ -44,6 +44,7 @@ type QueuedSubmission struct {
 	CancelRequested bool   // the durable operator-cancel intent flag is set
 	OwnerHost       string // §14.B2 designated-host binding ("" = generic, any worker); lets a caller
 	// validate/fail-closed on a run's durable host identity before driving it.
+	BusinessKey string // M26 R1 exclusion key ("" = unkeyed); held until this run's committed terminal state
 }
 
 // InspectSubmission returns the authoritative durable record for workflowID BY ID, or ErrNotFound when there
@@ -69,12 +70,13 @@ func (s *SQLiteStore) InspectSubmission(workflowID string) (*QueuedSubmission, e
 		ownerHost              sql.NullString
 		depth                  sql.NullInt64
 		cancelReq              sql.NullInt64
+		businessKey            []byte
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host
+		`SELECT type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host, business_key
 		 FROM work_queue WHERE workflow_id=?`, workflowID).
 		Scan(&sub.Type, &sub.Input, &sub.State, &sub.Attempts, &sub.EnqueuedAt, &sub.UpdatedAt,
-			&parentID, &parentSignal, &depth, &cancelReq, &ownerHost)
+			&parentID, &parentSignal, &depth, &cancelReq, &ownerHost, &businessKey)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: no submission for %q", ErrNotFound, workflowID)
@@ -87,6 +89,7 @@ func (s *SQLiteStore) InspectSubmission(workflowID string) (*QueuedSubmission, e
 	sub.Depth = int(depth.Int64)
 	sub.CancelRequested = cancelReq.Valid
 	sub.OwnerHost = ownerHost.String
+	sub.BusinessKey = string(businessKey)
 	return sub, nil
 }
 
@@ -151,7 +154,7 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	query := `SELECT workflow_id, type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host
+	query := `SELECT workflow_id, type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host, business_key
 	          FROM work_queue`
 	var (
 		conds []string
@@ -189,9 +192,10 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 			ownerHost              sql.NullString
 			depth                  sql.NullInt64
 			cancelReq              sql.NullInt64
+			businessKey            []byte
 		)
 		if err := rows.Scan(&sub.WorkflowID, &sub.Type, &sub.Input, &sub.State, &sub.Attempts,
-			&sub.EnqueuedAt, &sub.UpdatedAt, &parentID, &parentSignal, &depth, &cancelReq, &ownerHost); err != nil {
+			&sub.EnqueuedAt, &sub.UpdatedAt, &parentID, &parentSignal, &depth, &cancelReq, &ownerHost, &businessKey); err != nil {
 			return SubmissionPage{}, fmt.Errorf("%w: scan submission row: %w", ErrCorruptData, err)
 		}
 		sub.Input = copyBytes(sub.Input)
@@ -200,6 +204,7 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 		sub.Depth = int(depth.Int64)
 		sub.CancelRequested = cancelReq.Valid
 		sub.OwnerHost = ownerHost.String
+		sub.BusinessKey = string(businessKey)
 		page.Items = append(page.Items, sub)
 	}
 	if err := rows.Err(); err != nil {

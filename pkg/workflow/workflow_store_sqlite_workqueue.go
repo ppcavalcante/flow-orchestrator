@@ -67,7 +67,7 @@ func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool
 		 ON CONFLICT(workflow_id) DO NOTHING`,
 		workflowID, typ, input, now, now)
 	if err != nil {
-		return false, classifyTxErr("enqueue", err) // SQLITE_BUSY → ErrBusy (retry); else ErrIO.
+		return false, classifyAdmissionWriteErr("enqueue", err) // key-required trigger → ErrBusinessKeyRequired; BUSY → ErrBusy; else ErrIO.
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -113,7 +113,7 @@ func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, pare
 		 ON CONFLICT(workflow_id) DO NOTHING`,
 		childID, typ, input, now, now, parentID, parentSig, depth)
 	if err != nil {
-		return false, classifyTxErr("enqueue subworkflow", err)
+		return false, classifyAdmissionWriteErr("enqueue subworkflow", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -151,7 +151,7 @@ func (s *SQLiteStore) EnqueueForHost(workflowID, typ string, input []byte, host 
 		 ON CONFLICT(workflow_id) DO NOTHING`,
 		workflowID, typ, input, now, now, host)
 	if err != nil {
-		return false, classifyTxErr("enqueue for host", err)
+		return false, classifyAdmissionWriteErr("enqueue for host", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -511,13 +511,13 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 				return WorkItem{}, classifyTxErr("claimnext cancel-check", serr)
 			}
 			// EXCEPT a run whose journal is MID-ROLLBACK (M26 review): its owner died while compensating. Cancelling
-			// it here would leave completed nodes uncompensated while their effects
+			// it here would leave completed nodes uncompensated and free its business key while their effects
 			// stand. It is reclaimed like any lapsed row instead (cap-gated above); the new owner resumes the
 			// journal, which finishes the rollback (Execute → finishRollback), and disposeExecErr settles it as for
 			// the original owner (cancelled for a cancel-triggered rollback; a failure-triggered one stays failed).
 			if reqTS.Valid && !cancelRollingBack {
 				if _, terr := tx.ExecContext(ctx,
-					`UPDATE work_queue SET state='cancelled', updated_at=? WHERE workflow_id=? AND state='claimed'`,
+					`UPDATE work_queue SET state='cancelled', updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state='claimed'`,
 					unixNanoNow(), wf); terr != nil {
 					return WorkItem{}, classifyTxErr("claimnext cancel-terminalize", terr)
 				}
@@ -565,7 +565,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// from the cap COUNT forever, a slot leak). Riding the same flip UPDATE keeps it atomic with the claim.
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?
+				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1
 				 WHERE workflow_id=? AND state='pending'`,
 				unixNanoNow(), wf)
 		} else { // wqClaimed reclaim — keep state, bump attempts + clear parked under the new token.
@@ -672,7 +672,7 @@ func (s *SQLiteStore) flipState(workflowID, from, to string) (flipped bool, err 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE work_queue SET state=?, updated_at=? WHERE workflow_id=? AND state=?`,
+		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?`,
 		to, unixNanoNow(), workflowID, from)
 	if err != nil {
 		return false, classifyTxErr("workqueue transition", err)
@@ -748,7 +748,7 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 		// and keep running — so only a released lease (empty owner_id) or no lease row lets it settle. To take
 		// over a lapsed run, reclaim it (ClaimNext), which bumps the token and fences the old owner.
 		res, err := s.db.ExecContext(ctx,
-			`UPDATE work_queue SET state=?, updated_at=? WHERE workflow_id=? AND state=?
+			`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?
 			   AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.owner_id<>'')`,
 			to, unixNanoNow(), workflowID, wqClaimed)
 		if err != nil {
@@ -760,7 +760,7 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	// TOKEN-GUARDED: flip claimed→terminal ONLY IF we still hold the current token (no re-claim bumped it
 	// past us). A superseded worker (held < durable current) matches 0 rows → a no-op, never clobbers B.
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE work_queue SET state=?, updated_at=?
+		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1
 		 WHERE workflow_id=? AND state=?
 		   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token <= ?)`,
 		to, unixNanoNow(), workflowID, wqClaimed, int64(held))
@@ -808,7 +808,7 @@ func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued
 	// guard rides the SAME auto-commit UPDATE as the state+attempts CAS (atomic, no TOCTOU). A superseded A
 	// is already caught in disposeExecErr (ErrFencedOut → abort before MarkForRetry); this is the belt.
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE work_queue SET state='pending', updated_at=?
+		`UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1
 		 WHERE workflow_id=? AND state='claimed' AND attempts < ?
 		   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token <= ?)`,
 		unixNanoNow(), workflowID, maxAttempts, int64(held))

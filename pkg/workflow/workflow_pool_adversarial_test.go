@@ -450,10 +450,16 @@ func TestAdversarial_ClaimedRow_LeaseDeleted_FailsClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "wf", item.WorkflowID)
 
-	// ADVERSARIAL: delete the lease row out from under the claimed work_queue row (a corrupt store, or a
-	// buggy external Release). The row is now `claimed` with NO lease.
+	// ADVERSARIAL: the lease row is MISSING under the claimed work_queue row. Since M26 an SQL DELETE of a lease
+	// is turned into an expire (trg_leases_delete_expires — see TestAdversarial_ClaimedRow_LeaseDeleteBecomesRelease),
+	// so a missing row now means corruption from OUTSIDE the engine; simulate that by dropping the trigger.
+	_, err = s.db.Exec(`DROP TRIGGER trg_leases_delete_expires`)
+	require.NoError(t, err)
 	_, err = s.db.Exec(`DELETE FROM leases WHERE workflow_id=?`, "wf")
 	require.NoError(t, err)
+	var n int
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM leases WHERE workflow_id='wf'`).Scan(&n))
+	require.Zero(t, n, "precondition: the lease row is really gone")
 
 	// Advance well past any TTL. The reclaim scan's EXISTS(leases ...) is now FALSE → not offered.
 	clk.Advance(24 * time.Hour)
@@ -475,6 +481,41 @@ func TestAdversarial_ClaimedRow_LeaseDeleted_FailsClosed(t *testing.T) {
 	serr := s.Save(d)
 	require.ErrorIs(t, serr, ErrFencedOut,
 		"a checkpoint against a deleted lease is fenced (clean error, no panic) — the claim is no longer authoritative")
+}
+
+// ATTACK 5a' (M26) — the same attack through SQL: a DELETE of a claimed row's lease (a buggy external Release,
+// or a pre-M26 binary's Release). The database turns it into an expire that keeps the fencing token, so the row
+// is NOT stranded: it is reclaimable at once, under a token above the deleted one, and the original owner is
+// fenced. INVARIANT: no token reset, no stranding, the old owner cannot write.
+func TestAdversarial_ClaimedRow_LeaseDeleteBecomesRelease(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "deleted.db")
+	clk := NewFakeClock(time.Unix(1000, 0))
+	factory := func() (*SQLiteStore, error) {
+		return NewSQLiteStore(dbPath, WithMultiProcess(), withSQLiteClock(clk), withSQLiteLeaseTTL(10*time.Second))
+	}
+	s, err := factory()
+	require.NoError(t, err)
+	defer s.Close() //nolint:errcheck
+	_, err = s.Enqueue("wf", "chain", nil)
+	require.NoError(t, err)
+	itA, err := s.ClaimNext("A", "chain")
+	require.NoError(t, err)
+
+	_, err = s.db.Exec(`DELETE FROM leases WHERE workflow_id=?`, "wf")
+	require.NoError(t, err)
+
+	sB, err := factory()
+	require.NoError(t, err)
+	defer sB.Close() //nolint:errcheck
+	itB, err := sB.ClaimNext("B", "chain")
+	require.NoError(t, err, "a released lease is reclaimable — the row is not stranded")
+	require.Equal(t, "wf", itB.WorkflowID)
+	require.Greater(t, itB.Token, itA.Token, "the token survived the delete, so the reclaim bumps past it")
+
+	d := NewWorkflowData("wf")
+	d.Set("x", 1)
+	require.ErrorIs(t, s.Save(d), ErrFencedOut, "the original owner is fenced")
 }
 
 // ---------------------------------------------------------------------------------------------------

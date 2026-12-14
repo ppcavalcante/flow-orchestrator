@@ -36,6 +36,16 @@ const missedSkip = "skip"
 // (claimLocked) can never collide with a workflow lease (DEC-P100-FENCE-PER-SCHEDULE).
 func scheduleLeaseKey(id string) string { return scheduleLeasePrefix + id }
 
+// schedules.paused values. 0 and 1 are what every engine version reads (an older poller fires only paused=0 and
+// treats 1 as paused). schedPausedKeyedActive (M26) is an ACTIVE keyed schedule: older pollers skip it — they cannot
+// honor its business key — while this engine fires it; older listings show it as not paused. The
+// trg_sched_keyed_hidden_* triggers keep a keyed row off paused=0 for every writer.
+const (
+	schedActive            = 0
+	schedPaused            = 1
+	schedPausedKeyedActive = 2
+)
+
 // scheduleLeasePrefix is RESERVED in the workflow id-space (M26 review): a workflow named "schedule:x" shared its
 // lease row with schedule x, so DeleteSchedule("x") released that workflow's lease. The reservedLeaseIDSchema
 // trigger refuses such a work_queue row for every writer, and Claim refuses such an id.
@@ -59,7 +69,7 @@ END;`
 // the lease may be the workflow's, so it is left alone (the schedule's own lease then simply lapses).
 func releaseScheduleLeaseTx(ctx context.Context, tx *sql.Tx, id string) error {
 	_, err := tx.ExecContext(ctx,
-		`UPDATE leases SET owner_id='', expiry=0 WHERE workflow_id=?1
+		`UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1 WHERE workflow_id=?1
 		   AND NOT EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=?1)
 		   AND NOT EXISTS (SELECT 1 FROM workflows WHERE id=?1)`, scheduleLeaseKey(id))
 	return err
@@ -78,6 +88,8 @@ type ScheduleSpec struct {
 	interval   time.Duration // interval kind only
 	firstFire  time.Time     // the first next_fire_time (oneshot: the fire instant; cron/interval: the anchor)
 	input      []byte        // JSON-object bytes seeded into each fired run (nil = no input); set via WithInput
+	// businessKey is each fired run's business key (M26 R1); nil = unkeyed. Set via WithBusinessKey.
+	businessKey []byte
 }
 
 // NewCronSchedule builds a cron schedule firing target type `typ` per the 5-field `spec`. firstFire is
@@ -142,6 +154,17 @@ func (s ScheduleSpec) WithInput(input []byte) ScheduleSpec {
 	return s
 }
 
+// WithBusinessKey makes every run this schedule fires carry business key `key` (M26 R1): a due fire whose key
+// already has an active (non-terminal) run JOINS it — no new run, no cap slot used, the slot is consumed —
+// instead of enqueueing a second run; otherwise it enqueues one keyed run under the normal cap decision. Any
+// target type may be keyed; a schedule targeting a type that RequireBusinessKey made keyed must carry a key.
+// Keyed schedules are hidden from pre-M26 pollers, which cannot honor a key. The key is validated (1 to
+// MaxBusinessKeyLen bytes) at CreateSchedule. Returns a copy; the receiver is unchanged.
+func (s ScheduleSpec) WithBusinessKey(key string) ScheduleSpec {
+	s.businessKey = []byte(key)
+	return s
+}
+
 // CreateSchedule durably registers (or idempotently re-registers, SCHED-05) a schedule. A re-register of an
 // existing id is a VISIBLE no-op on the fire state (the row is left byte-unchanged — never a silent next_fire
 // reset that would double-fire), returning created=false. Requires mp mode (the schedules fire onto the mp
@@ -170,6 +193,11 @@ func (s *SQLiteStore) CreateSchedule(spec ScheduleSpec) (created bool, err error
 			return false, fmt.Errorf("%w: schedule %q input is not a JSON object: %w", ErrSchedule, spec.ID, jerr)
 		}
 	}
+	if spec.businessKey != nil {
+		if kerr := validateBusinessKey(string(spec.businessKey)); kerr != nil {
+			return false, fmt.Errorf("%w: schedule %q: %w", ErrSchedule, spec.ID, kerr)
+		}
+	}
 	// Every schedule persists the sole missed-run policy, skip-to-next (missed slots coalesce into one
 	// fire). The column is a reserved slot for a future additive catch-up policy (AUD-067 removed the
 	// WithCatchupOnce flag that used to write 'catchup' without any distinct behavior).
@@ -178,18 +206,46 @@ func (s *SQLiteStore) CreateSchedule(spec ScheduleSpec) (created bool, err error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := unixNanoNow()
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO schedules(id, kind, spec, target_type, next_fire_time, missed_policy, paused, created_at, updated_at, input)
-		 VALUES (?,?,?,?,?,?,0,?,?,?)
-		 ON CONFLICT(id) DO NOTHING`,
-		spec.ID, spec.kind, spec.spec, spec.targetType, spec.firstFire.UnixNano(), policy, now, now, spec.input)
+	// A keyed schedule is stored ACTIVE-HIDDEN (paused=schedPausedKeyedActive): an older engine's poller only fires
+	// paused=0 rows and does not know business keys, so it never sees — never fires unkeyed — a keyed schedule.
+	pausedCol := schedActive
+	if spec.businessKey != nil {
+		pausedCol = schedPausedKeyedActive
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, classifyTxErr("create schedule", err)
+		return false, classifyTxErr("create schedule begin", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
+		}
+	}()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO schedules(id, kind, spec, target_type, next_fire_time, missed_policy, paused, created_at, updated_at, input, business_key)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO NOTHING`,
+		spec.ID, spec.kind, spec.spec, spec.targetType, spec.firstFire.UnixNano(), policy, pausedCol, now, now, spec.input, spec.businessKey)
+	if err != nil {
+		return false, classifyAdmissionWriteErr("create schedule", err) // unkeyed schedule for a keyed type → ErrBusinessKeyRequired
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("%w: create schedule rows: %w", ErrIO, err)
 	}
+	// The store's first keyed use is recorded with the keyed schedule it creates, in the same commit — an
+	// idempotent re-register over an existing id (n == 0) creates nothing and so activates nothing (round-3
+	// review: it used to fence the older fleet out with no keyed work to protect).
+	if n == 1 && spec.businessKey != nil {
+		if ferr := enableEngineFeature(ctx, tx, featureBusinessKey); ferr != nil {
+			return false, ferr
+		}
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, classifyTxErr("create schedule commit", cerr)
+	}
+	committed = true
 	return n == 1, nil // 1 = a new schedule; 0 = the id already existed (idempotent re-register, byte-unchanged).
 }
 
@@ -203,15 +259,13 @@ func (s *SQLiteStore) setSchedulePaused(id string, paused bool) (bool, error) {
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: schedule pause/resume requires a multi-process store", ErrValidation)
 	}
-	pv := 0
-	if paused {
-		pv = 1
-	}
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Resuming a KEYED schedule restores schedPausedKeyedActive, never 0 (it stays hidden from older pollers).
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE schedules SET paused=?, updated_at=? WHERE id=?`, pv, unixNanoNow(), id)
+		`UPDATE schedules SET paused = CASE WHEN ? THEN ? WHEN business_key IS NOT NULL THEN ? ELSE ? END, updated_at=?
+		 WHERE id=?`, paused, schedPaused, schedPausedKeyedActive, schedActive, unixNanoNow(), id)
 	if err != nil {
 		return false, classifyTxErr("pause schedule", err)
 	}
@@ -263,15 +317,15 @@ func (s *SQLiteStore) DeleteSchedule(id string) (bool, error) {
 // enqueueRunLocked is the tx-scoped enqueue used INSIDE the fire txn (G3): it inserts a pending work_queue row on
 // the passed `tx` (NOT a fresh auto-commit txn like the public Enqueue), so the enqueue is atomic with the
 // schedule claim + next-fire advance. Idempotent by workflow_id (ON CONFLICT DO NOTHING) like Enqueue.
-func (s *SQLiteStore) enqueueRunLocked(ctx context.Context, tx *sql.Tx, workflowID, typ string, input []byte) (inserted bool, err error) {
+func (s *SQLiteStore) enqueueRunLocked(ctx context.Context, tx *sql.Tx, workflowID, typ string, input, businessKey []byte) (inserted bool, err error) {
 	now := unixNanoNow()
 	res, err := tx.ExecContext(ctx,
-		`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at)
-		 VALUES (?,?,?,?, 'pending', 0, ?)
+		`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at, business_key)
+		 VALUES (?,?,?,?, 'pending', 0, ?, ?)
 		 ON CONFLICT(workflow_id) DO NOTHING`,
-		workflowID, typ, input, now, now)
+		workflowID, typ, input, now, now, businessKey)
 	if err != nil {
-		return false, classifyTxErr("schedule enqueue run", err)
+		return false, classifyAdmissionWriteErr("schedule enqueue run", err)
 	}
 	n, _ := res.RowsAffected() //nolint:errcheck // modernc always returns it
 	return n == 1, nil         // false = the run id already existed (ON CONFLICT no-op) → NOT a fresh enqueue (ph100-MINOR-1).
@@ -360,10 +414,11 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 		nextFire                       int64
 		paused                         int
 		input                          []byte // the schedule's stored input (NULL → nil → a nil-input run, the prior behaviour)
+		businessKey                    []byte // M26 R1: NULL → nil → an unkeyed run (the prior behaviour)
 	)
 	scanErr := tx.QueryRowContext(ctx,
-		`SELECT kind, spec, target_type, next_fire_time, missed_policy, paused, input FROM schedules WHERE id=?`, id).
-		Scan(&kind, &spec, &targetType, &nextFire, &policy, &paused, &input)
+		`SELECT kind, spec, target_type, next_fire_time, missed_policy, paused, input, business_key FROM schedules WHERE id=?`, id).
+		Scan(&kind, &spec, &targetType, &nextFire, &policy, &paused, &input, &businessKey)
 	switch {
 	case errors.Is(scanErr, sql.ErrNoRows):
 		return false, nil // deleted since the scan → nothing to fire.
@@ -372,7 +427,7 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 	}
 
 	now := s.nowNanos() // the INJECTED clock (DEC-P100-CLOCK-SEAM) — a FakeClock drives due-ness.
-	if paused == 1 || nextFire > now {
+	if paused == schedPaused || nextFire > now {
 		return false, nil // paused, or not yet due (a sibling already advanced it past now) → no fire.
 	}
 
@@ -386,9 +441,22 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 	}
 
 	// CAP (ph100 stub always-true; ph101 fills it): at-cap → treat as a missed slot, advance without enqueue.
-	admit, capErr := s.capAdmits(ctx, tx, targetType)
-	if capErr != nil {
-		return false, capErr
+	// M26 R1: a KEYED fire checks the key's active winner BEFORE the caps. If one exists the fire JOINS it: the
+	// slot is consumed (recurring advances, one-shot exhausts) but nothing is enqueued and no cap slot is used.
+	joined := false
+	if businessKey != nil {
+		winner, werr := activeKeyWinnerTx(ctx, tx, businessKey)
+		if werr != nil {
+			return false, werr
+		}
+		joined = winner != ""
+	}
+	admit := true
+	if !joined {
+		var capErr error
+		if admit, capErr = s.capAdmits(ctx, tx, targetType); capErr != nil {
+			return false, capErr
+		}
 	}
 
 	// Compute the advance + decide whether THIS fire enqueues (missed-run policy, DEC-P100-MISSED-RUN).
@@ -401,7 +469,7 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 		// (fail-safe: a corrupt schedule stops firing, is operator-visible as paused) + COMMIT so the pause
 		// persists, then surface the error. This is the same fail-safe-quarantine posture as ClaimNext skipping a
 		// corrupt-depth row (F-P95-03) — one bad row never wedges the poller.
-		if _, perr := tx.ExecContext(ctx, `UPDATE schedules SET paused=1, updated_at=? WHERE id=?`, unixNanoNow(), id); perr != nil {
+		if _, perr := tx.ExecContext(ctx, `UPDATE schedules SET paused=?, updated_at=? WHERE id=?`, schedPaused, unixNanoNow(), id); perr != nil {
 			return false, classifyTxErr("fire corrupt-spec pause", perr)
 		}
 		if cerr := tx.Commit(); cerr != nil {
@@ -410,9 +478,9 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 		committed = true
 		return false, computeErr
 	}
-	if admit && doEnqueue {
+	if admit && doEnqueue && !joined {
 		runID := scheduledRunID(id, firedSlot)
-		inserted, eerr := s.enqueueRunLocked(ctx, tx, runID, targetType, input)
+		inserted, eerr := s.enqueueRunLocked(ctx, tx, runID, targetType, input, businessKey)
 		if eerr != nil {
 			return false, eerr
 		}

@@ -60,7 +60,7 @@ func TestReclaim_MidRollbackResumeIsCapGated(t *testing.T) {
 	require.Equal(t, wqCancelled, wqState(t, b, "wf"))
 }
 
-// ownerDiesMidRollback runs saga "wf" (bound to host if non-empty) on store a as owner A, cancels
+// ownerDiesMidRollback runs saga "wf" (bound to host if non-empty, else keyed "key") on store a as owner A, cancels
 // it, and leaves A hung in compensation with its lease lapsed — to the fleet, A died mid-rollback. With sameProcess
 // the others share A's in-process drive lock (A is alive and slow, not dead); otherwise they get their own. It
 // returns the registry and the count of compensation calls (A's hung call is the first).
@@ -92,7 +92,7 @@ func ownerDiesMidRollback(t *testing.T, clk *FakeClock, a *SQLiteStore, host str
 	}))
 	var err error
 	if host == "" {
-		_, err = a.Enqueue("wf", "saga", nil)
+		_, err = a.EnqueueOrJoin(context.Background(), Admission{RequestID: "r-wf", WorkflowID: "wf", Type: "saga", BusinessKey: "key"})
 	} else {
 		_, err = a.EnqueueForHost("wf", "saga", nil, host)
 	}
@@ -200,8 +200,18 @@ func TestMidRollback_ReplacementInterruptedWhileWaitingDoesNotSettle(t *testing.
 			require.True(t, ran)
 			require.Equal(t, wqClaimed, wqState(t, c, "wf"), "not settled: the rollback is unfinished")
 			require.EqualValues(t, 1, compCalls.Load(), "only A's (still running) compensation")
+			joined := admitType(t, c, "r2", "new", "saga", "key")
+			require.False(t, joined.Created, "the key is still held")
+			require.Equal(t, "wf", joined.WorkflowID)
 		})
 	}
+}
+
+func admitType(t *testing.T, s *SQLiteStore, req, id, typ, key string) AdmissionResult {
+	t.Helper()
+	res, err := s.EnqueueOrJoin(context.Background(), Admission{RequestID: req, WorkflowID: id, Type: typ, BusinessKey: key})
+	require.NoError(t, err)
+	return res
 }
 
 // Round-6 review: a rollback that COMPLETED must settle the run, whatever cancelled the drive — otherwise every
@@ -236,8 +246,7 @@ func TestFinishedRollback_SettlesTheRun(t *testing.T) {
 				})).DependsOn("a")
 				return bld.Build()
 			}))
-			_, err := a.Enqueue("wf", "saga", nil)
-			require.NoError(t, err)
+			require.True(t, admitType(t, a, "r1", "wf", "saga", "key").Created)
 
 			drive, stop := context.WithCancel(context.Background())
 			defer stop()
@@ -250,13 +259,14 @@ func TestFinishedRollback_SettlesTheRun(t *testing.T) {
 			} else {
 				stop()
 			}
-			err = <-done
+			err := <-done
 			require.ErrorIs(t, err, context.Canceled)
 			var se *SagaError
 			require.Equal(t, tc.wantSagaErr, errors.As(err, &se))
 
 			require.Equal(t, tc.wantState, wqState(t, b, "wf"), "the finished rollback settled the run")
 			require.EqualValues(t, 1, calls.Load())
+			require.True(t, admitType(t, b, "r2", "fresh", "saga", "key").Created, "and freed its key")
 		})
 	}
 }
@@ -268,9 +278,8 @@ func TestFinishedRollback_FencedSettleIsNotADeadLetter(t *testing.T) {
 	dm := NewDispatchMetrics()
 	h := openSharedLeaseStores(t, 2, clk, WithDispatchMetrics(dm))
 	a, b := h[0], h[1]
-	_, err := a.Enqueue("wf", "saga", nil)
-	require.NoError(t, err)
-	_, err = a.ClaimNext("A", "saga")
+	require.True(t, admitType(t, a, "r1", "wf", "saga", "key").Created)
+	_, err := a.ClaimNext("A", "saga")
 	require.NoError(t, err)
 	clk.Advance(time.Minute)
 	_, err = b.ClaimNext("B", "saga")

@@ -235,7 +235,7 @@ func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workfl
 	// Expiry is read through the injected clock (liveness). A failure here is surfaced; the write
 	// txn will roll back.
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE leases SET expiry = ? WHERE workflow_id = ? AND fencing_token = ?`,
+		`UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1 WHERE workflow_id = ? AND fencing_token = ?`,
 		s.leaseExpiryNanos(), workflowID, held,
 	); err != nil {
 		return err
@@ -280,7 +280,7 @@ func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, o
 		// z4: never-claimed workflow → INSERT with token 1.
 		token := FencingToken(1)
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token) VALUES (?,?,?,?)`,
+			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token, lease_rev) VALUES (?,?,?,?,1)`,
 			workflowID, ownerID, s.leaseExpiryNanos(), int64(token)); err != nil {
 			return 0, fmt.Errorf("%w: claim insert: %w", ErrIO, err)
 		}
@@ -291,7 +291,7 @@ func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, o
 		// Lease LAPSED → re-claim: bump the token (this is what FENCES the old owner) + take it.
 		token := curToken + 1
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET owner_id=?, expiry=?, fencing_token=? WHERE workflow_id=?`,
+			`UPDATE leases SET owner_id=?, expiry=?, fencing_token=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`,
 			ownerID, s.leaseExpiryNanos(), int64(token), workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim reclaim: %w", ErrIO, err)
 		}
@@ -299,7 +299,7 @@ func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, o
 	case curOwner == ownerID:
 		// LIVE lease held by US (re-entrant) → idempotent: keep the token, refresh expiry.
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET expiry=? WHERE workflow_id=?`, s.leaseExpiryNanos(), workflowID); err != nil {
+			`UPDATE leases SET expiry=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`, s.leaseExpiryNanos(), workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim refresh: %w", ErrIO, err)
 		}
 		return curToken, nil
@@ -379,7 +379,7 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE leases SET expiry=? WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, // a RELEASED lease is never revived
+		`UPDATE leases SET expiry=?, lease_rev = lease_rev + 1 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, // a RELEASED lease is never revived
 		s.leaseExpiryNanos(), workflowID, int64(token))
 	if err != nil {
 		// This auto-commit UPDATE acquires the write lock itself; a loser past busy_timeout surfaces
@@ -417,7 +417,7 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.db.ExecContext(ctx,
-		`UPDATE leases SET owner_id='', expiry=0 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(token)); err != nil {
+		`UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(token)); err != nil {
 		return classifyTxErr("release", err) // SQLITE_BUSY → ErrBusy (transient, retryable); else ErrIO.
 	}
 	// Forget the cached token ONLY if it is the one released: a delayed Release of an older token must not erase

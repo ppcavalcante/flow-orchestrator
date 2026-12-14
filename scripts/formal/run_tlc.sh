@@ -51,6 +51,21 @@ CAPSTONES=(
   "DurableExecutorHardFail.cfg MCDurableExecutor      318"
   "M10DurableExecutor.cfg     MCM10DurableExecutor    14380"
   "M10FailResume.cfg          MCM10FailResume         915"
+  "M26KeyedAdmission.cfg      MCM26KeyedAdmission     27799"
+)
+
+# --- seeded-break negative controls (cfg -> model -> property that MUST be violated) ---
+# Each config switches ONE guard off; the run passes only if TLC reports exactly the named
+# property violated. Any other outcome — no error, a parse error, a different property — fails,
+# so a guard that stops mattering (or a model that stops parsing) cannot pass silently.
+NEGATIVES=(
+  "M26KeyedAdmissionBreakSplit.cfg     MCM26KeyedAdmission AtMostOneActivePerKey"
+  "M26KeyedAdmissionBreakLapse.cfg     MCM26KeyedAdmission AtMostOneActivePerKey"
+  "M26KeyedAdmissionBreakReplay.cfg    MCM26KeyedAdmission ReceiptsStable"
+  "M26KeyedAdmissionBreakOldPoller.cfg MCM26KeyedAdmission AtMostOneActivePerKey"
+  "M26KeyedAdmissionBreakTrigger.cfg   MCM26KeyedAdmission RequiredAdmitsNoUnkeyed"
+  "M26KeyedAdmissionBreakCapOrder.cfg  MCM26KeyedAdmission NoCapBlockWhileJoinable"
+  "M26KeyedAdmissionBreakClaimCap.cfg  MCM26KeyedAdmission CapNeverExceeded"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -135,8 +150,25 @@ main() {
     fi
   done
 
+  for row in "${NEGATIVES[@]}"; do
+    # shellcheck disable=SC2086
+    set -- $row; local cfg="$1" model="$2" prop="$3"
+    n=$((n + 1))
+    local md; md="$(mktemp -d)"
+    local out rc=0
+    out="$("$JAVA" -cp "$jar" tlc2.TLC -metadir "$md" -config "$cfg" "$model" 2>&1)" || rc=$?
+    rm -rf "$md"
+    if printf '%s' "$out" | grep -qE "^Error: (Invariant|Action property|Temporal properties?) ${prop} (is|was|were) violated"; then
+      printf 'PASS  %-28s %-22s violates %s (seeded break)\n' "$cfg" "$model" "$prop" | tee -a "$summary" >&2
+    else
+      failures=$((failures + 1))
+      printf 'FAIL  %-28s %-22s expected %s violated, rc=%s\n' "$cfg" "$model" "$prop" "$rc" | tee -a "$summary" >&2
+      printf '%s\n' "$out" | grep -iE 'error|violat|exception' | head -5 >&2 || true
+    fi
+  done
+
   log ""
-  log "TLC capstones: $((n - failures))/${n} passed  (summary: $summary)"
+  log "TLC capstones + seeded breaks: $((n - failures))/${n} passed  (summary: $summary)"
   [[ "$failures" -eq 0 ]]
 }
 
