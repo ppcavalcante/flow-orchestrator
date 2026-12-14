@@ -440,15 +440,28 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// skipped ⇒ the M17 claim path is byte-behavior-unchanged (CAP-05).
 		//
 		// CANCEL-EXEMPTION (F-P98-CR review, self-caught): a cancel_requested row reclaimed here is about to be
-		// TERMINALIZED `cancelled` (the BLOCKER-2 cleanup block below), NOT run — it will occupy NO slot. Gating
-		// its cleanup on cap availability would STRAND a cancelled parked child's terminalization (and thus its
-		// parent's failure-wake) behind a saturated cap. So a cancel-set candidate is NEVER cap-gated — it flows
-		// straight to claimLocked + the cancel-terminalize path. (A cancel-set row that is NOT a reclaim target
+		// TERMINALIZED `cancelled` (the BLOCKER-2 cleanup block below, or runNext's post-claim gate for a requeued
+		// pending one), NOT run — it will occupy NO slot. Gating its cleanup on cap availability would STRAND a
+		// cancelled parked child's terminalization (and thus its parent's failure-wake) behind a saturated cap. So
+		// a cancel-set candidate that is mere cleanup is not cap-gated — it flows straight to claimLocked + the
+		// cancel-terminalize path. One whose journal is MID-ROLLBACK is the exception (next comment). (A cancel-set row that is NOT a reclaim target
 		// is handled by its live owner's disposition gate, never reaching here.)
 		// D1 (2026-09-23): a HOST-SCOPED reclaim of a claimed row is a LAPSED host-bound row (a live one never
 		// matches the reclaim scan). Such a row stopped holding a slot when it lapsed (see claimWouldExceedCap),
 		// so re-driving it must re-acquire one — never an over-cap reclaim.
-		occupiesNewSlot := (state == wqPending || (state == wqClaimed && (parkedCol.Valid || host != ""))) && !cancelReqCol.Valid
+		// M26 review: a cancel-set row whose journal is MID-ROLLBACK is NOT cleanup — it is claimed to RUN the rest
+		// of its compensation, so it takes a slot like any other run and is cap-gated. That holds in BOTH states: a
+		// lapsed claimed row, and a pending one that MarkForRetry requeued mid-rollback (round-4 review).
+		cancelRollingBack := false
+		if cancelReqCol.Valid {
+			rb, rbErr := rollingBack(ctx, tx, wf)
+			if rbErr != nil {
+				return WorkItem{}, rbErr
+			}
+			cancelRollingBack = rb
+		}
+		cancelCleanup := cancelReqCol.Valid && !cancelRollingBack
+		occupiesNewSlot := (state == wqPending || (state == wqClaimed && (parkedCol.Valid || host != ""))) && !cancelCleanup
 		if occupiesNewSlot && !s.caps.isUnbounded() {
 			overCap, capErr := s.claimWouldExceedCap(ctx, tx, typ, wf, reclaimNow)
 			if capErr != nil {
@@ -497,7 +510,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			if serr := tx.QueryRowContext(ctx, `SELECT cancel_requested FROM work_queue WHERE workflow_id=?`, wf).Scan(&reqTS); serr != nil {
 				return WorkItem{}, classifyTxErr("claimnext cancel-check", serr)
 			}
-			if reqTS.Valid {
+			// EXCEPT a run whose journal is MID-ROLLBACK (M26 review): its owner died while compensating. Cancelling
+			// it here would leave completed nodes uncompensated while their effects
+			// stand. It is reclaimed like any lapsed row instead (cap-gated above); the new owner resumes the
+			// journal, which finishes the rollback (Execute → finishRollback), and disposeExecErr settles it as for
+			// the original owner (cancelled for a cancel-triggered rollback; a failure-triggered one stays failed).
+			if reqTS.Valid && !cancelRollingBack {
 				if _, terr := tx.ExecContext(ctx,
 					`UPDATE work_queue SET state='cancelled', updated_at=? WHERE workflow_id=? AND state='claimed'`,
 					unixNanoNow(), wf); terr != nil {
@@ -724,9 +742,14 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	defer s.mu.Unlock()
 	held := s.tokenState[workflowID]
 	if held == 0 {
-		// No claim of ours to fence (a non-claimed mp drive) → plain state CAS, inline under the held lock.
+		// No claim of ours to fence (a non-claimed mp drive) → state CAS, inline under the held lock — but NEVER
+		// while an owner holds the lease (M26 reviews): a handle that holds no claim must not terminalize a run
+		// another owner is driving. A LAPSED lease is not proof the owner is gone — a slow owner can still renew
+		// and keep running — so only a released lease (empty owner_id) or no lease row lets it settle. To take
+		// over a lapsed run, reclaim it (ClaimNext), which bumps the token and fences the old owner.
 		res, err := s.db.ExecContext(ctx,
-			`UPDATE work_queue SET state=?, updated_at=? WHERE workflow_id=? AND state=?`,
+			`UPDATE work_queue SET state=?, updated_at=? WHERE workflow_id=? AND state=?
+			   AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.owner_id<>'')`,
 			to, unixNanoNow(), workflowID, wqClaimed)
 		if err != nil {
 			return false, classifyTxErr("workqueue terminal", err)
@@ -812,7 +835,9 @@ func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued
 // DEC-M17-CANCEL: a cancel of a CLAIMED (already-running) item is REJECTED — it returns flipped=false
 // (the `WHERE state='pending'` guard matches 0 rows), a detectable "not cancellable", never a
 // mid-flight interruption. Cancelling an already-terminal or already-cancelled row is likewise a
-// detectable 0-row no-op.
+// detectable 0-row no-op. So is a pending run requeued MID-ROLLBACK (M26): the database refuses to cancel it
+// before its compensation finishes (trg_wq_pending_rollback_not_cancelled); it is claimed again and settled
+// when its rollback completes.
 func (s *SQLiteStore) CancelPending(workflowID string) (bool, error) {
 	return s.flipState(workflowID, wqPending, wqCancelled)
 }
@@ -899,6 +924,32 @@ func (s *SQLiteStore) CancelRunning(workflowID string) (requested bool, err erro
 	}
 	return n == 1, nil // 1 = the flag was set now; 0 = already-cancelled | already-terminal | not present.
 }
+
+// rollingBack reports whether workflowID's journal is mid-rollback (workflows.rolling_back=1), read through q (the
+// store's db, or a txn). A missing journal is not rolling back.
+func rollingBack(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, workflowID string) (bool, error) {
+	var rb sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT rolling_back FROM workflows WHERE id=?`, workflowID).Scan(&rb)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, classifyTxErr("rolling-back check", err)
+	}
+	return rb.Valid && rb.Int64 != 0, nil
+}
+
+// rollbackGuardSchema binds every writer, including older engine binaries: a run requeued (pending) MID-ROLLBACK is
+// not cancelled by CancelPending — that would leave its completed nodes uncompensated while their effects stand
+// (M26 review). The update is skipped (CancelPending reports false); the run is claimed again, finishes its
+// rollback, and is settled as for its original owner. Other pending cancels are unchanged.
+const rollbackGuardSchema = `
+CREATE TRIGGER IF NOT EXISTS trg_wq_pending_rollback_not_cancelled BEFORE UPDATE OF state ON work_queue
+    WHEN OLD.state = 'pending' AND NEW.state = 'cancelled'
+     AND EXISTS (SELECT 1 FROM workflows WHERE id = OLD.workflow_id AND rolling_back = 1)
+BEGIN SELECT RAISE(IGNORE); END;`
 
 // isCancelRequested reports whether a workflow's cancel_requested flag is SET (non-NULL). Lock-free BY
 // DESIGN — it does NOT hold s.mu (unlike the granular store methods): its callers (the cancelWatcher

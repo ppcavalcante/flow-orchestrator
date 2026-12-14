@@ -34,7 +34,36 @@ const missedSkip = "skip"
 
 // scheduleLeaseKey namespaces a schedule id into the shared M16 leases id-space so a schedule claim
 // (claimLocked) can never collide with a workflow lease (DEC-P100-FENCE-PER-SCHEDULE).
-func scheduleLeaseKey(id string) string { return "schedule:" + id }
+func scheduleLeaseKey(id string) string { return scheduleLeasePrefix + id }
+
+// scheduleLeasePrefix is RESERVED in the workflow id-space (M26 review): a workflow named "schedule:x" shared its
+// lease row with schedule x, so DeleteSchedule("x") released that workflow's lease. The reservedLeaseIDSchema
+// trigger refuses such a work_queue row for every writer, and Claim refuses such an id.
+const scheduleLeasePrefix = "schedule:"
+
+// sqlReservedIDMsg is the RAISE text of trg_wq_reserved_lease_prefix; classifyTxErr maps it to ErrValidation.
+const sqlReservedIDMsg = "flow-orchestrator: workflow id uses a reserved prefix"
+
+// reservedLeaseIDSchema binds every writer, including older engine binaries, to the reserved prefix.
+const reservedLeaseIDSchema = `
+CREATE TRIGGER IF NOT EXISTS trg_wq_reserved_lease_prefix
+BEFORE INSERT ON work_queue
+WHEN substr(NEW.workflow_id, 1, 9) = 'schedule:'
+BEGIN
+    SELECT RAISE(ABORT, '` + sqlReservedIDMsg + `');
+END;`
+
+// releaseScheduleLeaseTx expires (never deletes) a schedule's lease inside tx: the token survives, so the
+// next claim of a same-id schedule bumps past any stale poller's token (see SQLiteStore.Release). A LEGACY
+// workflow named "schedule:<id>" (created before the prefix was reserved) shares that lease row; when one exists
+// the lease may be the workflow's, so it is left alone (the schedule's own lease then simply lapses).
+func releaseScheduleLeaseTx(ctx context.Context, tx *sql.Tx, id string) error {
+	_, err := tx.ExecContext(ctx,
+		`UPDATE leases SET owner_id='', expiry=0 WHERE workflow_id=?1
+		   AND NOT EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=?1)
+		   AND NOT EXISTS (SELECT 1 FROM workflows WHERE id=?1)`, scheduleLeaseKey(id))
+	return err
+}
 
 // ErrSchedule is the typed schedule-config error sentinel (bad kind, empty id/type, unparseable spec).
 var ErrSchedule = fmt.Errorf("%w: invalid schedule", ErrValidation)
@@ -215,10 +244,15 @@ func (s *SQLiteStore) DeleteSchedule(id string) (bool, error) {
 	if err != nil {
 		return false, classifyTxErr("delete schedule", err)
 	}
-	if _, lerr := tx.ExecContext(ctx, `DELETE FROM leases WHERE workflow_id=?`, scheduleLeaseKey(id)); lerr != nil {
-		return false, classifyTxErr("delete schedule lease release", lerr)
-	}
 	n, _ := res.RowsAffected() //nolint:errcheck // modernc always returns it
+	// Release the schedule's lease ONLY when a schedule was actually deleted (M26 review: a missing id must touch
+	// nothing in the shared lease id-space), and EXPIRE it rather than delete it so a re-created schedule's next
+	// claim bumps the token past any stale poller (token monotonicity — see Release).
+	if n == 1 {
+		if lerr := releaseScheduleLeaseTx(ctx, tx, id); lerr != nil {
+			return false, classifyTxErr("delete schedule lease release", lerr)
+		}
+	}
 	if cerr := tx.Commit(); cerr != nil {
 		return false, classifyTxErr("delete schedule commit", cerr)
 	}
@@ -400,7 +434,7 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 		if _, derr := tx.ExecContext(ctx, `DELETE FROM schedules WHERE id=?`, id); derr != nil {
 			return false, classifyTxErr("fire oneshot delete", derr)
 		}
-		if _, lerr := tx.ExecContext(ctx, `DELETE FROM leases WHERE workflow_id=?`, scheduleLeaseKey(id)); lerr != nil {
+		if lerr := releaseScheduleLeaseTx(ctx, tx, id); lerr != nil {
 			return false, classifyTxErr("fire oneshot lease release", lerr)
 		}
 	case kind == schedOneshot: // !admit — cap-blocked

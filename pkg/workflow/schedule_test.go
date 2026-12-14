@@ -276,14 +276,22 @@ func TestSchedule_IntervalNoStall(t *testing.T) {
 }
 
 // TestSchedule_LeaseReleasedOnDeleteAndOneshot — review ph100-F4: a fired one-shot and a DeleteSchedule both
-// release the schedule's leases row (no unbounded leak; a same-id re-register can fire immediately).
+// release the schedule's lease, so a same-id re-register can fire immediately. Since M26 a release EXPIRES the
+// lease row (empty owner_id, expiry=0) instead of deleting it, so its fencing token survives and the re-created
+// schedule's claim bumps past any stale poller (token monotonicity). The retained row is one per distinct
+// schedule id — a recurring schedule reuses it across fires — so it does not grow with fires.
 func TestSchedule_LeaseReleasedOnDeleteAndOneshot(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
 	s := mkSchedStore(t, clk)
-	leaseExists := func(id string) bool {
+	leaseExists := func(id string) bool { // a lease someone HOLDS (released rows have owner_id='')
 		var n int
-		require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM leases WHERE workflow_id=?`, scheduleLeaseKey(id)).Scan(&n))
+		require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM leases WHERE workflow_id=? AND owner_id<>''`, scheduleLeaseKey(id)).Scan(&n))
 		return n > 0
+	}
+	tokenOf := func(id string) int64 {
+		var tok int64
+		require.NoError(t, s.db.QueryRow(`SELECT fencing_token FROM leases WHERE workflow_id=?`, scheduleLeaseKey(id)).Scan(&tok))
+		return tok
 	}
 
 	os1, err := NewOneshotSchedule("os1", "T", clk.Now().Add(time.Second))
@@ -308,6 +316,17 @@ func TestSchedule_LeaseReleasedOnDeleteAndOneshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, deleted)
 	require.False(t, leaseExists("iv1"), "DeleteSchedule releases the lease (matches its contract)")
+	before := tokenOf("iv1")
+
+	iv, err = NewIntervalSchedule("iv1", "T", time.Minute, clk.Now())
+	require.NoError(t, err)
+	_, err = s.CreateSchedule(iv)
+	require.NoError(t, err)
+	clk.Advance(2 * time.Minute)
+	fired, err = s.fireDueLocked(context.Background(), "iv1", "owner-2")
+	require.NoError(t, err)
+	require.True(t, fired, "a same-id re-created schedule fires immediately (no TTL wait)")
+	require.Greater(t, tokenOf("iv1"), before, "its claim bumps the token past the deleted schedule's")
 }
 
 // TestSchedule_PollerDrivesFire — the poller ticks on the FakeClock and fires a due schedule end-to-end.

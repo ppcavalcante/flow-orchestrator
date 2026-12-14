@@ -283,6 +283,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: schema: %w", ErrIO, err)
 	}
+	if _, err := db.ExecContext(ctx, reservedLeaseIDSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: reserved lease id schema: %w", ErrIO, err)
+	}
 	// M18 ph87: additive migration for the cancel_requested column. CREATE TABLE IF NOT EXISTS above
 	// gives NEW DBs the column, but an existing v0.16 work_queue predates it — ADD it idempotently. SQLite
 	// has no ADD COLUMN IF NOT EXISTS, so we run the ALTER and TOLERATE the "duplicate column name" error
@@ -333,6 +337,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		!strings.Contains(err.Error(), "duplicate column name") {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: owner_host migration: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, rollbackGuardSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: rollback guard schema: %w", ErrIO, err)
 	}
 	// M16 (ph75): resolve the lease-liveness clock + TTL (defaults when unset). Lease liveness only.
 	clock := dur.clock

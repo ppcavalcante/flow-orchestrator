@@ -247,7 +247,12 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// claim in the narrow window BETWEEN ClaimNext's scan and here. Re-check under this worker's own (just-
 	// granted) token: if cancel was requested, terminalize `cancelled` NOW rather than running it. Fencing-
 	// clean (we hold the current token → flipTerminalFenced lands). Cheap (one indexed read per claim).
-	if cancelled, cerr := store.isCancelRequested(ctx, item.WorkflowID); cerr == nil && cancelled {
+	// A run whose journal is MID-ROLLBACK is the exception (M26 review): it is driven so the rollback finishes —
+	// Execute resumes it via finishRollback and disposeExecErr settles the row exactly as for the original owner
+	// (cancelled for a cancel-triggered rollback; a failure-triggered one stays failed). Terminalizing it here
+	// would skip compensation.
+	if cancelled, cerr := store.isCancelRequested(ctx, item.WorkflowID); cerr == nil && cancelled &&
+		!store.mustFinishRollback(ctx, item.WorkflowID) {
 		_, _ = store.flipTerminalFenced(item.WorkflowID, wqCancelled) //nolint:errcheck // best-effort; token-guarded
 		// A cancelled child is TERMINAL → wake its parent so the parent renders the outcome (INV-01)
 		// and does not park forever (F-P94-02). deliverSubWorkflowCompletion re-reads the now-cancelled
@@ -331,7 +336,7 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// (fencing blocks the stale checkpoint, not the duplicate external call). Renew for as long as Execute runs;
 	// on ErrFencedOut ownership is already lost, so cancel the drive (it stops at the next level barrier). The
 	// heartbeat exits with Execute, so a PARKED row's lease still lapses to be reclaimed (unchanged).
-	go leaseHeartbeat(runCtx, cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
+	go leaseHeartbeat(cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
 
 	// M19 ph95 (F-P94-04): a queue child runs in THIS worker — a separate drive from its parent, so the
 	// parent's Registry + drive-stack ctx did NOT cross the dispatch. Thread both back: w.registry=reg so a
@@ -352,7 +357,7 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// lease-lapse) resumes it from the committed frontier, exactly the M10 durable-suspend contract.
 	// No completion signal is delivered (the child is NOT terminal — the parent stays parked until the
 	// child actually terminalizes). Release the drive lease so the reclaim scan can re-offer the row
-	// after the TTL lapses (a Released lease would fall out of the reclaim scan — leave it to lapse).
+	// after the TTL lapses (leave it to lapse rather than Release it, which would hand the row over at once).
 	if errors.Is(execErr, ErrSuspended) {
 		// A park is genuine DURABLE PROGRESS (the child reached a checkpoint-persisted suspend point),
 		// not a failed attempt — so RESET attempts to 0 (F-P94-01). Otherwise each park-reclaim cycle
@@ -512,9 +517,10 @@ func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, exec
 	// the parent-cancel path). Without this guard that cancel falls to the fail-closed MarkFailed below →
 	// healthy in-flight work is dead-lettered and never re-scanned (C2) → the moat's "at-least-once
 	// INVOCATION from the committed frontier" is violated on ordinary shutdown. Instead: leave the row
-	// `claimed`, touch NO queue state, and — critically — do NOT Release the lease. A Released (deleted)
-	// lease row would fall OUT of the reclaim scan (`state='claimed' AND EXISTS(leases.expiry < now)` needs
-	// the row present) → the item strands `claimed` forever. Leaving the lease intact lets it lapse on TTL →
+	// `claimed`, touch NO queue state, and do NOT Release the lease. (Before M26 a Release DELETED the lease row,
+	// which fell OUT of the reclaim scan — `EXISTS(leases.expiry < now)` needs the row — stranding the item
+	// `claimed` forever. Since M26 a release only expires the row, so that hazard is gone; the drain still leaves
+	// the lease alone and lets the TTL decide when a successor may take over.) Leaving the lease intact lets it lapse on TTL →
 	// D1's reclaim-broadening discovers it → RunNext resumes from the committed frontier (F3 skips re-seed) —
 	// the same C3-proven reclaim-after-death path. (A drain is indistinguishable from a crash at the queue
 	// layer, by design — lapsed≠dead, DEC-M16-D3; the eventual reclaim consuming an attempt is the existing,
@@ -541,9 +547,39 @@ func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, exec
 		// through to the existing AF1 leave-claimed. (Reads the FLAG, not the error type — so a genuine
 		// operator-cancel of a poison-flavored run still terminalizes cancelled, while an unset-flag poison
 		// stays poison → dead-lettered below, since poison is caught by the errors.As gate above this block.)
-		if cancelled, cerr := store.isCancelRequested(context.Background(), workflowID); cerr == nil && cancelled {
+		// Did THIS drive finish a rollback? finishRollback returns ErrRolledBack for a clean pass and a *SagaError
+		// (deliberately not ErrRolledBack) when a compensation failed — both are complete: nothing is left to
+		// compensate, and re-driving only reconstructs the same result from the journal (round-6 review).
+		var partial *SagaError
+		finishedRollback := errors.Is(execErr, ErrRolledBack) || errors.As(execErr, &partial)
+		cancelled, cerr := store.isCancelRequested(context.Background(), workflowID)
+		if cerr != nil {
+			return execErr // intent unknown → settle nothing; leave claimed, a reclaim re-derives the outcome (round-7 review)
+		}
+		if cancelled {
+			// A run whose journal is in rollback is settled only by the drive that FINISHED that rollback. One that
+			// never got there — cancelled while waiting for the drive lock held by an owner still compensating, or
+			// by a parent shutdown — must not settle it: that would free its business key while compensation is
+			// still running (round-5 review). Leave it claimed; a reclaim resumes and finishes the rollback. (The
+			// journal keeps rolling_back=1 after a COMPLETED rollback, so the flag alone cannot tell finished from
+			// unfinished — this drive's own result can.)
+			if !finishedRollback {
+				if rb, rerr := rollingBack(context.Background(), store.db, workflowID); rerr != nil || rb {
+					return execErr
+				}
+			}
 			_, _ = store.flipTerminalFenced(workflowID, wqCancelled) //nolint:errcheck // best-effort terminalize; a superseded flip is a fencing-safe 0-row no-op
 			return execErr                                           // operator-cancel → terminal cancelled (NOT a dead-letter; a distinct terminal disposition)
+		}
+		if finishedRollback {
+			// A shutdown/deadline triggered the saga and the rollback COMPLETED: there is nothing left to resume, so
+			// leaving it claimed would re-drive it forever (each reclaim reconstructs the same result) and hold its
+			// business key (round-6 review). It is settled `failed` — an undone run nobody cancelled, the same
+			// disposition as a rollback a node failure triggers; `cancelled` stays reserved for operator intent.
+			if flipped, _ := store.MarkFailed(workflowID); flipped { //nolint:errcheck // token-guarded; a superseded flip is a 0-row no-op
+				store.metrics.incDeadLetters() // only a flip that happened is a dead-letter (round-7 review)
+			}
+			return execErr
 		}
 		return execErr // no cancel intent → parent shutdown/deadline (AF1) → leave claimed for TTL-reclaim; no Release.
 	}
@@ -608,10 +644,14 @@ func seedInput(data *WorkflowData, input []byte) error {
 // runNext on the caller's goroutine and passed to leaseHeartbeat by value (see cancelPollIntervalForTest).
 var leaseHeartbeatIntervalForTest time.Duration
 
-// leaseHeartbeat renews workflowID's lease under token every leaseTTL/3 until `done` closes or runCtx ends.
+// leaseHeartbeat renews workflowID's lease under token every leaseTTL/3 until `done` closes (the drive returned)
+// or the lease is lost. It deliberately does NOT stop when runCtx is cancelled (M26 review): an operator cancel
+// cancels runCtx, but saga compensation then runs on its own context and can outlive it — stopping here let the
+// lease lapse mid-rollback and another worker reclaim a run that was still compensating. cancel stops the drive
+// on a lost lease.
 // ErrFencedOut (a re-claim superseded us) cancels the drive; any other renew error (e.g. ErrBusy) is transient
 // and retried on the next tick while the lease is still live.
-func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, token FencingToken, interval time.Duration) {
+func leaseHeartbeat(cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, token FencingToken, interval time.Duration) {
 	if interval <= 0 {
 		interval = store.leaseTTL / 3
 	}
@@ -624,8 +664,6 @@ func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-ch
 		select {
 		case <-done:
 			return
-		case <-runCtx.Done():
-			return
 		case <-ticker.C:
 			if err := store.Renew(workflowID, token); errors.Is(err, ErrFencedOut) {
 				cancel() // lost ownership → stop driving; the successor owns the row.
@@ -633,4 +671,12 @@ func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-ch
 			}
 		}
 	}
+}
+
+// mustFinishRollback reports whether a cancel-requested run must still be driven because its journal is
+// mid-rollback. An unreadable journal flag counts as "must drive": a lost cancel is recoverable, skipped
+// compensation is not.
+func (s *SQLiteStore) mustFinishRollback(ctx context.Context, workflowID string) bool {
+	rb, err := rollingBack(ctx, s.db, workflowID)
+	return err != nil || rb
 }

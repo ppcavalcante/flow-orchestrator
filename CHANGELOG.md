@@ -92,6 +92,26 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   §15.R1 — requested by a downstream consumer.)
 
 **Fixed:**
+- **Lease fencing no longer resets or yields to a stale owner** (found in the M26 review). `Release` and a
+  schedule's lease release used to DELETE the lease row, so the next claim restarted at token 1 and a stale
+  owner holding token 1 passed the `fencing_token <= held` guards; leases are now expired, never deleted, and
+  a released lease is never revived by `Renew` nor listed as a worker. A handle holding no claim can no longer
+  terminalize a run while any owner holds its lease — a lapsed lease is not proof the owner is gone; reclaim it.
+  A delayed `Release` of an older token no longer erases the handle's newer claim.
+- **A cancelled run is no longer abandoned mid-compensation.** The lease heartbeat used to stop when the run was
+  cancelled, while compensation was still running, so the lease lapsed and another worker cancelled the
+  still-compensating run. The heartbeat now runs until the drive returns; and if an owner dies mid-rollback, the
+  reclaimer resumes the journal and finishes the rollback instead of marking the run cancelled (taking a
+  concurrency slot like any run). A run requeued to `pending` mid-rollback can no longer be cancelled by
+  `CancelPending` (it reports `false`; enforced by the database for every engine version) — it is claimed
+  again and settled once its compensation completes. A replacement drive interrupted before it finishes a
+  rollback (for example while waiting for a slow owner's drive lock) no longer settles the run either. A
+  rollback that did complete always settles it — including one where a compensation failed (`cancelled` for
+  an operator cancel), and one a graceful shutdown triggered (`failed`; it used to be left `claimed` and
+  re-driven forever).
+- **The schedules' lease namespace is reserved.** A workflow id starting with `schedule:` is refused
+  (`ErrValidation`, also by the database for every writer), so a workflow can no longer share — and steal or
+  release — a schedule's lease; deleting a schedule spares a pre-existing workflow of that name.
 - **A long-running node no longer loses its lease mid-flight.** Leases were renewed only on a checkpoint, so a
   single node running longer than the lease TTL (default 30s — e.g. an AI-judge call) let a second worker reclaim
   and re-run it while the first was still running; fencing rejected the stale checkpoint but not the duplicate

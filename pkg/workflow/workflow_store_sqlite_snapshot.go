@@ -167,7 +167,7 @@ func scanStuckTx(ctx context.Context, tx *sql.Tx, now, olderThan int64, register
 func scanWorkersTx(ctx context.Context, tx *sql.Tx, now int64) ([]WorkerInfo, error) {
 	rows, err := tx.QueryContext(ctx,
 		`SELECT owner_id, count(*), sum(CASE WHEN expiry >= ? THEN 1 ELSE 0 END)
-		 FROM leases GROUP BY owner_id ORDER BY owner_id`, now)
+		 FROM leases WHERE owner_id<>'' GROUP BY owner_id ORDER BY owner_id`, now) // released leases (owner_id='') are no worker
 	if err != nil {
 		return nil, fmt.Errorf("%w: snapshot workers: %w", ErrIO, err)
 	}

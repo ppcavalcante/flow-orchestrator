@@ -70,6 +70,9 @@ func classifyTxErr(op string, err error) error {
 	if isBusy(err) {
 		return fmt.Errorf("%w: %s: %w", ErrBusy, op, err)
 	}
+	if strings.Contains(err.Error(), sqlReservedIDMsg) { // trg_wq_reserved_lease_prefix: a caller error, not IO
+		return fmt.Errorf("%w: %s: workflow id uses the reserved %q prefix: %w", ErrValidation, op, scheduleLeasePrefix, err)
+	}
 	return fmt.Errorf("%w: %s: %w", ErrIO, op, err)
 }
 
@@ -213,11 +216,14 @@ func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workfl
 	if held == 0 {
 		return nil // this process holds no claim on this workflow → nothing to fence.
 	}
-	var current FencingToken
-	err := tx.QueryRowContext(ctx, `SELECT fencing_token FROM leases WHERE workflow_id = ?`, workflowID).Scan(&current)
+	var (
+		current FencingToken
+		owner   string
+	)
+	err := tx.QueryRowContext(ctx, `SELECT fencing_token, owner_id FROM leases WHERE workflow_id = ?`, workflowID).Scan(&current, &owner)
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		// We believe we hold a token but the lease row is gone (Released/deleted). Treat as
+	case errors.Is(err, sql.ErrNoRows), err == nil && owner == "":
+		// We believe we hold a token but the lease is gone or RELEASED (owner_id=''). Treat as
 		// fenced — our claim is no longer authoritative.
 		return ErrFencedOut
 	case err != nil:
@@ -314,6 +320,10 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 	if err := validateWorkflowID(workflowID); err != nil {
 		return 0, err
 	}
+	if strings.HasPrefix(workflowID, scheduleLeasePrefix) {
+		// The prefix is the schedules' lease namespace (M26 review): claiming it would share a schedule's lease.
+		return 0, fmt.Errorf("%w: workflow id %q uses the reserved %q prefix", ErrValidation, workflowID, scheduleLeasePrefix)
+	}
 	// AUD-003 / P-08: reject an empty ownerID. claimLocked treats equal owner
 	// strings as a re-entrant (same-process) re-claim, so two INDEPENDENT stores
 	// both claiming with ownerID=="" would each be handed the same live lease and
@@ -369,7 +379,7 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE leases SET expiry=? WHERE workflow_id=? AND fencing_token=?`,
+		`UPDATE leases SET expiry=? WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, // a RELEASED lease is never revived
 		s.leaseExpiryNanos(), workflowID, int64(token))
 	if err != nil {
 		// This auto-commit UPDATE acquires the write lock itself; a loser past busy_timeout surfaces
@@ -388,9 +398,14 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 	return nil
 }
 
-// Release implements ClaimStore: drop the lease iff the caller still holds token (best-effort
+// Release implements ClaimStore: give up the lease iff the caller still holds token (best-effort
 // clean handoff so a successor need not wait for expiry) + clear this process's tokenState. A
-// no-op DELETE (already superseded) is fine — the successor already owns a higher token.
+// no-op (already superseded) is fine — the successor already owns a higher token.
+//
+// The row is EXPIRED, never deleted (M26 review: token monotonicity). Deleting it made the next claim
+// restart at token 1, so a stale owner still holding an old token 1 passed every `fencing_token <= held`
+// guard against the NEW owner. A released lease keeps its token (an empty owner_id and expiry=0 mark it
+// released), so the next claim takes the lapsed path and bumps the token past every earlier holder.
 func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	if !s.dur.mp {
 		return fmt.Errorf("%w: Release requires a multi-process store", ErrValidation)
@@ -402,9 +417,13 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.db.ExecContext(ctx,
-		`DELETE FROM leases WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(token)); err != nil {
+		`UPDATE leases SET owner_id='', expiry=0 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(token)); err != nil {
 		return classifyTxErr("release", err) // SQLITE_BUSY → ErrBusy (transient, retryable); else ErrIO.
 	}
-	delete(s.tokenState, workflowID)
+	// Forget the cached token ONLY if it is the one released: a delayed Release of an older token must not erase
+	// this handle's newer claim (M26 review — it made the new owner's MarkDone a silent no-op).
+	if s.tokenState[workflowID] == token {
+		delete(s.tokenState, workflowID)
+	}
 	return nil
 }

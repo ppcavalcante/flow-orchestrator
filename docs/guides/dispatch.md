@@ -234,8 +234,16 @@ The lease lapses on its TTL, the reclaim scan rediscovers the `claimed`-but-laps
 successor resumes it from the committed frontier. **Graceful shutdown never loses in-flight work** —
 a drain is indistinguishable from a crash at the queue layer, by design.
 
-(The nuance that makes this safe: a *released* lease row would fall out of the reclaim scan and
-strand the item `claimed` forever, so the drain deliberately leaves the lease intact to lapse.)
+(The drain deliberately leaves the lease intact to lapse, so a successor takes over only after the TTL. Before
+M26 this was also what kept the item reclaimable at all — a released lease row was deleted and fell out of the
+reclaim scan; a release now only expires the row, keeping its fencing token.)
+
+**One exception — a saga the shutdown rolled back.** If the cancel reaches a workflow with compensations,
+its saga rolls back on the spot. When that rollback **completes**, nothing is left to resume (a successor
+would only rebuild the same result), so the run is settled `failed` — the same disposition as a rollback a
+node failure triggers. `cancelled` is reserved for an operator's
+`CancelRunning`. A rollback the shutdown interrupts before it completes is left `claimed` as above, and a
+successor finishes it.
 
 ## Stuck-work visibility
 
