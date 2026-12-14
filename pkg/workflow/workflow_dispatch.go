@@ -320,13 +320,18 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// watcher is dispatch-layer only (it calls the store flag-read + the ctx cancel, never into Execute/dag).
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go cancelWatcher(runCtx, cancel, done, store, item.WorkflowID)
+	// The test-overridable intervals are read HERE, on the caller's goroutine, and passed in by value. The
+	// goroutines below are not joined (they exit on `done`), so a read inside them had no happens-before edge
+	// to a later test's override — a cross-test data race (CI -race, 2026-11-17, TestQueueSubWorkflow_
+	// CancelPropagation vs a watcher left over from the previous test).
+	pollEvery, heartbeatEvery := cancelPollIntervalForTest, leaseHeartbeatIntervalForTest
+	go cancelWatcher(runCtx, cancel, done, store, item.WorkflowID, pollEvery)
 	// LEASE HEARTBEAT (2026-09-23 defect D2): leases otherwise renew only on a checkpoint, so ONE node running
 	// longer than the TTL let its lease lapse and a second worker reclaim + re-run it while this one still ran
 	// (fencing blocks the stale checkpoint, not the duplicate external call). Renew for as long as Execute runs;
 	// on ErrFencedOut ownership is already lost, so cancel the drive (it stops at the next level barrier). The
 	// heartbeat exits with Execute, so a PARKED row's lease still lapses to be reclaimed (unchanged).
-	go leaseHeartbeat(runCtx, cancel, done, store, item.WorkflowID, item.Token)
+	go leaseHeartbeat(runCtx, cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
 
 	// M19 ph95 (F-P94-04): a queue child runs in THIS worker — a separate drive from its parent, so the
 	// parent's Registry + drive-stack ctx did NOT cross the dispatch. Thread both back: w.registry=reg so a
@@ -445,14 +450,15 @@ func deliverSubWorkflowCompletion(store *SQLiteStore, item WorkItem) {
 const cancelPollInterval = 500 * time.Millisecond
 
 // cancelPollIntervalForTest is the poll interval the watcher actually uses; it defaults to
-// cancelPollInterval and is overridden ONLY by tests (to avoid a 500ms wait). Production reads the const.
+// cancelPollInterval and is overridden ONLY by tests (to avoid a 500ms wait). Read only by runNext on the
+// caller's goroutine and passed to the watcher by value — never read from inside a detached goroutine.
 var cancelPollIntervalForTest = cancelPollInterval
 
 // cancelWatcher polls cancel_requested for workflowID and cancels the run ctx on observing SET. It exits
 // on `done` (Execute returned) OR runCtx cancellation OR the flag firing — leak-free. A read error is
 // ignored (best-effort; the next poll retries; the store is authoritative on the terminal disposition).
-func cancelWatcher(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string) {
-	ticker := time.NewTicker(cancelPollIntervalForTest)
+func cancelWatcher(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, pollEvery time.Duration) {
+	ticker := time.NewTicker(pollEvery)
 	defer ticker.Stop()
 	for {
 		select {
@@ -598,14 +604,14 @@ func seedInput(data *WorkflowData, input []byte) error {
 	return nil
 }
 
-// leaseHeartbeatIntervalForTest overrides the lease heartbeat period (0 = leaseTTL/3). Tests only.
+// leaseHeartbeatIntervalForTest overrides the lease heartbeat period (0 = leaseTTL/3). Tests only. Read only by
+// runNext on the caller's goroutine and passed to leaseHeartbeat by value (see cancelPollIntervalForTest).
 var leaseHeartbeatIntervalForTest time.Duration
 
 // leaseHeartbeat renews workflowID's lease under token every leaseTTL/3 until `done` closes or runCtx ends.
 // ErrFencedOut (a re-claim superseded us) cancels the drive; any other renew error (e.g. ErrBusy) is transient
 // and retried on the next tick while the lease is still live.
-func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, token FencingToken) {
-	interval := leaseHeartbeatIntervalForTest
+func leaseHeartbeat(runCtx context.Context, cancel context.CancelFunc, done <-chan struct{}, store *SQLiteStore, workflowID string, token FencingToken, interval time.Duration) {
 	if interval <= 0 {
 		interval = store.leaseTTL / 3
 	}
