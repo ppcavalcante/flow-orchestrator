@@ -411,8 +411,10 @@ func TestStartEndOperation_Enabled(t *testing.T) {
 	if stats.TotalTimeNs <= 0 || stats.MaxTimeNs <= 0 {
 		t.Fatalf("timing not accumulated: total=%d max=%d", stats.TotalTimeNs, stats.MaxTimeNs)
 	}
-	// Min must have been normalized off the max-int64 sentinel.
-	if stats.MinTimeNs <= 0 || stats.MinTimeNs > stats.MaxTimeNs {
+	// Min must have been normalized off the max-int64 sentinel. Zero is a legitimate minimum: the second operation
+	// has no sleep, so on a loaded machine its start and end can read the same monotonic instant (seen in a full
+	// local run: min=0 max=1146583). A sentinel left in place is > MaxTimeNs and still fails here.
+	if stats.MinTimeNs < 0 || stats.MinTimeNs > stats.MaxTimeNs {
 		t.Fatalf("min not normalized: min=%d max=%d", stats.MinTimeNs, stats.MaxTimeNs)
 	}
 }
