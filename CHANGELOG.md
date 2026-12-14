@@ -141,6 +141,9 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
 - **The schedules' lease namespace is reserved.** A workflow id starting with `schedule:` is refused
   (`ErrValidation`, also by the database for every writer), so a workflow can no longer share — and steal or
   release — a schedule's lease; deleting a schedule spares a pre-existing workflow of that name.
+- **A schedule whose next run id is already taken is paused**, with an error naming the run id. Such a fire
+  used to vanish silently (an existing queue row) or queue a run over an unrelated journal-only workflow, which
+  a worker would then resume.
 - **A long-running node no longer loses its lease mid-flight.** Leases were renewed only on a checkpoint, so a
   single node running longer than the lease TTL (default 30s — e.g. an AI-judge call) let a second worker reclaim
   and re-run it while the first was still running; fencing rejected the stale checkpoint but not the duplicate

@@ -480,6 +480,26 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 	}
 	if admit && doEnqueue && !joined {
 		runID := scheduledRunID(id, firedSlot)
+		// RUN-ID COLLISION (M26 review): the fire and its advance share one txn, so an existing row under this
+		// slot's run id was written by someone else — unrelated queued work, or a journal-only workflow that a fresh
+		// queue row would wrongly resume. Consuming the slot would lose the fire silently, and inserting over a
+		// journal would hijack it. Quarantine instead (same fail-safe as a corrupt spec): pause + commit + error.
+		var taken int
+		if qerr := tx.QueryRowContext(ctx,
+			`SELECT (SELECT COUNT(*) FROM work_queue WHERE workflow_id=?) + (SELECT COUNT(*) FROM workflows WHERE id=?)`,
+			runID, runID).Scan(&taken); qerr != nil {
+			return false, classifyTxErr("fire run id collision check", qerr)
+		}
+		if taken > 0 {
+			if _, perr := tx.ExecContext(ctx, `UPDATE schedules SET paused=?, updated_at=? WHERE id=?`, schedPaused, unixNanoNow(), id); perr != nil {
+				return false, classifyTxErr("fire collision pause", perr)
+			}
+			if cerr := tx.Commit(); cerr != nil {
+				return false, classifyTxErr("fire collision commit", cerr)
+			}
+			committed = true
+			return false, fmt.Errorf("%w: schedule %q paused: its run id %q is already used by another workflow", ErrSchedule, id, runID)
+		}
 		inserted, eerr := s.enqueueRunLocked(ctx, tx, runID, targetType, input, businessKey)
 		if eerr != nil {
 			return false, eerr
