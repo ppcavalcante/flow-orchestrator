@@ -183,7 +183,7 @@ func (p *recordingProvider) allRecordedText() string {
 			if v.Type() == attribute.STRING {
 				b.WriteString(v.AsString())
 			} else {
-				b.WriteString(v.Emit())
+				b.WriteString(v.String())
 			}
 			b.WriteByte('\n')
 		}

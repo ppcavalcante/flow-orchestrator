@@ -13,11 +13,11 @@ on:
 permissions:
   contents: read
 
-# GOTOOLCHAIN=local (AUD-051): go.mod carries `toolchain go1.25.11` so a
+# GOTOOLCHAIN=local (AUD-051): go.mod carries `toolchain go1.26.12` so a
 # CONTRIBUTOR on GOTOOLCHAIN=auto is nudged to the patched toolchain. In CI the
 # Go version is pinned EXPLICITLY per job via setup-go, so `local` keeps that pin
-# authoritative and stops the directive from silently auto-upgrading the 1.25.0
-# matrix arm — which exists precisely to test the language floor, not 1.25.11.
+# authoritative and stops the directive from silently auto-upgrading the 1.26.0
+# matrix arm — which exists precisely to test the language floor, not 1.26.12.
 env:
   GOTOOLCHAIN: local
 
@@ -28,15 +28,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.25.0 = the go.mod floor (lowest supported) — RAISED from 1.24 in M15:
-        # modernc.org/sqlite v1.53.0's own go.mod requires `go 1.25.0`, so our module
-        # directive is now `go 1.25.0` and a 1.24 toolchain can no longer build it.
-        # 1.25.11 = the release/build toolchain, pinned to a patched release (>=1.25.11,
-        # the govulncheck stdlib-advisory ceiling) — see DEC-M5-toolchain. Testing both
-        # arms preserves cross-toolchain coverage (det-tax alloc counts drift across Go
-        # minor versions; the det-tax calibration is go1.25-consistent so a 1.25.0 floor
-        # arm is clean).
-        go: [ '1.25.0', '1.25.11' ]
+        # 1.26.0 = the go.mod floor (lowest supported) — RAISED from 1.25 (2026-12):
+        # GO-2026-6974 (OpenTelemetry, reachable from our tracing) is fixed only in
+        # otel v1.47.0+, whose go.mod requires `go 1.26.0`; Go 1.25 is also out of
+        # upstream support. (Earlier: raised 1.24 -> 1.25 in M15 for modernc.org/sqlite.)
+        # 1.26.12 = the release/build toolchain, pinned to a patched release (the
+        # govulncheck stdlib-advisory ceiling) — see DEC-M5-toolchain. Testing both
+        # arms preserves cross-toolchain coverage (det-tax alloc counts can drift across
+        # Go minor versions; the det-tax gate enforces on go1.25+, so both arms enforce).
+        go: [ '1.26.0', '1.26.12' ]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -95,15 +95,14 @@ jobs:
       # covered by the ordinary `go test` / `-race` steps above. There is nothing tag-specific left
       # to run.
       - name: govulncheck (symbol-scan blocking)
-        # Scoped to the 1.25.11 (release/build) toolchain ON PURPOSE — do NOT
+        # Scoped to the 1.26.12 (release/build) toolchain ON PURPOSE — do NOT
         # un-scope this. A stdlib-advisory gate must reflect the toolchain we
-        # actually RELEASE with (1.25.11, govulncheck-clean), not the EOL 1.24
-        # floor arm: 1.24 is out of Go's support window, and the called stdlib
-        # advisory GO-2026-4602 (os.ReadDir) has NO 1.24 backport (fixed only in
-        # go1.25.8/1.26.1), so running this on 1.24.x is a PERMANENT false red.
-        # The 1.24.x arm still gets full build/vet/gofmt/test-race floor
-        # coverage; only the stdlib-vuln gate is 1.25.11-only.
-        if: matrix.go == '1.25.11'
+        # actually RELEASE with (1.26.12, govulncheck-clean), not the unpatched
+        # x.y.0 floor arm, which carries stdlib advisories fixed only in later
+        # patch releases — running the gate there is a PERMANENT false red.
+        # The floor arm still gets full build/vet/gofmt/test-race coverage;
+        # only the stdlib-vuln gate is 1.26.12-only.
+        if: matrix.go == '1.26.12'
         run: |
           # Pin the gate tool itself (A2) — @latest would let the scanner drift,
           # making a green/red result non-reproducible across runs.
@@ -120,7 +119,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
           cache: true
       - name: Install FlatBuffers compiler
         run: |
@@ -144,7 +143,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
           cache: true
       - name: Install FlatBuffers compiler
         run: |
@@ -185,7 +184,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
           cache: true
       - name: Install FlatBuffers compiler
         run: |
@@ -243,7 +242,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
           cache: true
       - name: Install FlatBuffers compiler
         run: |
@@ -314,7 +313,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
           cache: true
       - name: Install FlatBuffers compiler
         run: |

@@ -269,9 +269,9 @@ nothing.
   network and is deterministic in CI.
 
 The bridge code is byte-identical across these choices — only the host's reader
-and exporter differ. The library pins the OTel **API** at `v1.40.0` (the last
-release on `go 1.24.0`); a host should use matching `v1.40.0` SDK packages to
-stay on a single, consistent OTel release.
+and exporter differ. The library pins the OTel **API** at `v1.48.0` (raised from `v1.40.0` to close
+GO-2026-6974; it requires `go 1.26.0`); a host should use matching `v1.48.0` SDK
+packages to stay on a single, consistent OTel release.
 
 ### Runnable example
 

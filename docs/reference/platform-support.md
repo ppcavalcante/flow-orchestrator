@@ -7,7 +7,7 @@ Unix. Use this matrix rather than assuming parity.
 
 ## Toolchain & architecture
 
-- **Go**: module floor **1.25.0** (the `go` directive in `go.mod`). Build and test on 1.25.x.
+- **Go**: module floor **1.26.0** (the `go` directive in `go.mod`). Build and test on 1.26.x.
 - **Reference architecture**: `arm64` — the ratified measurement arch for the performance
   ceilings (`perf_ceiling_test.go`). CI additionally runs `amd64` (linux), which is the
   release-gating architecture. Numeric fidelity is exercised on both (an int64-via-float64

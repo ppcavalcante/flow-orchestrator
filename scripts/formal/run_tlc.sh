@@ -27,8 +27,14 @@ set -euo pipefail
 # Pin BOTH the version and its content hash. The version selects the release;
 # the SHA-256 is the reproducibility gate — a jar that does not match is refused
 # rather than silently model-checked with an unknown tool.
-TLA_TOOLS_VERSION="v1.8.0"
-TLA_TOOLS_SHA256="ab323b79802aedc3203b3f9af37c6aca3ed43f4e0225b36f2aa77b26de46c05f"
+#
+# Pin a STABLE (non-prerelease) release only. Upstream's `v1.8.0` is a rolling
+# prerelease whose jar is rebuilt in place: on 2026-12-13 it was replaced, the
+# pinned hash stopped matching, and this gate went red with no change here. The
+# capstones were re-run on v1.7.4 and on the previously pinned v1.8.0 jar
+# (sha256 ab323b79…c05f): 8/8 pass on both with identical state counts.
+TLA_TOOLS_VERSION="v1.7.4"
+TLA_TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLA_TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_TOOLS_VERSION}/tla2tools.jar"
 
 # --- verified capstone table (cfg -> model module) --------------------------

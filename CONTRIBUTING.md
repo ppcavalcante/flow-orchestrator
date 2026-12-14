@@ -15,7 +15,7 @@ are expected to uphold it. Report unacceptable behavior to `research@martila.io`
 
 Requirements:
 
-- **Go 1.24** (matches `go.mod` and CI).
+- **Go 1.26+** — the `go` directive in `go.mod` is authoritative (CI tests the floor and the pinned release toolchain).
 - The **FlatBuffers compiler** (`flatc`) — needed to regenerate the serialization code.
   On Debian/Ubuntu: `sudo apt-get install -y flatbuffers-compiler`.
 

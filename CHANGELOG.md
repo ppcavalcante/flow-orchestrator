@@ -128,6 +128,12 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   not dispatch or roll back an older binary against a database with active host-bound work. Old-database
   readability by the new engine is not the same as safe mixed-version dispatch.
 
+**Changed (BREAKING):**
+- **Minimum Go version is now 1.26.0** (was 1.25.0); the release toolchain is `go1.26.12`. Forced by the
+  OpenTelemetry security fix below — every fixed OTel release (v1.47.0+) declares `go 1.26.0` — and Go 1.25
+  is out of upstream support. CI now tests `1.26.0` (floor) and `1.26.12` (release). *Migration:* build with
+  Go 1.26 or newer; no API changes.
+
 **Removed (BREAKING):**
 - **`ScheduleSpec.WithCatchupOnce()`** (AUD-067). It was a `RESERVED:` public method that durably
   recorded a `missed_policy='catchup'` intent the engine never acted on — a public promise of behavior
@@ -136,6 +142,22 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   catch-up can be added **additively** later, when it actually does something. *Migration:* delete any
   `.WithCatchupOnce()` call — behavior is unchanged (it was already a no-op). With this removed, the
   intended-public surface now carries **no** `RESERVED:`/`EXPERIMENTAL:` markers (see STABILITY.md).
+
+**Security:**
+- **OpenTelemetry raised `v1.40.0` → `v1.48.0`** to close **GO-2026-6974** (CVE-2026-128085 /
+  GHSA-q7gw-24fr-5p69: an `AttributeValueLengthLimit` bypass via U+FFFD runes), which `govulncheck` reports
+  as reachable from the tracing calls in `DAG.Execute` and the level executor. Hosts using the OTel SDK should
+  move to matching `v1.48.0` packages. Minimum-version-selection also lifts `testify` to `v1.12.1` and
+  `golang.org/x/sys` to `v0.50.0`.
+
+**CI:**
+- **TLC capstones pin the stable TLA+ tools `v1.7.4`** (was `v1.8.0`). Upstream's `v1.8.0` is a rolling
+  prerelease whose jar was rebuilt in place on 2026-12-13, so the SHA-256 pin stopped matching and the
+  blocking formal-models gate went red with no change in this repo. All 8 capstones pass on `v1.7.4` with
+  state counts identical to the previously pinned jar.
+- **Fixed a cross-test data race that intermittently failed the `-race` gate**: `RunNext`'s cancel-watcher
+  and lease-heartbeat goroutines read test-overridable interval variables themselves; they are now read by
+  the caller and passed in. No production behavior change.
 
 ## [0.22.4-alpha] — 2026-08-12
 

@@ -6,7 +6,7 @@ This guide provides detailed instructions for installing Flow Orchestrator in va
 
 Flow Orchestrator requires:
 
-- Go 1.25 or higher
+- Go 1.26 or higher
 - A working Go development environment
 
 You can check your Go version with:
