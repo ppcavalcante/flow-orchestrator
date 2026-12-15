@@ -283,6 +283,13 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 		// never a nil-DAG drive. Mirrors the queue path's nil-child guard.
 		return failClaimedItem(store, item, fmt.Errorf("%w: factory for type %q returned a nil DAG", ErrValidation, item.Type))
 	}
+	// M26 R8: a queued child pinned to a definition version runs only on that version, checked before any of its
+	// actions. A worker whose registry builds another version fails the child loudly (its parent then renders
+	// the failure) rather than run a definition its parent did not expect.
+	if item.childVersion != "" && dag.DefinitionVersion() != item.childVersion {
+		return failClaimedItem(store, item, &ChildVersionMismatchError{ChildID: item.WorkflowID, Type: item.Type,
+			Expected: item.childVersion, Actual: dag.DefinitionVersion()})
+	}
 
 	// Seed the input as KV BEFORE Execute — but ONLY on a truly-FRESH run (no existing journal). The
 	// data-only pre-Save mechanism (grounded in executeLocked's fresh-run init: there is no external hook

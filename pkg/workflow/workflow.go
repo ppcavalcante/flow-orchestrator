@@ -469,6 +469,17 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	// fresh and overwrite the persisted state on the next Save, losing it.
 	// Propagate it so a corrupt resume surfaces instead of masquerading as a
 	// clean first run.
+	// M26 R8: the journal revision, read BEFORE the load, so a write that lands after it — before or during the
+	// load, or while a migration hook runs — makes the conditional identity write below refuse.
+	var journalRev int64
+	idSaver, conditionalIdentity := w.Store.(identitySaver)
+	if conditionalIdentity {
+		rev, rerr := idSaver.journalRevision(w.WorkflowID)
+		if rerr != nil {
+			return fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr)
+		}
+		journalRev = rev
+	}
 	if w.Store != nil {
 		existingData, err := w.Store.Load(w.WorkflowID)
 		switch {
@@ -508,26 +519,95 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		// compatible: an old checkpoint carries no digest and keeps the node-name-only
 		// behaviour. The current digest is stamped into the data so a future resume can
 		// compare it (engine metadata under a reserved key, interim — AUD-018).
+		// M26 R8: a queued child pinned to a definition version runs only on that version — on every drive
+		// entry, not only RunNext's (a host may claim with ClaimNext and drive the workflow itself).
+		if pr, ok := w.Store.(childPinReader); ok {
+			pin, pinned, err := pr.pinnedChildVersion(w.WorkflowID)
+			if err != nil {
+				return fmt.Errorf("read the definition pin of %q: %w", w.WorkflowID, err)
+			}
+			if pinned && w.dag.DefinitionVersion() != pin {
+				return &ChildVersionMismatchError{ChildID: w.WorkflowID, Expected: pin, Actual: w.dag.DefinitionVersion()}
+			}
+		}
+		// M26 R8: validate under the CURRENT owner. A handle whose claim was superseded (a reclaim while it was
+		// building the graph or waiting for the drive lock) is refused here, before any action, compensation,
+		// signal acknowledgement or identity write — not at its first checkpoint, after effects. A claim lost
+		// after this point is caught at the next fenced write, as before.
+		if ov, ok := w.Store.(ownershipVerifier); ok {
+			if err := ov.verifyOwnership(w.WorkflowID); err != nil {
+				return err
+			}
+		}
+		// M26 R8: and the snapshot must still be the journal's current state — on EVERY resume, not only one that
+		// writes an identity. Another drive (unclaimed, or one that claimed, migrated, finished and released since
+		// this drive read the revision) may have moved it; acting on the old snapshot would repeat its actions and
+		// write the old state back. A write after this point is still ordered only by a claim: hold one (RunNext,
+		// WithMultiProcessLocker) to exclude concurrent drives.
+		if conditionalIdentity {
+			cur, rerr := idSaver.journalRevision(w.WorkflowID)
+			if rerr != nil {
+				return fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr)
+			}
+			if cur != journalRev {
+				return fmt.Errorf("%w: workflow %q; nothing ran — re-drive it", ErrJournalChanged, w.WorkflowID)
+			}
+		}
+
 		currentDigest := w.dag.DefinitionDigest()
+		persistedDigest, hasDigest, mismatched := "", false, false
 		if persisted, ok := data.Get(defDigestKey); ok {
-			if ps, isStr := persisted.(string); isStr && ps != "" && ps != currentDigest {
-				// AUD-070: a TYPED mismatch a host can classify, plus an opt-in migration
-				// hook. With no handler the default is the same hard reject as before (now
-				// carrying the digests); a handler may accept the change or transform the
-				// loaded state in place before the drive begins.
-				mm := DefinitionMismatch{WorkflowID: w.WorkflowID, PersistedDigest: ps, CurrentDigest: currentDigest}
-				if w.migration != nil {
-					if merr := w.migration(mm, data); merr != nil {
-						return merr // host rejected, or the transform failed
-					}
-					// accepted: fall through and re-stamp currentDigest below so the NEXT
-					// resume matches the graph the state was just migrated onto.
-				} else {
-					return &DefinitionMismatchError{WorkflowID: w.WorkflowID, PersistedDigest: ps, CurrentDigest: currentDigest}
+			if ps, isStr := persisted.(string); isStr && ps != "" {
+				hasDigest = true
+				if ps != currentDigest {
+					persistedDigest, mismatched = ps, true
 				}
 			}
 		}
+		versioned := w.dag.usesDefinitionIdentity()
+		if versioned && !hasDigest && hasNodeProgress(data) {
+			// M26 R8: a journal that made progress without a valid digest (none recorded, or a malformed one),
+			// resumed onto a definition that opts into a definition version, is not adopted silently — the host
+			// must accept it explicitly. A data-only seed (no node progress) is a fresh run, bound below.
+			mismatched = true
+		}
+		migrated := false
+		if mismatched {
+			// AUD-070: a TYPED mismatch a host can classify, plus an opt-in migration
+			// hook. With no handler the default is the same hard reject as before (now
+			// carrying the digests); a handler may accept the change or transform the
+			// loaded state in place before the drive begins.
+			mm := DefinitionMismatch{WorkflowID: w.WorkflowID, PersistedDigest: persistedDigest, CurrentDigest: currentDigest,
+				CurrentVersion: w.dag.DefinitionVersion()}
+			if w.migration == nil {
+				return &DefinitionMismatchError{WorkflowID: w.WorkflowID, PersistedDigest: persistedDigest, CurrentDigest: currentDigest,
+					CurrentVersion: w.dag.DefinitionVersion()}
+			}
+			if merr := w.migration(mm, data); merr != nil {
+				return merr // host rejected, or the transform failed
+			}
+			// accepted: fall through and re-stamp currentDigest below so the NEXT
+			// resume matches the graph the state was just migrated onto.
+			migrated = true
+		}
 		data.setReserved(defDigestKey, currentDigest)
+		if migrated || (versioned && !hasDigest) {
+			// M26 R8: bind the identity durably BEFORE anything runs — an accepted migration together with its
+			// state (a crash leaves the old pair or the migrated one), and a versioned definition's first drive
+			// (else a crash before the first checkpoint would let another version start the same run afresh).
+			// On a fenced store this write is fenced like any other. Unversioned drives keep their old cost.
+			// Conditional where the store supports it: another drive (even an unclaimed one, which no fence
+			// orders) may have bound or migrated this journal while this one ran the migration hook.
+			var serr error
+			if conditionalIdentity {
+				serr = idSaver.saveIfIdentity(data, journalRev)
+			} else {
+				serr = w.Store.Save(data)
+			}
+			if serr != nil {
+				return fmt.Errorf("persist definition identity for %q: %w", w.WorkflowID, serr)
+			}
+		}
 	}
 
 	// Retain the collector of the data actually driven this run (fresh OR loaded)

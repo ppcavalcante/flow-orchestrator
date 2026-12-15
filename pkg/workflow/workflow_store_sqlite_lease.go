@@ -427,3 +427,46 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	}
 	return nil
 }
+
+// verifyOwnership is checked by a drive before it runs or writes anything (M26 R8). It reports ErrFencedOut when
+// this handle holds a claim on workflowID that is no longer current (released, or superseded by a reclaim) — the
+// read-only half of checkFencingLocked — and also when this handle holds NO claim while another owner holds the
+// lease (live or lapsed: a lapse is not proof of death — reclaim it instead), since an unclaimed drive would
+// write around that owner. A single-process store is not fenced.
+func (s *SQLiteStore) verifyOwnership(workflowID string) error {
+	if !s.dur.mp {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	held := s.heldTokenLocked(workflowID)
+	if held == 0 {
+		var owner string
+		err := s.db.QueryRowContext(context.Background(),
+			`SELECT owner_id FROM leases WHERE workflow_id = ?`, workflowID).Scan(&owner)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil
+		case err != nil:
+			return classifyTxErr("verify ownership", err)
+		case owner != "":
+			return fmt.Errorf("%w: workflow %q is claimed by %q; this handle holds no claim", ErrFencedOut, workflowID, owner)
+		}
+		return nil
+	}
+	var (
+		current FencingToken
+		owner   string
+	)
+	err := s.db.QueryRowContext(context.Background(),
+		`SELECT fencing_token, owner_id FROM leases WHERE workflow_id = ?`, workflowID).Scan(&current, &owner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows), err == nil && owner == "":
+		return ErrFencedOut
+	case err != nil:
+		return classifyTxErr("verify ownership", err)
+	case held < current:
+		return ErrFencedOut
+	}
+	return nil
+}

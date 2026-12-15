@@ -241,6 +241,61 @@ func resumeWorkflow(workflowID string) error {
 }
 ```
 
+### Changed definitions and definition versions
+
+A resume compares the journal's recorded `DefinitionDigest()` with the rebuilt graph's. A changed structure
+(a node, an edge, a retry/timeout/continue-on-error policy, a compensation, a boundary, an action type,
+suspendability) is refused with `*DefinitionMismatchError` before anything runs — including a resumed rollback,
+before any compensation — unless `Workflow.WithDefinitionMigration` accepts or transforms the state.
+
+The digest cannot see **behaviour**: a changed closure body, a retry classifier inside an action or an inline
+child's graph keeps the same structure. Declare behaviour with a version you own:
+
+```go
+b := workflow.NewWorkflowBuilder().
+    WithWorkflowID(id).
+    WithStore(store).
+    WithDefinitionVersion("billing-2026.12.1") // bump whenever what the definition DOES changes
+```
+
+- The version joins the definition identity (a domain-separated, length-delimited encoding), so resuming a run
+  started under another version is refused before any action, compensation or signal acknowledgement.
+  `DefinitionMismatch.CurrentVersion` and the error carry the current version.
+- It must be non-empty, at most `MaxDefinitionVersionLen` (256) bytes, valid UTF-8 and free of control
+  characters; `Build` reports a violation.
+- A versioned **inline child** (`AddSubWorkflow`) joins its parent's identity, recursively, so bumping only the
+  child refuses the parent's resume too. `WithExpectedChildVersion` on an inline node checks the child at build.
+  A versioned identity refuses more than 1024 levels of inline nesting at build; unversioned graphs are not
+  limited.
+- The identity is **bound on the first drive**: a versioned run saves its digest before its first action, so a
+  crash before the first checkpoint cannot let another version start the same run afresh.
+- **Every drive checks ownership first** on a multi-process store: a handle whose claim was superseded, or that
+  holds no claim while another owner holds the lease, gets `ErrFencedOut` before any action, compensation, signal
+  acknowledgement or identity write. (A claim lost later in the drive is caught at the next fenced write.)
+- A **queued child** (`AddSubWorkflowQueued(...).WithExpectedChildVersion("v3")`) is pinned: the parent checks
+  that its registry builds that version before enqueuing, the pin is stored on the child's queue row, and the
+  worker checks the definition its own registry builds before any child action — a mismatch fails the child with
+  `*ChildVersionMismatchError`. Run every worker with a registry that provides the pinned version. Once a pinned
+  child exists, older engine binaries cannot claim it (the store refuses the claim) and an M26 binary without
+  this feature refuses to open the store.
+- **Adoption is explicit.** A journal that made progress without a valid recorded digest is
+  refused by a versioned definition (`PersistedDigest == ""`) until a migration handler accepts it; an unversioned
+  definition keeps resuming it as before. A data-only seed (no node progress) is a fresh run.
+- An accepted migration is saved, with its new identity, before any node runs: a crash leaves either the old
+  state and digest or the migrated pair. On SQLite that identity write is conditional: it commits only if the
+  journal's revision (bumped by a trigger on every journal write, by any writer, and never reused for an id) is
+  unchanged since before the drive loaded it, and no other owner holds the run. So two drives binding or migrating
+  the same journal cannot both win — claimed or not — and the loser gets `ErrDefinitionChanged` (or
+  `ErrFencedOut`) with nothing written.
+- **A stale snapshot never runs.** On SQLite every resume re-checks, before anything runs, that the journal has
+  not been written since the drive read it; if another drive moved it (for example claimed, migrated, finished and
+  released the run meanwhile), the drive returns `ErrJournalChanged` — it wraps `ErrBusy`, so dispatch retries it —
+  without running or writing anything. Writes after that point are ordered only by a claim: hold one (`RunNext`,
+  `WithMultiProcessLocker`) to exclude concurrent drives.
+- "Progress" means any engine state of a started run: a node past `Pending`, a node output, a durable timer or
+  signal deadline, a rollback or its trigger cause.
+- Unversioned graphs keep their pre-M26 digest byte for byte, so existing journals are unaffected.
+
 ## Durability & Idempotency (crash-resume)
 
 A workflow run can survive a process crash and resume from where it left off,

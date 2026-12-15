@@ -31,7 +31,21 @@ const defDigestKey = "__def_digest__"
 // INVISIBLE to this digest. A consumer who changes what an action DOES without
 // changing its type should pair the digest with an explicit definition/semantic
 // version. This is the "graph identity, not code shape" boundary from DEC-M9.
+//
+// M26 R8 closes that blind spot by opt-in: WithDefinitionVersion (and WithExpectedChildVersion, and a versioned
+// inline child) fold a host-owned version into the digest through a domain-separated, length-delimited
+// encoding (definition_version.go). A graph that uses none of them keeps the structural digest byte for byte.
 func (d *DAG) DefinitionDigest() string {
+	id, err := d.definitionIdentity(map[*DAG]identity{}, map[*DAG]bool{})
+	if err != nil {
+		// Unreachable for a built graph (build() refuses one whose identity fails); never equals a real digest.
+		return errIdentityUnavailable.Error() + ": " + err.Error()
+	}
+	return id.digest
+}
+
+// structuralDigest is the pre-M26 DefinitionDigest: the graph's structure only.
+func (d *DAG) structuralDigest() string {
 	h := sha256.New()
 
 	names := make([]string, 0, len(d.nodes))

@@ -65,6 +65,8 @@ type queueSubWorkflowAction struct {
 	input      []byte // the child's seeded input (KV JSON); the parent address is carried SEPARATELY (control columns)
 	resultKey  string // parent data key the child's result is written to (may be empty)
 	resultFrom string // child DATA key whose value is the result (ph91 WithResult shape; may be empty)
+	// expectedVersion pins the child's definition version (WithExpectedChildVersion; M26 R8), "" = unpinned.
+	expectedVersion string
 }
 
 func (a *queueSubWorkflowAction) suspendable() {}
@@ -112,21 +114,41 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// regardless of input-awareness, since a re-drive of the SAME parent DAG always presents the same type
 	// (so normal legacy replay never trips it). A changed INPUT is a conflict for an input-aware child; a
 	// NEW child uses a.input as declared.
-	authInput := a.input
-	if durType, durInput, exists, ierr := sqlStore.queueChildTypeInput(childID); ierr != nil {
-		return fmt.Errorf("queue sub-workflow %q: read durable child type/input %q: %w", a.nodeName, childID, ierr)
-	} else if exists {
+	// checkDurable refuses a durable child row this node would reinterpret, and returns the authoritative input.
+	// It runs before the enqueue AND after an enqueue that found the row already there (M26 R8: a concurrent
+	// insert can land between the read and the insert; type, pin and input are never updated once inserted, so
+	// re-reading the winning row is enough).
+	checkDurable := func() (input []byte, exists bool, err error) {
+		durType, durInput, durVersion, exists, ierr := sqlStore.queueChildTypeInput(childID)
+		if ierr != nil {
+			return nil, false, fmt.Errorf("queue sub-workflow %q: read durable child type/input %q: %w", a.nodeName, childID, ierr)
+		}
+		if !exists {
+			return a.input, false, nil
+		}
 		if durType != a.childType {
-			return fmt.Errorf("%w: queue sub-workflow %q: child %q already exists as type %q, not %q — the durable queued type is authoritative; refuse silent redefinition",
+			return nil, true, fmt.Errorf("%w: queue sub-workflow %q: child %q already exists as type %q, not %q — the durable queued type is authoritative; refuse silent redefinition",
 				ErrValidation, a.nodeName, childID, durType, a.childType)
+		}
+		// M26 R8: the durable pin is authoritative like the durable type — a re-drive that pins another version
+		// (or pins where the durable child is unpinned, or the reverse) would reinterpret a child that may
+		// already have run.
+		if durVersion != a.expectedVersion {
+			return nil, true, fmt.Errorf("%w: queue sub-workflow %q: child %q already exists pinned to definition version %q, not %q — the durable pin is authoritative; refuse silent redefinition",
+				ErrDefinitionChanged, a.nodeName, childID, durVersion, a.expectedVersion)
 		}
 		if entry.wantsInput {
 			if !bytes.Equal(durInput, a.input) {
-				return fmt.Errorf("%w: queue sub-workflow %q: child %q already exists with different input — the durable queued input is authoritative; refuse silent redefinition",
+				return nil, true, fmt.Errorf("%w: queue sub-workflow %q: child %q already exists with different input — the durable queued input is authoritative; refuse silent redefinition",
 					ErrValidation, a.nodeName, childID)
 			}
-			authInput = durInput // reconstruct the parent's coe-verdict DAG from the SAME bytes the child ran with.
+			return durInput, true, nil // reconstruct the parent's coe-verdict DAG from the SAME bytes the child ran with.
 		}
+		return a.input, true, nil
+	}
+	authInput, _, err := checkDurable()
+	if err != nil {
+		return err
 	}
 
 	// Build the child from its authoritative input — a legacy factory ignores it, an input-aware child
@@ -145,6 +167,10 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	if childDAG == nil {
 		return fmt.Errorf("%w: queue sub-workflow %q: child factory for type %q returned a nil DAG", ErrValidation, a.nodeName, a.childType)
 	}
+	// M26 R8: the pinned version must be the one this registry builds, before anything is enqueued.
+	if a.expectedVersion != "" && childDAG.DefinitionVersion() != a.expectedVersion {
+		return &ChildVersionMismatchError{ChildID: childID, Type: a.childType, Expected: a.expectedVersion, Actual: childDAG.DefinitionVersion()}
+	}
 
 	// Enqueue the child (idempotent by childID — a re-drive of the parked parent does not re-enqueue).
 	// The parent address (this workflow ID + the completion-signal name) rides the trusted control
@@ -155,9 +181,16 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// about to be spawned. NEVER user-supplied — same defense-by-construction as the address columns: a user
 	// cannot forge a low depth to bypass the ceiling. RunNext re-seeds this into the child's drive ctx.
 	childDepth := len(driveStackFrom(ctx)) + 1
-	if _, err := sqlStore.EnqueueSubWorkflow(childID, a.childType, authInput,
-		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth); err != nil {
+	inserted, err := sqlStore.enqueueSubWorkflow(childID, a.childType, authInput,
+		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth, a.expectedVersion)
+	if err != nil {
 		return fmt.Errorf("queue sub-workflow %q: enqueue child %q: %w", a.nodeName, childID, err)
+	}
+	if !inserted {
+		// The row was already there — possibly inserted concurrently after the read above. Validate the winner.
+		if _, _, err := checkDurable(); err != nil {
+			return err
+		}
 	}
 
 	// Now behave exactly like the ph92 parked-await: check the child journal, park while non-terminal,

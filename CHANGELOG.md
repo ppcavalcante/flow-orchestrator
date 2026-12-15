@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Semantic definition version — `WorkflowBuilder.WithDefinitionVersion`, `DAG.DefinitionVersion`,
+  `NodeBuilder.WithExpectedChildVersion`** (M26 R8, requested by a downstream consumer). A host-owned version
+  joins the definition identity, so a resume onto changed behaviour that the structural digest cannot see (a
+  closure body, a retry classifier, an inline child) is refused with `*DefinitionMismatchError` before any
+  action, compensation or signal acknowledgement, unless `WithDefinitionMigration` accepts it. Versioned inline
+  children join the parent's identity recursively; a queued child can be pinned to a version, checked by the
+  parent before enqueue and by the worker before any child action (`*ChildVersionMismatchError`), and stored on
+  its queue row — older engine binaries cannot claim a pinned child, and M26 binaries without this feature refuse
+  the store; the pin is checked on every drive entry, also for a host that claims and drives the child itself. A
+  versioned run binds its identity before its first action; a journal with progress and no valid recorded digest
+  needs explicit adoption; an accepted migration is persisted before any node runs. Unversioned graphs keep their
+  digest byte for byte.
+- **Drives check ownership before running anything** (M26 R8 review): on a multi-process store, a handle whose
+  claim was superseded — or that holds no claim while another owner holds the lease — now gets `ErrFencedOut`
+  before any action, compensation, signal acknowledgement or identity write, instead of at its first checkpoint.
+  On SQLite a drive whose loaded journal was written by another drive before it acts gets the new
+  `ErrJournalChanged` (wraps `ErrBusy`, so dispatch retries it) without running or writing anything; journal
+  writes now bump a trigger-maintained revision (`journal_revs`).
 - **Keyed admission — `SQLiteStore.EnqueueOrJoin` + `RequireBusinessKey` + `ScheduleSpec.WithBusinessKey`**
   (M26 R1, requested by a downstream consumer). Racing triggers for one business job now resolve to ONE active
   run: `EnqueueOrJoin(ctx, Admission{RequestID, WorkflowID, Type, BusinessKey, Input})` atomically replays a

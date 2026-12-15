@@ -38,6 +38,8 @@ type WorkflowBuilder struct {
 	mergeEdges      []mergeEdge          // MergeNode join edges, folded in Build (M11 ph42)
 	boundaries      []boundaryDecl       // declared (D,V,S) boundaries, folded in Build (M23 VB-01)
 	budget          DefinitionBudget     // optional size caps enforced at Build (AUD-068); zero value = no limits
+	version         string               // semantic definition version (WithDefinitionVersion; M26 R8)
+	versionSet      bool                 // WithDefinitionVersion was called (so an explicit "" is refused, not ignored)
 }
 
 // NewWorkflowBuilder creates a new workflow builder.
@@ -706,7 +708,14 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 
 		// Use capacity hints for dependencies (effective = declared + folded generated edges)
 		depCapacity := len(effectiveDeps[builder.name])
-		node := newNodeWithCapacity(builder.name, builder.action, depCapacity)
+		action := builder.action
+		if q, ok := action.(*queueSubWorkflowAction); ok {
+			// M26 R8: snapshot the queued action, so a later WithExpectedChildVersion / WithInput / WithResult on
+			// the retained NodeBuilder cannot change a graph that is already built (and its definition identity).
+			snapshot := *q
+			action = &snapshot
+		}
+		node := newNodeWithCapacity(builder.name, action, depCapacity)
 
 		// M23 SEAL-01: the WithRetries/WithTimeout/WithContinueOnError mutators are
 		// deleted — they were exported, so they configured a node AFTER build() had
@@ -857,6 +866,18 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 		if err := validateDefinitionBudget(nodeCount, edgeCount, dag.GetLevels(), b.budget); err != nil {
 			return nil, err
 		}
+	}
+
+	// M26 R8: the semantic definition version, then the identity it joins (which also refuses an inline child
+	// graph that contains itself or nests past the cap — DefinitionDigest cannot return an error).
+	if b.versionSet {
+		if err := validateDefinitionVersion(b.version); err != nil {
+			return nil, err
+		}
+		dag.version = b.version
+	}
+	if _, err := dag.definitionIdentity(map[*DAG]identity{}, map[*DAG]bool{}); err != nil {
+		return nil, fmt.Errorf("invalid workflow: %w", err)
 	}
 
 	dag.built = true

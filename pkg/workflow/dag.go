@@ -37,6 +37,9 @@ type DAG struct {
 	// reads it back to build the "cycle detected" error message.
 	cycleNodes []string
 
+	// version is the host-declared semantic definition version (WithDefinitionVersion; M26 R8), "" if none.
+	version string
+
 	// config controls execution behavior (e.g. per-level concurrency).
 	// Defaults to DefaultConfig(); override via WorkflowBuilder.WithExecutionConfig
 	// or DAG.WithExecutionConfig.

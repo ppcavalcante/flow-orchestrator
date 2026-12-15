@@ -179,6 +179,9 @@ var surfaceCensus = map[string]censusEntry{
 		"AUD-010/C-07: a read-only structural digest of the graph definition (topology, per-node " +
 			"policy/compensation, boundary, action kind, suspendability). Consumers use it to detect a " +
 			"changed graph; the resume guard stamps and compares it. Touches no structure"},
+	"DAG.DefinitionVersion()": {sanctioned,
+		"M26 R8: a read-only accessor for the host-declared semantic version (WithDefinitionVersion), fixed at " +
+			"build; it joins the definition identity. Touches no structure"},
 
 	// ── Workflow: the graph handle and its writers — sealed by T6 ──────────────────
 	"Workflow.DAG": {sealed,

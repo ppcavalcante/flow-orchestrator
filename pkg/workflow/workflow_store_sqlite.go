@@ -362,7 +362,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	// gate already ran, before any DDL.)
 	for _, m := range []string{"work_queue ADD COLUMN business_key BLOB", "schedules ADD COLUMN business_key BLOB",
 		"leases ADD COLUMN lease_rev INTEGER NOT NULL DEFAULT 0",
-		"work_queue ADD COLUMN wq_rev INTEGER NOT NULL DEFAULT 0"} {
+		"work_queue ADD COLUMN wq_rev INTEGER NOT NULL DEFAULT 0",
+		// M26 R8: a queued child's pinned definition version (NULL = unpinned), and the claim revision every
+		// R8 claim bumps — trg_wq_pinned_claim refuses a claim of a pinned row that does not.
+		"work_queue ADD COLUMN child_version TEXT", "work_queue ADD COLUMN claim_rev INTEGER NOT NULL DEFAULT 0"} {
 		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
 			!strings.Contains(err.Error(), "duplicate column name") {
 			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
@@ -376,6 +379,14 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if _, err := db.ExecContext(ctx, leaseFenceSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: lease fence schema: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, journalRevSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: journal revision schema: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, childVersionSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: child version schema: %w", ErrIO, err)
 	}
 	if _, err := db.ExecContext(ctx, rollbackGuardSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
@@ -417,6 +428,64 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 // both the coherence TOCTOU and any lock-inversion deadlock. The single DB conn already
 // serializes the SQL, so mu adds ~zero contention.
 func (s *SQLiteStore) Save(data *WorkflowData) error {
+	return s.save(data, nil)
+}
+
+// journalRevision returns workflowID's journal revision (0 = never written); see journalRevSchema.
+func (s *SQLiteStore) journalRevision(workflowID string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return readJournalRev(context.Background(), s.db, workflowID)
+}
+
+func readJournalRev(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, workflowID string) (int64, error) {
+	var rev int64
+	err := q.QueryRowContext(ctx, `SELECT rev FROM journal_revs WHERE workflow_id = ?`, workflowID).Scan(&rev)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return 0, nil
+	case err != nil:
+		return 0, classifyTxErr("read journal revision", err)
+	}
+	return rev, nil
+}
+
+// saveIfIdentity is Save, but only if — inside the same transaction — the journal is still at revision `rev` (read
+// before the drive loaded it) and no other owner holds it (M26 R8). It is how a drive binds or migrates a
+// definition identity: another drive that wrote the journal meanwhile (bound, migrated or simply progressed it,
+// claimed or not) makes it refuse with ErrDefinitionChanged, and a live claim by another owner with ErrFencedOut;
+// nothing is written either way.
+func (s *SQLiteStore) saveIfIdentity(data *WorkflowData, rev int64) error {
+	id := data.GetWorkflowID()
+	return s.save(data, func(ctx context.Context, tx *sql.Tx) error {
+		if s.dur.mp && s.heldTokenLocked(id) == 0 {
+			// checkFencingLocked does not fence a handle holding no claim; an identity write must not go around an owner.
+			var owner string
+			err := tx.QueryRowContext(ctx, `SELECT owner_id FROM leases WHERE workflow_id = ?`, id).Scan(&owner)
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+			case err != nil:
+				return classifyTxErr("read lease owner", err)
+			case owner != "":
+				return fmt.Errorf("%w: workflow %q is claimed by %q; this handle holds no claim", ErrFencedOut, id, owner)
+			}
+		}
+		current, err := readJournalRev(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if current != rev {
+			return fmt.Errorf("%w (%w): workflow %q, while this drive prepared its definition identity; nothing was written — re-drive it",
+				ErrJournalChanged, ErrDefinitionChanged, id)
+		}
+		return nil
+	})
+}
+
+// save writes data in one transaction; precondition, if set, runs after the fencing check and may refuse it.
+func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context, *sql.Tx) error) error {
 	ctx := context.Background()
 	if data == nil {
 		return fmt.Errorf("%w: cannot save nil workflow data", ErrValidation)
@@ -447,6 +516,11 @@ func (s *SQLiteStore) Save(data *WorkflowData) error {
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
 	if err := s.checkFencingLocked(ctx, tx, id); err != nil {
 		return err
+	}
+	if precondition != nil {
+		if err := precondition(ctx, tx); err != nil {
+			return err
+		}
 	}
 
 	// Clean overwrite: drop the workflow's prior rows, then rewrite. The table + id

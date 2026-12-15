@@ -80,6 +80,7 @@ func (d *DAG) Name() string
 func (d *DAG) GetNode(name string) (*Node, bool)
 func (d *DAG) GetLevels() [][]*Node
 func (d *DAG) DefinitionDigest() string
+func (d *DAG) DefinitionVersion() string // M26: "" unless WithDefinitionVersion
 func (d *DAG) Validate() error
 func (d *DAG) Execute(ctx context.Context, data *WorkflowData) error
 ```

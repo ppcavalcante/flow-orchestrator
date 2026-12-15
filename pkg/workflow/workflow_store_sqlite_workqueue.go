@@ -40,6 +40,9 @@ type WorkItem struct {
 	// EnqueueSubWorkflow (parent_depth+1), 0 for a plain M17 dispatch. RunNext seeds the child's
 	// drive-stack to this depth so a type-ref chain is bounded by the ceiling across the dispatch.
 	Depth int
+	// childVersion (M26 R8) is the definition version a queued child's parent pinned ("" = unpinned);
+	// RunNext refuses to drive a definition of any other version.
+	childVersion string
 }
 
 // Enqueue durably submits workflowID for dispatch as a `pending` work_queue row of the given type.
@@ -85,6 +88,14 @@ func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool
 // the completion target (DEC-P94-PARENT-ADDRESS-COLUMN). parentID/parentSig must be non-empty (a sub-workflow
 // child by definition has a parent).
 func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int) (queued bool, err error) {
+	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "")
+}
+
+// enqueueSubWorkflow is EnqueueSubWorkflow with an optional pinned child definition version (M26 R8). A pinned
+// insert enables featureChildVersion in the same transaction — only when it inserted the row — so an M26
+// binary that cannot check pins refuses to open the store from then on.
+func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int,
+	childVersion string) (queued bool, err error) {
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueSubWorkflow requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -107,17 +118,34 @@ func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, pare
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := unixNanoNow()
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at, parent_id, parent_signal, depth)
-		 VALUES (?,?,?,?, 'pending', 0, ?, ?, ?, ?)
+	var pin any // NULL = unpinned
+	if childVersion != "" {
+		pin = childVersion
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, classifyTxErr("enqueue subworkflow begin", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at, parent_id, parent_signal, depth, child_version)
+		 VALUES (?,?,?,?, 'pending', 0, ?, ?, ?, ?, ?)
 		 ON CONFLICT(workflow_id) DO NOTHING`,
-		childID, typ, input, now, now, parentID, parentSig, depth)
+		childID, typ, input, now, now, parentID, parentSig, depth, pin)
 	if err != nil {
 		return false, classifyAdmissionWriteErr("enqueue subworkflow", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("%w: enqueue subworkflow rows: %w", ErrIO, err)
+	}
+	if n == 1 && childVersion != "" {
+		if ferr := enableEngineFeature(ctx, tx, featureChildVersion); ferr != nil {
+			return false, ferr
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, classifyTxErr("enqueue subworkflow commit", err)
 	}
 	return n == 1, nil
 }
@@ -197,21 +225,22 @@ func (s *SQLiteStore) queueTerminalState(childID string) (state string, exists b
 // no row). Both are authoritative for a queued child once it exists: a parent re-drive reconstructs from
 // THESE and refuses a conflicting candidate (a changed type OR, for an input-aware child, a changed
 // input) rather than silently reinterpreting the child (C9). Mirrors queueTerminalState's not-found handling.
-func (s *SQLiteStore) queueChildTypeInput(childID string) (typ string, input []byte, exists bool, err error) {
+func (s *SQLiteStore) queueChildTypeInput(childID string) (typ string, input []byte, childVersion string, exists bool, err error) {
 	if verr := validateWorkflowID(childID); verr != nil {
-		return "", nil, false, verr
+		return "", nil, "", false, verr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var pin sql.NullString
 	err = s.db.QueryRowContext(context.Background(),
-		`SELECT type, input FROM work_queue WHERE workflow_id=?`, childID).Scan(&typ, &input)
+		`SELECT type, input, child_version FROM work_queue WHERE workflow_id=?`, childID).Scan(&typ, &input, &pin)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		return "", nil, false, nil // no queue row yet → the caller enqueues fresh.
+		return "", nil, "", false, nil // no queue row yet → the caller enqueues fresh.
 	case err != nil:
-		return "", nil, false, classifyTxErr("queuechildtypeinput", err)
+		return "", nil, "", false, classifyTxErr("queuechildtypeinput", err)
 	}
-	return typ, input, true, nil
+	return typ, input, pin.String, true, nil
 }
 
 // buildTypeFilter renders the optional `AND type IN (?,?,…)` clause + its args for a ClaimNext scan.
@@ -356,7 +385,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	cancelledAny := false         // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
 	for {
 		excludeClause, excludeArgs := buildNotInFilter(tried)
-		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested FROM work_queue
+		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version FROM work_queue
 		            WHERE (state='pending'
 		                   OR (state='claimed'
 		                       AND EXISTS (SELECT 1 FROM leases l
@@ -374,8 +403,9 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			depthCol               sql.NullInt64  // M19 ph95: scanned defensively — a NULL is corruption, NOT a silent 0
 			parkedCol              sql.NullInt64  // M20 ph98: NULL = running-slot / plain-pending; set = this reclaim candidate is a parked child re-driving
 			cancelReqCol           sql.NullInt64  // M18 ph87: set = an operator cancel is pending → this row will be TERMINALIZED, not run (cap-exempt)
+			childVersionCol        sql.NullString // M26 R8: the pinned child definition version (NULL = unpinned)
 		)
-		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol)
+		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
 			// A SPECIFIC request that came back empty for a non-cap reason names it (absent / terminal / bound
@@ -565,12 +595,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// from the cap COUNT forever, a slot leak). Riding the same flip UPDATE keeps it atomic with the claim.
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1
+				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1
 				 WHERE workflow_id=? AND state='pending'`,
 				unixNanoNow(), wf)
 		} else { // wqClaimed reclaim — keep state, bump attempts + clear parked under the new token.
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?
+				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1
 				 WHERE workflow_id=? AND state='claimed'`,
 				unixNanoNow(), wf)
 		}
@@ -595,7 +625,8 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			// token). Count the event (nil-guarded → zero-cost when metrics unset).
 			s.metrics.incReclaimAfterDeath()
 		}
-		return WorkItem{WorkflowID: wf, Type: typ, Input: input, Token: token, ParentID: parentID.String, ParentSignal: parentSignal.String, Depth: depth}, nil
+		return WorkItem{WorkflowID: wf, Type: typ, Input: input, Token: token, ParentID: parentID.String, ParentSignal: parentSignal.String, Depth: depth,
+			childVersion: childVersionCol.String}, nil
 	}
 }
 
@@ -1016,4 +1047,22 @@ func (s *SQLiteStore) ListPending(olderThan int64) ([]PendingItem, error) {
 		return nil, fmt.Errorf("%w: pending rows: %w", ErrCorruptData, err)
 	}
 	return out, nil
+}
+
+// pinnedChildVersion returns the definition version a queued child's parent pinned on workflowID's queue row
+// (M26 R8). Read on every store mode: a pinned row written by a multi-process handle is still pinned when the
+// file is reopened single-process.
+func (s *SQLiteStore) pinnedChildVersion(workflowID string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var pin sql.NullString
+	err := s.db.QueryRowContext(context.Background(),
+		`SELECT child_version FROM work_queue WHERE workflow_id = ?`, workflowID).Scan(&pin)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, classifyTxErr("read child pin", err)
+	}
+	return pin.String, pin.Valid, nil
 }
