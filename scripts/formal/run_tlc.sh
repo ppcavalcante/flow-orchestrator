@@ -53,6 +53,9 @@ CAPSTONES=(
   "M10FailResume.cfg          MCM10FailResume         915"
   "M26KeyedAdmission.cfg      MCM26KeyedAdmission     27799"
   "WorkQueue.cfg              WorkQueue               26460"
+  "M20Scheduling.cfg          M20Scheduling           2464"
+  "M20SchedulingOneShot.cfg   M20Scheduling           1008"
+  "M20SchedulingHost.cfg      M20Scheduling           4936"
 )
 
 # --- seeded-break negative controls (cfg -> model -> property that MUST be violated) ---
@@ -74,6 +77,9 @@ NEGATIVES=(
   "WorkQueueBreakCancel.cfg            WorkQueue           NoResumeAfterCancel"
   "WorkQueueBreakIgnoredWrite.cfg      WorkQueue           ReportIsOwnTransition"
   "WorkQueueBreakSupersededFallback.cfg WorkQueue          ReportIsOwnTransition"
+  "M20SchedulingBreak.cfg              M20Scheduling       NoDoubleFire"
+  "M20SchedulingBreakHostRevision.cfg  M20Scheduling       ExactlyOneDecisionPerConsumedSlot"
+  "M20SchedulingBreakLateDecision.cfg  M20Scheduling       ExactlyOneDecisionPerConsumedSlot"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

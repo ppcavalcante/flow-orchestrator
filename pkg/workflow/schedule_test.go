@@ -234,7 +234,7 @@ func TestSchedule_CronTZConsistent(t *testing.T) {
 	first := spec.firstFire
 	require.Equal(t, time.UTC, first.Location(), "firstFire is anchored in UTC (F1)")
 	require.Equal(t, 9, first.UTC().Hour(), "firstFire is 09:00 UTC")
-	next, _, aerr := advanceSchedule(schedCron, "0 9 * * *", missedSkip, first.UnixNano(), first.UnixNano())
+	next, _, aerr := advanceForTest(schedCron, "0 9 * * *", first.UnixNano(), first.UnixNano())
 	require.NoError(t, aerr)
 	require.InDelta(t, 24.0, time.Duration(next-first.UnixNano()).Hours(), 0.001, "consecutive fires are 24h apart (no TZ drift)")
 }

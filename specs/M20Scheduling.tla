@@ -1,112 +1,195 @@
 -------------------------- MODULE M20Scheduling --------------------------
 (***************************************************************************)
-(* M20 ph102 — the scheduling safety arm (NoDoubleFire).                     *)
+(* M20 ph102 + M26 R2 — scheduling safety.                                  *)
 (*                                                                          *)
-(* Models N poller processes racing to fire ONE durable schedule onto the    *)
-(* work_queue. The load-bearing safety claim (DEC-P100-RECHECK-IS-ARBITER,   *)
-(* the ph100 empirical finding, now machine-checked): a due slot is enqueued *)
-(* AT MOST ONCE across N racing pollers, because the fire's BEGIN IMMEDIATE   *)
-(* txn re-reads next_fire (the in-txn re-check) and advances it ATOMICALLY    *)
-(* with the enqueue. The arbiter is the serialized-txn + in-txn re-check +    *)
-(* atomic advance -- NOT the fence (the fence is a separate one-writer /      *)
-(* crash-reclaim liveness layer, modeled in M20Caps' NoCapWedge, not here).  *)
+(* ONE schedule id, owned either by the engine (N pollers racing to fire it) *)
+(* or by a HOST (N host processes deciding slots with the pure planner,     *)
+(* optimistically). An operator may delete it and register it again: each   *)
+(* registration is a GENERATION (never reused), with its own next slot and  *)
+(* revision (a new registration restarts at revision 0 and, for the same    *)
+(* spec, at the same first slot — the replacement race).                    *)
 (*                                                                          *)
-(* TLC serializes actions == the SQLite BEGIN IMMEDIATE write-lock: at most   *)
-(* one Fire commits at a time. No wall clock is modeled -- `now` is an        *)
-(* abstract monotonic Tick (a slot becoming due), exactly the MPFencing       *)
-(* "no clock, safety independent of WHEN" discipline.                        *)
+(* TLC serializes actions == the SQLite BEGIN IMMEDIATE write lock. No wall *)
+(* clock: `now` is an abstract monotonic Tick.                              *)
 (*                                                                          *)
-(*   Recheck = TRUE  : the real model (enqueue + advance are ONE atomic       *)
-(*     action) -> NoDoubleFire holds.                                        *)
-(*   Recheck = FALSE : SEED-THE-BREAK -- the advance is DEFERRED (non-atomic  *)
-(*     with the enqueue, i.e. the fence-as-arbiter fallacy where next_fire    *)
-(*     is not the in-txn arbiter). A second poller sees the SAME due          *)
-(*     next_fire before it advances and enqueues the slot AGAIN ->            *)
-(*     NoDoubleFire Falsifies. This is the ph100 double-fire, machine-checked.*)
+(* Engine fire (one txn): the in-txn re-check (next <= now) decides the due *)
+(* slot — created (enqueue), joined (the key's active run), skipped by cap  *)
+(* (recurring), or held by cap (one-shot: recorded once, NOT consumed) —    *)
+(* records the decision, and advances, atomically.                          *)
+(* Host decision: read (generation, revision, next) then, in its own txn,   *)
+(* commit iff generation AND revision still match; else retry from a read.  *)
+(*                                                                          *)
+(* Seeded breaks (each must Falsify its invariant):                         *)
+(*   Recheck = FALSE              the advance is deferred -> NoDoubleFire     *)
+(*   HostChecksGeneration = FALSE the host compares revision only ->          *)
+(*                                ExactlyOneDecisionPerConsumedSlot           *)
+(*   DecisionInFireTxn = FALSE    the decision is written after the advance   *)
+(*                                and a crash loses it ->                     *)
+(*                                ExactlyOneDecisionPerConsumedSlot           *)
 (***************************************************************************)
-EXTENDS Naturals
+EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS
-    Procs,       \* set of poller process ids
-    MaxSlot,     \* bound the clock/slot index (state-space cap)
-    Recheck      \* TRUE = real (atomic re-check+advance); FALSE = seed-the-break -> must Falsify
+    Procs,                 \* poller (engine) or host process ids
+    MaxSlot,               \* bound the clock/slot index (state-space cap)
+    MaxGen,                \* bound the registrations (generations) of the id
+    HostOwned,             \* TRUE = a host decides slots; FALSE = engine pollers fire
+    OneShot,               \* TRUE = a one-shot schedule (slot 0 only); FALSE = recurring
+    Recheck,               \* TRUE = real; FALSE = SEED-BREAK (deferred advance)
+    HostChecksGeneration,  \* TRUE = real; FALSE = SEED-BREAK (revision-only compare)
+    DecisionInFireTxn      \* TRUE = real; FALSE = SEED-BREAK (decision after the advance, losable)
 
-ASSUME MaxSlot \in Nat /\ MaxSlot >= 1
-ASSUME Recheck \in BOOLEAN
+ASSUME MaxSlot \in Nat /\ MaxSlot >= 1 /\ MaxGen \in Nat /\ MaxGen >= 1
+ASSUME \A b \in {HostOwned, OneShot, Recheck, HostChecksGeneration, DecisionInFireTxn} : b \in BOOLEAN
+
+Slots    == 0..MaxSlot
+Gens     == 1..MaxGen
+LastSlot == IF OneShot THEN 0 ELSE MaxSlot
+NoSnap   == [g |-> 0, r |-> 0, s |-> 0]
+
+\* ---- Run ids (M26 R2): generation 1 keeps sched:<id>:<slot>; a later generation appends g<gen> AFTER the slot. An
+\* id is a sequence of colon-separated fields; a slot is a decimal field, a generation suffix is a "g"-prefixed field.
+\* The check is over adversarial ids whose fields look like slots and generation suffixes ("x:g2", "x:1", "x:1:g2").
+SampleIds   == {<<"x">>, <<"x", "g2">>, <<"x", "1">>, <<"x", "1", "g2">>, <<"x", "g2", "1">>}
+SampleSlots == {"1", "2"}
+SampleGens  == {1, 2}
+GenField(g) == IF g = 1 THEN "" ELSE IF g = 2 THEN "2" ELSE "3"
+RunIdS(id, g, s) == <<"sched">> \o id \o <<s>> \o (IF g = 1 THEN <<>> ELSE <<"g" \o GenField(g)>>)
+ASSUME \A i1, i2 \in SampleIds, g1, g2 \in SampleGens, s1, s2 \in SampleSlots :
+          RunIdS(i1, g1, s1) = RunIdS(i2, g2, s2) => (i1 = i2 /\ g1 = g2 /\ s1 = s2)
 
 VARIABLES
-    now,          \* abstract current time; advances via Tick (a slot becomes due). No wall clock.
-    nextFire,     \* the schedule's durable stored next-fire slot -- the arbiter state
-    enqueued,     \* enqueued[s]: GHOST count of runs enqueued for slot s (the safety oracle)
-    pendingAdv    \* seed-break only: a fire happened but its (deferred, non-atomic) advance has not settled
+    now,         \* abstract current time
+    gen,         \* the current registration (0 = deleted)
+    regLast,     \* the registry's last generation (survives deletion; never reused)
+    nf,          \* nf[g]: registration g's next slot (frozen once g is deleted)
+    rev,         \* rev[g]: registration g's revision
+    capFull,     \* environment: the concurrency cap is full
+    keyBusy,     \* environment: the schedule's business key has an active run (a fire joins it)
+    enq,         \* GHOST enq[g][s]: runs enqueued for (generation, slot)
+    dec,         \* dec[g][s]: CONSUMING decisions recorded for (generation, slot)
+    held,        \* held[g][s]: a held-by-cap observation was recorded (non-consuming)
+    snap,        \* host: snap[p] = the (g, r, s) it read; NoSnap = none
+    pendingAdv,  \* Recheck break: a fire's advance has not settled
+    pendingDec   \* DecisionInFireTxn break: <<g, s>> whose decision is not yet written (<<0, 0>> = none)
 
-vars == <<now, nextFire, enqueued, pendingAdv>>
-
-Slots  == 0..MaxSlot
-Fires  == 0..(MaxSlot + 1)   \* nextFire may advance one past the last due slot, then no Fire is enabled
+vars == <<now, gen, regLast, nf, rev, capFull, keyBusy, enq, dec, held, snap, pendingAdv, pendingDec>>
 
 Init ==
-    /\ now        = 0
-    /\ nextFire   = 0             \* the first slot is due at time 0
-    /\ enqueued   = [s \in Slots |-> 0]
-    /\ pendingAdv = FALSE
+    /\ now = 0 /\ gen = 1 /\ regLast = 1
+    /\ nf = [g \in Gens |-> 0] /\ rev = [g \in Gens |-> 0]
+    /\ capFull \in BOOLEAN /\ keyBusy \in BOOLEAN
+    /\ enq = [g \in Gens |-> [s \in Slots |-> 0]]
+    /\ dec = [g \in Gens |-> [s \in Slots |-> 0]]
+    /\ held = [g \in Gens |-> [s \in Slots |-> FALSE]]
+    /\ snap = [p \in Procs |-> NoSnap]
+    /\ pendingAdv = FALSE /\ pendingDec = <<0, 0>>
 
-\* Tick: abstract time advances -- the next stored slot becomes due. No wall clock is modeled
-\* (like MPFencing's nondeterministic lapse: safety must hold regardless of WHEN a slot comes due).
 Tick ==
     /\ now < MaxSlot
     /\ now' = now + 1
-    /\ UNCHANGED <<nextFire, enqueued, pendingAdv>>
+    /\ UNCHANGED <<gen, regLast, nf, rev, capFull, keyBusy, enq, dec, held, snap, pendingAdv, pendingDec>>
 
-\* Fire: a poller fires the due schedule inside its BEGIN IMMEDIATE txn. Guard `nextFire <= now`
-\* is the in-txn re-check: a poller whose scan is stale re-reads next_fire, sees it already
-\* advanced past now, and does nothing. TLC serializes Fire == the write-lock (one commit at a time).
-\*   Recheck = TRUE : the advance is ATOMIC with the enqueue -> the NEXT Fire re-reads the advanced
-\*     next_fire (> now) -> not due -> never re-enqueues this slot.
-\*   Recheck = FALSE: the advance is DEFERRED (pendingAdv) -> a second poller re-reads the SAME
-\*     next_fire <= now before it advances -> enqueues the slot AGAIN -> double-fire.
+Env ==
+    /\ \/ capFull' = ~capFull /\ UNCHANGED keyBusy
+       \/ keyBusy' = ~keyBusy /\ UNCHANGED capFull
+    /\ UNCHANGED <<now, gen, regLast, nf, rev, enq, dec, held, snap, pendingAdv, pendingDec>>
+
+\* The operator deletes the schedule; the registry keeps the id's counters.
+Delete ==
+    /\ gen > 0 /\ pendingDec = <<0, 0>> /\ ~pendingAdv
+    /\ gen' = 0
+    /\ UNCHANGED <<now, regLast, nf, rev, capFull, keyBusy, enq, dec, held, snap, pendingAdv, pendingDec>>
+
+\* ... and registers the same spec again: a fresh generation, revision 0, the same first slot.
+Recreate ==
+    /\ gen = 0 /\ regLast < MaxGen
+    /\ regLast' = regLast + 1 /\ gen' = regLast + 1
+    /\ nf' = [nf EXCEPT ![regLast + 1] = 0] /\ rev' = [rev EXCEPT ![regLast + 1] = 0]
+    /\ UNCHANGED <<now, capFull, keyBusy, enq, dec, held, snap, pendingAdv, pendingDec>>
+
+Due == gen > 0 /\ nf[gen] <= LastSlot /\ nf[gen] <= now
+
+\* ---- Engine: one poller's fire txn.
 Fire(p) ==
-    /\ nextFire \in Slots
-    /\ nextFire <= now                        \* due -- the in-txn re-check
-    \* count enqueues per slot, capped at 2 (reaching 2 already Falsifies NoDoubleFire; the cap
-    \* keeps the state space finite in the seed-break, where the deferred advance lets fires repeat).
-    /\ enqueued' = [enqueued EXCEPT ![nextFire] = IF enqueued[nextFire] < 2 THEN enqueued[nextFire] + 1 ELSE 2]
-    /\ IF Recheck
-         THEN /\ nextFire'   = nextFire + 1    \* atomic advance-in-the-same-txn (the real arbiter)
-              /\ pendingAdv'  = FALSE
-         ELSE /\ nextFire'   = nextFire        \* advance deferred (non-atomic) -- the seed-the-break
-              /\ pendingAdv'  = TRUE
-    /\ UNCHANGED now
+    /\ ~HostOwned /\ Due /\ pendingDec = <<0, 0>>
+    /\ LET g == gen
+           s == nf[gen]
+       IN IF capFull /\ ~keyBusy /\ OneShot
+          THEN \* held: recorded once, not consumed, nothing enqueued
+               /\ held' = [held EXCEPT ![g][s] = TRUE]
+               /\ UNCHANGED <<nf, rev, enq, dec, pendingAdv, pendingDec>>
+          ELSE \* created (enqueue), joined (key busy) or skipped by cap (recurring): consumes the slot
+               /\ enq' = IF ~keyBusy /\ ~capFull
+                         THEN [enq EXCEPT ![g][s] = IF @ < 2 THEN @ + 1 ELSE 2] ELSE enq
+               /\ IF DecisionInFireTxn
+                    THEN /\ dec' = [dec EXCEPT ![g][s] = IF @ < 2 THEN @ + 1 ELSE 2]
+                         /\ pendingDec' = <<0, 0>>
+                    ELSE /\ pendingDec' = <<g, s>> /\ UNCHANGED dec
+               /\ IF Recheck
+                    THEN /\ nf' = [nf EXCEPT ![g] = s + 1] /\ rev' = [rev EXCEPT ![g] = @ + 1]
+                         /\ pendingAdv' = FALSE
+                    ELSE /\ pendingAdv' = TRUE /\ UNCHANGED <<nf, rev>>
+               /\ UNCHANGED held
+    /\ UNCHANGED <<now, gen, regLast, capFull, keyBusy, snap>>
 
-\* DeferredAdvance (seed-break only): the non-atomic advance eventually settles. In the window
-\* before it does, other Fires double-enqueue the same slot.
+\* Seed-break only: the deferred advance settles.
 DeferredAdvance ==
-    /\ ~Recheck
-    /\ pendingAdv
-    /\ nextFire < MaxSlot + 1
-    /\ nextFire' = nextFire + 1
+    /\ ~Recheck /\ pendingAdv /\ gen > 0
+    /\ nf' = [nf EXCEPT ![gen] = IF @ <= MaxSlot THEN @ + 1 ELSE @] /\ rev' = [rev EXCEPT ![gen] = @ + 1]
     /\ pendingAdv' = FALSE
-    /\ UNCHANGED <<now, enqueued>>
+    /\ UNCHANGED <<now, gen, regLast, capFull, keyBusy, enq, dec, held, snap, pendingDec>>
+
+\* Seed-break only: the late decision write happens, or a crash loses it.
+LateDecision ==
+    /\ ~DecisionInFireTxn /\ pendingDec /= <<0, 0>>
+    /\ \/ dec' = [dec EXCEPT ![pendingDec[1]][pendingDec[2]] = IF @ < 2 THEN @ + 1 ELSE 2]
+       \/ UNCHANGED dec   \* crash before the write
+    /\ pendingDec' = <<0, 0>>
+    /\ UNCHANGED <<now, gen, regLast, nf, rev, capFull, keyBusy, enq, held, snap, pendingAdv>>
+
+\* ---- Host: read the state, then decide in its own txn conditional on what it read.
+HostRead(p) ==
+    /\ HostOwned /\ gen > 0 /\ snap[p] = NoSnap
+    /\ snap' = [snap EXCEPT ![p] = [g |-> gen, r |-> rev[gen], s |-> nf[gen]]]
+    /\ UNCHANGED <<now, gen, regLast, nf, rev, capFull, keyBusy, enq, dec, held, pendingAdv, pendingDec>>
+
+HostCommit(p) ==
+    /\ HostOwned /\ snap[p] /= NoSnap
+    /\ LET sp == snap[p]
+           match == gen > 0 /\ rev[gen] = sp.r /\ (HostChecksGeneration => gen = sp.g)
+       IN IF match /\ sp.s <= LastSlot /\ sp.s <= now
+          THEN \* the planned slot of the registration it read: decide it (created) and advance the row
+               /\ enq' = [enq EXCEPT ![sp.g][sp.s] = IF @ < 2 THEN @ + 1 ELSE 2]
+               /\ dec' = [dec EXCEPT ![sp.g][sp.s] = IF @ < 2 THEN @ + 1 ELSE 2]
+               /\ nf' = [nf EXCEPT ![gen] = sp.s + 1] /\ rev' = [rev EXCEPT ![gen] = @ + 1]
+          ELSE UNCHANGED <<enq, dec, nf, rev>>   \* not due, or a conflict: roll back, read again
+    /\ snap' = [snap EXCEPT ![p] = NoSnap]
+    /\ UNCHANGED <<now, gen, regLast, capFull, keyBusy, held, pendingAdv, pendingDec>>
 
 Next ==
-    \/ \E p \in Procs : Fire(p)
-    \/ Tick
-    \/ DeferredAdvance
-    \/ (now >= MaxSlot /\ nextFire > MaxSlot /\ ~pendingAdv /\ UNCHANGED vars)  \* terminal stutter
+    \/ \E p \in Procs : Fire(p) \/ HostRead(p) \/ HostCommit(p)
+    \/ Tick \/ Env \/ Delete \/ Recreate \/ DeferredAdvance \/ LateDecision
 
 Spec == Init /\ [][Next]_vars
 
 ------------------------------------------------------------------------
 TypeOK ==
-    /\ now       \in 0..MaxSlot
-    /\ nextFire  \in Fires
-    /\ enqueued  \in [Slots -> 0..2]   \* per-slot enqueue count, capped at 2 (see Fire)
-    /\ pendingAdv \in BOOLEAN
+    /\ now \in 0..MaxSlot /\ gen \in 0..MaxGen /\ regLast \in Gens
+    /\ nf \in [Gens -> 0..(MaxSlot + 1)] /\ rev \in [Gens -> Nat]
+    /\ enq \in [Gens -> [Slots -> 0..2]] /\ dec \in [Gens -> [Slots -> 0..2]]
+    /\ held \in [Gens -> [Slots -> BOOLEAN]]
 
-\* THE biting invariant (DEC-P100-RECHECK-IS-ARBITER): a due slot is enqueued AT MOST ONCE across
-\* all N racing pollers. With Recheck = TRUE it holds; the seed-break (Recheck = FALSE, deferred
-\* non-atomic advance) lets a second poller re-enqueue the same slot -> enqueued[s] = 2 -> Falsifies.
-NoDoubleFire ==
-    \A s \in Slots : enqueued[s] <= 1
+\* A slot of a registration is enqueued at most once — scoped to (id, generation, slot).
+NoDoubleFire == \A g \in Gens, s \in Slots : enq[g][s] <= 1
+
+\* Every slot a registration consumed (behind its next slot) has exactly one consuming decision, and no slot it has
+\* not consumed has one. (While a seed-break's late decision is in flight the check waits for it.)
+ExactlyOneDecisionPerConsumedSlot ==
+    pendingDec = <<0, 0>> /\ ~pendingAdv =>
+        \A g \in 1..regLast, s \in 0..LastSlot : dec[g][s] = (IF s < nf[g] THEN 1 ELSE 0)
+
+\* A held observation does not consume its slot: until a later decision admits it, it is still the next slot.
+HeldSlotNotConsumed == \A g \in Gens, s \in Slots : held[g][s] /\ dec[g][s] = 0 => nf[g] = s
 
 =============================================================================

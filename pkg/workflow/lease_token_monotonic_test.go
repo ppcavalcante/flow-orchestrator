@@ -238,12 +238,14 @@ func TestLeaseToken_DelayedReleaseOfOldTokenKeepsNewerClaim(t *testing.T) {
 func TestLeaseNamespace_DeleteScheduleSparesALegacyCollidingWorkflow(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
 	s := openSharedLeaseStores(t, 1, clk)[0]
-	_, err := s.CreateSchedule(mustSpec(t)(NewIntervalSchedule("x", "job", time.Minute, clk.Now())))
-	require.NoError(t, err)
-	_, err = s.db.Exec(`INSERT INTO workflows(id, updated_at) VALUES ('schedule:x', 1)`) // the legacy journal
+	// The legacy workflow and its lease predate the schedule: once the schedule exists (and the store has cut over),
+	// an unversioned write to that lease is refused as an older poller's (M26 R2).
+	_, err := s.db.Exec(`INSERT INTO workflows(id, updated_at) VALUES ('schedule:x', 1)`) // the legacy journal
 	require.NoError(t, err)
 	_, err = s.db.Exec(`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token) VALUES ('schedule:x', 'wf-owner', ?, 3)`,
 		clk.Now().Add(time.Hour).UnixNano())
+	require.NoError(t, err)
+	_, err = s.CreateSchedule(mustSpec(t)(NewIntervalSchedule("x", "job", time.Minute, clk.Now())))
 	require.NoError(t, err)
 
 	deleted, err := s.DeleteSchedule("x")

@@ -387,7 +387,11 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// (fencing blocks the stale checkpoint, not the duplicate external call). Renew for as long as Execute runs;
 	// on ErrFencedOut ownership is already lost, so cancel the drive (it stops at the next level barrier). The
 	// heartbeat exits with Execute, so a PARKED row's lease still lapses to be reclaimed (unchanged).
-	go leaseHeartbeat(cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		leaseHeartbeat(cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
+	}()
 
 	// M19 ph95 (F-P94-04): a queue child runs in THIS worker — a separate drive from its parent, so the
 	// parent's Registry + drive-stack ctx did NOT cross the dispatch. Thread both back: w.registry=reg so a
@@ -397,9 +401,17 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// dispatch) seeds nothing → byte-unchanged.
 	w := &Workflow{dag: dag, WorkflowID: item.WorkflowID, Store: store, registry: reg}
 	res.Executed = true
-	execErr := w.Execute(withDepthSeed(runCtx, item.Depth))
+	// M26 R2: the run's scheduled slot (or none — masking a slot inherited from an enclosing scheduled drive).
+	execCtx := withDepthSeed(runCtx, item.Depth)
+	if item.slot != nil { // an unscheduled run passes nothing; executeLocked masks any slot inherited from ctx
+		execCtx = offerScheduledSlot(execCtx, w, item.slot)
+	}
+	execErr := w.Execute(execCtx)
 	close(done) // Execute returned → tell the watcher to exit (leak-free).
-	cancel()    // release the child ctx (idempotent; harmless if the watcher already cancelled).
+	// Join the heartbeat before settling: a renewal still in flight would otherwise land after this drive
+	// returned — e.g. extending a parked row's lease by a full TTL and delaying its reclaim.
+	<-heartbeatDone
+	cancel() // release the child ctx (idempotent; harmless if the watcher already cancelled).
 
 	// A PARK is not a disposition (M19 ph94 — a SUSPENDABLE dispatched workflow, e.g. a queue
 	// sub-workflow child with its own ph90 approval). ErrSuspended means the child durably parked
@@ -745,6 +757,11 @@ func leaseHeartbeat(cancel context.CancelFunc, done <-chan struct{}, store *SQLi
 		case <-done:
 			return
 		case <-ticker.C:
+			select {
+			case <-done: // the drive returned while a tick was pending: never renew after it
+				return
+			default:
+			}
 			if err := store.Renew(workflowID, token); errors.Is(err, ErrFencedOut) {
 				cancel() // lost ownership → stop driving; the successor owns the row.
 				return

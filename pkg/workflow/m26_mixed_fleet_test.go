@@ -208,7 +208,7 @@ func TestMixedFleet_NoOpKeyedCreateScheduleDoesNotActivateTheFence(t *testing.T)
 	require.NoError(t, err)
 	require.False(t, created)
 	var n int
-	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM engine_features`).Scan(&n))
+	require.NoError(t, s.db.QueryRow(`SELECT COUNT(*) FROM engine_features WHERE name=?`, featureBusinessKey).Scan(&n))
 	require.Zero(t, n, "nothing keyed exists, so the store is not marked as using keys")
 	_, err = s.db.Exec(prem26ClaimInsertSQL, "old-run", "old", clk.Now().Add(time.Minute).UnixNano(), 1)
 	require.NoError(t, err, "older binaries keep working")

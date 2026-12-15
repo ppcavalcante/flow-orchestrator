@@ -54,7 +54,7 @@ The three schedule kinds:
 
 | Method | Effect |
 |---|---|
-| `CreateSchedule(spec)` | durably register. Re-registering an existing id is a **no-op** (`created=false`) — the fire state is left byte-unchanged, never a silent `next_fire` reset that would double-fire. |
+| `CreateSchedule(spec)` | durably register. Re-registering an existing id is a **no-op** (`created=false`) — the fire state is left byte-unchanged, never a silent `next_fire` reset that would double-fire. A registration after a delete takes a new **generation** (see [Slot decisions](#slot-decisions-and-host-planning)). |
 | `PauseSchedule(id)` | stop firing (idempotent; a missing id is a 0-row no-op). |
 | `ResumeSchedule(id)` | fire again on the next due slot. |
 | `DeleteSchedule(id)` | remove the schedule and release its lease so the id is immediately re-registerable. |
@@ -71,15 +71,20 @@ each every `pollInterval` (default 1s; set with `WithSchedulePollInterval`) unti
   fire, never drops or doubles it.
 - The first scan runs immediately on `Run` (no initial delay), so an already-due schedule fires
   promptly on start.
-- A per-schedule error (a transient busy DB, a lost race) is swallowed and retried next tick — the
-  poller never dies on one bad schedule.
+- A per-schedule error (a transient busy DB, a lost race) is retried next tick — the poller never dies
+  on one bad schedule. `WithScheduleErrorHandler(func(id string, err error))` sees each one (`id` is ""
+  for a scan or cutover error); it is called with no store lock held, so it may call the store.
+- Before its first scan, an M26 poller commits the **schedule cutover** in its own transaction (see
+  [Older binaries](#older-binaries)).
 
 ### Fire semantics — exactly-once-enqueue, at-least-once-invocation
 
 A due slot is **enqueued exactly once**, even under N racing pollers across N processes (the fire runs
 in one serialized transaction; see the ADR). But a scheduled run, like any dispatched run, may be
 **invoked** more than once (worker crash → reclaim). **The target workflow must be idempotent** — the
-scheduled run gets a deterministic id (`sched:<schedule-id>:<slot>`), which is your idempotency key.
+scheduled run gets a deterministic id (`sched:<schedule-id>:<slot>`, with `:g<generation>` appended for a
+registration after the first), which is your idempotency key. Every drive of a scheduled run — the first
+and any reclaim — can read its slot with `ScheduledSlot(ctx)`.
 
 ### Missed runs
 
@@ -176,6 +181,61 @@ DST is handled correctly:
 A cron spec with no fire within a bounded search horizon (e.g. a spec that can never match) returns
 `ErrCronNoFire` rather than hanging the poller.
 
+## Slot decisions and host planning
+
+Every due slot gets a **durable decision**, written in the same transaction that advances the schedule:
+
+| `SlotReason` | Meaning | Consumes the slot |
+|---|---|---|
+| `SlotCreated` | the fire enqueued the run `WorkflowID` | yes |
+| `SlotJoined` | a keyed schedule's key already had an active run, `WorkflowID` | yes |
+| `SlotSkippedByCap` | a recurring fire at cap; nothing enqueued | yes |
+| `SlotHeldByCap` | a one-shot at cap; recorded once, decided again when the cap drains | no |
+| `SlotDuplicate` | the run id was already taken; the schedule is paused | no |
+| `SlotPausedInvalid` | the stored spec cannot be planned; the schedule is paused | no |
+
+`SlotDecisions(ctx, id, after, limit)` pages them in `Sequence` order (`limit` 1..`MaxSlotDecisions`).
+Sequences are per id and never reused, also across a delete and re-register; decisions outlive the
+schedule. A decision is immutable.
+
+`ScheduledSlot(ctx)` returns the `SlotCreated` decision of the run being driven. It is resolved in the
+claim transaction (a claim whose decision is missing is refused with `ErrCorruptData`), delivered to every
+drive of the run, and absent everywhere else — a manual run with a `sched:`-shaped id, or a drive started
+from inside a scheduled one.
+
+**Generations and revisions.** A schedule id is registered as generation 1; after a delete, the next
+`CreateSchedule` of that id takes generation 2, and so on (never reused). Every write to the row (a fire,
+pause, resume) increments its `Revision`. `ScheduleState(ctx, id)` returns the current
+`{ID, Generation, Revision, SpecDigest, Next, Paused, Exhausted}`.
+
+**Host planning.** A host that decides slots itself uses the engine's own calculator, with no store:
+
+```go
+st, err := spec.InitialState(1)          // the registration's first state; generation >= 1
+plan, err := spec.Plan(st, time.Now())   // SlotPlan{Due, Slot, NextIfConsumed, Exhausts}
+```
+
+`Plan` refuses (`ErrSchedule`) a state of another registration — another id, generation 0, a different
+`spec.Digest()` — and instants outside the int64-nanosecond range. Missed slots coalesce exactly as in the
+poller: one plan for the oldest due slot, next = the first grid slot strictly after `now`. Apply a plan
+conditionally on the `Generation` **and** `Revision` you read: a delete and re-register resets the
+revision, so the revision alone does not identify the registration.
+
+### Older binaries
+
+Pre-M26 pollers cannot record decisions. The first M26 poller scan, or the first `CreateSchedule` that
+actually creates a schedule, performs the **cutover** (feature `schedule_decisions.v1`): it backfills the
+generation and digest of every schedule and hides them from older pollers. From then on an older binary
+cannot create, pause, resume or fire a schedule (also one it scanned before the cutover), claim a
+scheduled run (it could not deliver its slot), or end another worker's claim of one with an unfenced
+settlement; it can still delete a schedule and run unscheduled work. Until the cutover, older pollers keep
+firing as before. Run M26 pollers before (or with) the first M26 `CreateSchedule`.
+
+A `ScheduleState` read before the cutover backfills that row: it fixes the row's generation and a
+**synthetic first fire** (the row's next slot at that read), so its `SpecDigest` can differ from the digest
+of the spec that originally created it — plan with the `ScheduleSpec` that matches the stored row. From
+then on an older binary's pause, resume or advance of the row still increments its `Revision`.
+
 ## Guarantees and limits
 
 - **Exactly-once-enqueue** per due slot across N processes; **at-least-once-invocation** (make the
@@ -186,7 +246,10 @@ A cron spec with no fire within a bounded search horizon (e.g. a spec that can n
   the queue until a worker that registered the type claims it (the stranded-row risk of a typo'd
   target type is on you to catch).
 - A **corrupt** stored schedule spec (only reachable via direct DB tamper — the constructors validate)
-  pauses the row rather than spinning the poller, and is operator-visible as `paused`.
+  pauses the row rather than spinning the poller, records `SlotPausedInvalid`, and is operator-visible
+  as `paused`.
+- Schedule instants are limited to the int64-nanosecond range (1677-09-21 to 2262-04-11 UTC); constructors refuse an
+  anchor outside it.
 
 See also: [Work dispatch](dispatch.md), [Sub-workflows](sub-workflows.md),
 [Persistence](persistence.md), [Observability](observability.md).

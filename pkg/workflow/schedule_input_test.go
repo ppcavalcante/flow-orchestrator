@@ -104,7 +104,9 @@ func TestScheduleInput_PreMigrationDBGainsColumn(t *testing.T) {
 	require.NoError(t, s2.db.QueryRow(`SELECT input FROM schedules WHERE id='iv'`).Scan(&backfilled))
 	require.Nil(t, backfilled, "the existing row backfilled to NULL input")
 
-	// And the pre-migration schedule still fires (with nil input).
+	// And the pre-migration schedule still fires (with nil input) — after the cutover every M26 poller commits before
+	// its first scan (M26 R2), which also backfills the row's generation.
+	require.NoError(t, s2.cutoverSchedules(context.Background()))
 	clk.Advance(90 * time.Second)
 	fired, err := s2.fireDueLocked(context.Background(), "iv", "owner")
 	require.NoError(t, err)

@@ -45,6 +45,9 @@ type WorkItem struct {
 	childVersion string
 	// claimSeq (M26 R6) is the claim's dispatch-receipt sequence.
 	claimSeq uint64
+	// slot (M26 R2) is the Created decision of the schedule slot that enqueued this run (nil for a run no schedule
+	// fired), resolved inside the claim transaction; RunNext hands it to the drive (ScheduledSlot).
+	slot *SlotDecision
 }
 
 // Enqueue durably submits workflowID for dispatch as a `pending` work_queue row of the given type.
@@ -624,6 +627,14 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		if seqErr != nil {
 			return WorkItem{}, seqErr
 		}
+		origin, scheduled, oerr := scheduledOriginTx(ctx, tx, wf) // M26 R2: refused (rolled back) if unresolvable
+		if oerr != nil {
+			return WorkItem{}, oerr
+		}
+		var slot *SlotDecision
+		if scheduled {
+			slot = &origin
+		}
 		if err := tx.Commit(); err != nil {
 			return WorkItem{}, classifyTxErr("claimnext commit", err)
 		}
@@ -637,7 +648,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			s.metrics.incReclaimAfterDeath()
 		}
 		return WorkItem{WorkflowID: wf, Type: typ, Input: input, Token: token, ParentID: parentID.String, ParentSignal: parentSignal.String, Depth: depth,
-			childVersion: childVersionCol.String, claimSeq: claimSeq}, nil
+			childVersion: childVersionCol.String, claimSeq: claimSeq, slot: slot}, nil
 	}
 }
 

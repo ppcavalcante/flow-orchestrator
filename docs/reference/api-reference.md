@@ -1155,7 +1155,21 @@ store.**
 func NewCronSchedule(id, typ, spec string, anchor time.Time) (ScheduleSpec, error) // 5-field cron
 func NewIntervalSchedule(id, typ string, period time.Duration, anchor time.Time) (ScheduleSpec, error)
 func NewOneshotSchedule(id, typ string, fireAt time.Time) (ScheduleSpec, error)    // auto-deletes on fire
-func (s ScheduleSpec) WithInput(input []byte) ScheduleSpec                          // JSON object seeded into each fired run (validated at CreateSchedule)
+func (s ScheduleSpec) WithInput(input []byte) ScheduleSpec                          // JSON object seeded into each fired run (validated at CreateSchedule); copied
+
+// Host planning (M26 R2) — the engine's own slot calculator, no store.
+func (s ScheduleSpec) Digest() string                                               // identity of the registration's spec
+func (s ScheduleSpec) InitialState(generation uint64) (ScheduleState, error)        // generation >= 1
+func (s ScheduleSpec) Plan(state ScheduleState, now time.Time) (SlotPlan, error)    // ErrSchedule for another registration
+type ScheduleState struct { ID string; Generation, Revision uint64; SpecDigest string; Next time.Time; Paused, Exhausted bool }
+type SlotPlan struct { Due bool; Slot, NextIfConsumed time.Time; Exhausts bool }
+
+// Durable slot decisions (M26 R2) — one per due slot, written with the advance.
+func (s *SQLiteStore) ScheduleState(ctx context.Context, id string) (ScheduleState, error)          // ErrNotFound if absent
+func (s *SQLiteStore) SlotDecisions(ctx context.Context, id string, after uint64, limit int) ([]SlotDecision, error) // limit 1..MaxSlotDecisions
+type SlotDecision struct { ScheduleID, WorkflowID string; Reason SlotReason; Generation, Sequence uint64; Slot, ObservedAt, Next time.Time }
+// SlotReason: SlotCreated, SlotJoined, SlotSkippedByCap (consume the slot); SlotHeldByCap, SlotDuplicate, SlotPausedInvalid (do not)
+func ScheduledSlot(ctx context.Context) (SlotDecision, bool)                         // the Created decision of the run being driven
 
 // Lifecycle (bool = "a row was affected"; idempotent).
 func (s *SQLiteStore) CreateSchedule(spec ScheduleSpec) (created bool, err error)  // re-register = no-op, byte-unchanged
@@ -1166,6 +1180,7 @@ func (s *SQLiteStore) DeleteSchedule(id string) (bool, error)                   
 // Poller — an in-process goroutine (NO network entry point). ownerID distinct per process.
 func NewSchedulePoller(store *SQLiteStore, ownerID string, opts ...SchedulePollerOption) (*SchedulePoller, error)
 func WithSchedulePollInterval(d time.Duration) SchedulePollerOption               // cadence = liveness only; default 1s
+func WithScheduleErrorHandler(fn func(id string, err error)) SchedulePollerOption  // id "" = scan/cutover error; no lock held
 func (p *SchedulePoller) Run(ctx context.Context) error                           // blocks until ctx cancelled
 
 // Concurrency caps — immutable store config. Zero value = unbounded (M17 unchanged).
@@ -1188,7 +1203,10 @@ func (m *DispatchMetrics) MissedFires() int64                                   
   fires once). No fire in the search horizon → `ErrCronNoFire`.
 - **Fire contract:** **exactly-once-enqueue** per due slot across N processes (serialized in-txn
   re-check is the arbiter, not the fence); **at-least-once-invocation** — the run id
-  `sched:<id>:<slot>` is the idempotency key, so the target workflow must be idempotent.
+  `sched:<id>:<slot>` (`:g<generation>` appended after the first registration) is the idempotency key, so
+  the target workflow must be idempotent. Each due slot records a `SlotDecision` in the fire transaction;
+  the first M26 poller scan or schedule creation cuts over (older binaries can no longer write schedules
+  or claim scheduled runs).
 - **Caps:** backpressure, not rejection — an at-cap item is a no-op **skip**, never a failed workflow.
   Counts **running slots only** (`claimed ∧ ¬parked`) → a parked sub-workflow child is **cap-exempt**
   (no deadlock). Lowering a cap = reopen the store (no-kill; in-flight runs finish).

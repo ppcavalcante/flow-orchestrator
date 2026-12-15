@@ -377,6 +377,13 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
 		}
 	}
+	for _, m := range scheduleDecisionMigrations { // M26 R2
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
+			!strings.Contains(err.Error(), "duplicate column name") {
+			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
+		}
+	}
 	if _, err := db.ExecContext(ctx, admissionSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: admission schema: %w", ErrIO, err)
@@ -392,6 +399,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if _, err := db.ExecContext(ctx, dispatchReceiptSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: dispatch receipt schema: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, scheduleDecisionSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: schedule decision schema: %w", ErrIO, err)
 	}
 	if _, err := db.ExecContext(ctx, childVersionSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path

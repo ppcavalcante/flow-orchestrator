@@ -438,15 +438,20 @@ func TestScheduleBusinessKey_HiddenFromOlderPollers(t *testing.T) {
 		}
 		return ids
 	}
-	require.Equal(t, []string{"plain"}, scan(prem26DueScanSQL), "an older poller never sees the keyed schedule")
+	// Since M26 R2, a created schedule is the schedule cutover: every active schedule is hidden from older pollers,
+	// keyed or not (they cannot record slot decisions).
+	require.Empty(t, scan(prem26DueScanSQL), "an older poller sees no schedule after the cutover")
 	due, err := s.dueScheduleIDs(ctx)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"keyed", "plain"}, due, "this engine's poller fires both")
 
 	_, err = s.db.Exec(prem26SetPausedSQL, 0, 1, "keyed") // an older ResumeSchedule
-	require.ErrorContains(t, err, sqlKeyedScheduleVisibleMsg, "an older binary cannot expose it either")
-	_, err = s.db.Exec(`INSERT INTO schedules(id, kind, spec, target_type, next_fire_time, missed_policy, paused, created_at, updated_at, business_key)
-		VALUES ('raw', 'interval', '60000000000', 'job', 1, 'skip', 0, 1, 1, X'6B')`)
+	require.ErrorContains(t, err, sqlPreM26ScheduleWriterMsg, "an older binary cannot expose it either (M26 R2 fence)")
+	// The keyed-hidden triggers bite on their own, for a writer the R2 fence lets through.
+	_, err = s.db.Exec(`UPDATE schedules SET paused=0, revision=revision+1 WHERE id='keyed'`)
+	require.ErrorContains(t, err, sqlKeyedScheduleVisibleMsg, "no writer can expose a keyed schedule")
+	_, err = s.db.Exec(`INSERT INTO schedules(id, kind, spec, target_type, next_fire_time, missed_policy, paused, created_at, updated_at, business_key, generation)
+		VALUES ('raw', 'interval', '60000000000', 'job', 1, 'skip', 0, 1, 1, X'6B', 1)`)
 	require.ErrorContains(t, err, sqlKeyedScheduleVisibleMsg, "nor can any writer create a visible keyed schedule")
 
 	// This engine's pause/resume keep it hidden; listings report the user-visible state.
@@ -464,7 +469,7 @@ func TestScheduleBusinessKey_HiddenFromOlderPollers(t *testing.T) {
 	ok, err = s.ResumeSchedule("keyed")
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, []string{"plain"}, scan(prem26DueScanSQL), "resumed, it is still hidden from older pollers")
+	require.Empty(t, scan(prem26DueScanSQL), "resumed, it is still hidden from older pollers")
 	var paused int
 	require.NoError(t, s.db.QueryRow(`SELECT paused FROM schedules WHERE id='keyed'`).Scan(&paused))
 	require.Equal(t, schedPausedKeyedActive, paused)

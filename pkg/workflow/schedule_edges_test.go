@@ -33,7 +33,7 @@ func TestAdvanceSchedule_CorruptSpecsAndUnknownKind(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			newNext, doEnqueue, err := advanceSchedule(tc.kind, tc.spec, missedSkip, tc.nextFire, tc.now)
+			newNext, doEnqueue, err := advanceForTest(tc.kind, tc.spec, tc.nextFire, tc.now)
 			require.ErrorIs(t, err, ErrSchedule, "a corrupt/unknown schedule must fail-safe with ErrSchedule")
 			require.False(t, doEnqueue, "a failed advance must not signal an enqueue")
 			require.Zero(t, newNext, "a failed advance returns the zero next-fire")
@@ -47,7 +47,7 @@ func TestAdvanceSchedule_CorruptSpecsAndUnknownKind(t *testing.T) {
 func TestAdvanceSchedule_IntervalOverflowRefused(t *testing.T) {
 	const maxInt64 = int64(^uint64(0) >> 1)
 	// nextFire=0, period=maxInt64/2+... so that k*period+nextFire overflows. now well past nextFire → k≥2.
-	newNext, doEnqueue, err := advanceSchedule(schedInterval, strconv.FormatInt(maxInt64-10, 10), missedSkip, 0, maxInt64-5)
+	newNext, doEnqueue, err := advanceForTest(schedInterval, strconv.FormatInt(maxInt64-10, 10), 0, maxInt64-5)
 	require.ErrorIs(t, err, ErrSchedule, "an interval advance that overflows int64 must be refused")
 	require.False(t, doEnqueue)
 	require.Zero(t, newNext)
@@ -60,7 +60,7 @@ func TestAdvanceSchedule_IntervalClosedFormJumpsPastNow(t *testing.T) {
 	period := int64(time.Minute)
 	nextFire := int64(0)
 	now := 10*period + 30 // 10.5 periods elapsed
-	newNext, doEnqueue, err := advanceSchedule(schedInterval, strconv.FormatInt(period, 10), missedSkip, nextFire, now)
+	newNext, doEnqueue, err := advanceForTest(schedInterval, strconv.FormatInt(period, 10), nextFire, now)
 	require.NoError(t, err)
 	require.True(t, doEnqueue, "at least one slot was due")
 	require.Greater(t, newNext, now, "the advance must land strictly in the future")
@@ -181,6 +181,7 @@ func TestFireDueLocked_CorruptSpecPausesRow(t *testing.T) {
 		due, due, due)
 	require.NoError(t, err)
 
+	require.NoError(t, s.cutoverSchedules(context.Background())) // M26 R2: the engine fires only after the cutover
 	fired, ferr := s.fireDueLocked(context.Background(), "rot", "owner-1")
 	require.False(t, fired, "a corrupt schedule never fires a run")
 	require.ErrorIs(t, ferr, ErrSchedule, "the corrupt spec surfaces as ErrSchedule")
@@ -199,4 +200,14 @@ func TestFieldSpec_MatchesOutOfRange(t *testing.T) {
 	require.False(t, sched.minute.matches(-1), "a negative value never matches")
 	require.False(t, sched.minute.matches(64), "a value past the 64-bit set never matches")
 	require.True(t, sched.minute.matches(0), "an in-range value in a `*` field matches")
+}
+
+// advanceForTest is the pre-R2 advanceSchedule shape over the shared slot calculator (nextSlot): the next slot after
+// a due slot, doEnqueue=true when one was due.
+func advanceForTest(kind, spec string, nextFire, now int64) (newNext int64, doEnqueue bool, err error) {
+	succ, _, err := nextSlot(kind, spec, nextFire, now)
+	if err != nil {
+		return 0, false, err
+	}
+	return succ, true, nil
 }

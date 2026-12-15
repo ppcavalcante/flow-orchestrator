@@ -7,7 +7,7 @@
 # Requires TLC: java17 + tla2tools.jar. On this machine the system `java` is a stub — use openjdk@17.
 set -euo pipefail
 cd "$(dirname "$0")"
-JAVA="${JAVA:-/opt/homebrew/opt/openjdk@17/bin/java}"
+JAVA="${JAVA:-/opt/homebrew/opt/openjdk@27/bin/java}"
 JAR="${JAR:-/tmp/tla2tools.jar}"
 [ -f "$JAR" ] || curl -fsSL -o "$JAR" https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
 TLC() { "$JAVA" -cp "$JAR" tlc2.TLC "$@"; }

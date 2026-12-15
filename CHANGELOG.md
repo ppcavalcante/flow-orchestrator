@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Durable slot decisions and host-side schedule planning — `ScheduleSpec.Digest`/`InitialState`/`Plan`,
+  `ScheduleState`, `SlotPlan`, `SQLiteStore.ScheduleState`/`SlotDecisions`, `SlotDecision`/`SlotReason`,
+  `ScheduledSlot`, `WithScheduleErrorHandler`** (M26 R2, requested by a downstream consumer). Every due slot
+  records one immutable decision (created, joined, skipped by cap, held by cap — recorded once, and followed by
+  created when the cap drains — duplicate, paused invalid) in
+  the transaction that advances the schedule, with a per-id sequence that is never reused; decisions outlive
+  the schedule. A host can plan slots with the engine's own calculator (no store) and apply them
+  conditionally on the generation and revision it read. A schedule id gets a new **generation** on every
+  registration after a delete, and a revision that every write increments. Each drive of a scheduled run —
+  the first and every reclaim — gets its created decision from `ScheduledSlot(ctx)`, resolved in the claim
+  transaction; nothing else does. The poller's per-schedule errors reach `WithScheduleErrorHandler`.
+  Interval arithmetic covers the whole int64-nanosecond range without overflow. **Behaviour changes:** the
+  first M26 poller scan or the first `CreateSchedule` that creates a schedule cuts the store over
+  (`schedule_decisions.v1`): every schedule is hidden from pre-M26 pollers, and older binaries can no longer
+  create, pause, resume or fire schedules (also one they scanned before the cutover), claim scheduled runs, or
+  end another worker's claim of a scheduled run with an unfenced settlement (they can still delete schedules
+  and run unscheduled work) — run M26 pollers first. After the cutover an older binary also cannot write the
+  lease of a legacy workflow literally named `schedule:<id>` while schedule `<id>` exists (such a write is
+  indistinguishable from a stale poller's fire). Before the cutover, an older binary's change to a row that a
+  `ScheduleState` read already backfilled still bumps its revision. A run of generation 2 or later is named
+  `sched:<id>:<slot>:g<gen>` (generation 1 keeps `sched:<id>:<slot>`). A `CreateSchedule` row is stored
+  hidden (`paused=2`) like a keyed one. Schedule constructors refuse anchors outside the int64-nanosecond
+  range (1677-09-21 to 2262-04-11 UTC), `WithInput` copies its bytes, and a stored spec that cannot be planned now also records
+  a `SlotPausedInvalid` decision. The `M20Scheduling` TLA+ model now covers generations, host decisions,
+  cap-held one-shots and the decision log, and joins the CI TLC gate (30 configs).
 - **Dispatch results and receipts — `RunNextResult`, `DispatchResult`, `Disposition`,
   `ErrDispositionUnknown`/`*DispositionUnknownError`, `ErrParentNotification`,
   `SQLiteStore.DispatchOutcome`/`DispatchHistory`, `WithResultObserver`** (M26 R6, requested by a downstream consumer). A dispatch reports the item it claimed
@@ -156,6 +181,11 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   §15.R1 — requested by a downstream consumer.)
 
 **Fixed:**
+- **A dispatch's lease heartbeat no longer renews after the drive returned.** The heartbeat goroutine was not
+  joined: a renewal in flight when `RunNext` returned could land afterwards and extend a parked row's lease by a
+  full TTL, delaying its reclaim (seen as an intermittent `TestQueueAdversarial_RepeatedlyParkedChild_…` failure,
+  about 1 in 20 runs). It is now joined before the drive's outcome is settled, and a tick racing the drive's end
+  never renews (a renewal already running when the drive ends still completes, before the settlement).
 - **Lease fencing no longer resets or yields to a stale owner** (found in the M26 review). `Release` and a
   schedule's lease release used to DELETE the lease row, so the next claim restarted at token 1 and a stale
   owner holding token 1 passed the `fencing_token <= held` guards; leases are now expired, never deleted, and

@@ -400,6 +400,8 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	if err := w.checkGraph(); err != nil {
 		return err
 	}
+	// M26 R2: a scheduled slot reaches only the drive dispatch offered it to (see scopeScheduledSlot).
+	ctx = scopeScheduledSlot(ctx, w)
 
 	// CUR-002/AUD-031: a typed-nil Store (a non-nil interface wrapping a nil concrete pointer)
 	// passes every `w.Store != nil` guard below but panics on the first call through it. Reject it
