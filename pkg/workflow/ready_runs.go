@@ -1,0 +1,502 @@
+package workflow
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+// M26 R3d-2a: storage and guards for ready-mode runs driven by the work queue.
+//
+// A queued ready run is MANAGED: it has a ready_runs row, created only under the exact claim (or, from R3d-2d, the
+// exact enqueue) that will drive it. A managed run's queue row, lease and journal change only through the queue
+// authority that holds its current claim. Everything else is refused: by this binary with ErrReadyRunManaged, and by
+// SQLite triggers for any other writer, an already-open connection of an older binary included. The triggers key on
+// a discriminator (work_queue.ready_rev, leases.ready_rev) that only authorized writes bump, by exactly one.
+//
+// The run's sticky facts — a compensable completion was committed, a hard halt was committed — are guards, never
+// verdicts: a terminal disposition of a managed run is decided inside the settlement transaction from those facts,
+// the journal's rollback marker, the durable cancel intent and the drive's typed outcome (decideReady).
+//
+// In R3d-2a nothing binds a run in production: dispatch still refuses ready graphs, and every claim path of this
+// binary skips managed rows (its dispatch capability is zero). The guards are in place before anything can need them.
+
+// ErrReadyRunManaged reports that an operation was refused because its workflow is a queued ready run: only the
+// queue drive holding its current claim may claim, settle, renew, release, drive, checkpoint or delete it. Ask for
+// cancellation with CancelRunning (it records intent; the queue drive acts on it). It wraps ErrValidation, so every
+// refusal — a RunRefusedError reason included — also matches ErrValidation.
+var ErrReadyRunManaged = fmt.Errorf("%w: workflow is a queued ready run, changed only by its queue drive", ErrValidation)
+
+// featureReadyQueue is enabled with the first managed run. An M26 binary that does not know it refuses to open the
+// store; an older connection that is already open is held off by the ready_rev triggers.
+const featureReadyQueue = "ready_queue.v1"
+
+// Ready dispatch capabilities: the work a worker can drive. A managed row records the capability it needs; a claim
+// path passes the capability of its caller, and skips (or, for a specific request, refuses) a row that needs more.
+const (
+	readyCapNone  = 0 // raw public claims, and this binary's dispatch until R3d-2c
+	readyCapQueue = 1 // an ordinary or scheduled ready run (R3d-2c)
+	readyCapChild = 2 // a queued ready child (R3d-2d)
+)
+
+// readyDispatchCapability is what this binary's dispatch can drive.
+const readyDispatchCapability = readyCapNone
+
+// sqlReadyRunManagedMsg is the RAISE text of every ready-run guard trigger; sqlReadyMarkerMsg is that of the rollback
+// marker guard (a write that would clear or change a managed run's rollback marker — a caller error).
+const (
+	sqlReadyRunManagedMsg = "flow-orchestrator: this run is a queued ready run; only its queue drive may change it"
+	sqlReadyMarkerMsg     = "flow-orchestrator: the rollback marker of a queued ready run cannot be cleared or changed"
+)
+
+// readyRunMigrations add the writer discriminators (the idempotent ADD COLUMN pattern).
+var readyRunMigrations = []string{
+	"work_queue ADD COLUMN ready_rev INTEGER NOT NULL DEFAULT 0",
+	"leases ADD COLUMN ready_rev INTEGER NOT NULL DEFAULT 0",
+}
+
+// readyRunSchema is installed LAST in NewSQLiteStore, after every column migration and every other trigger.
+//
+//   - ready_runs rows are never deleted; capability and bound_at never change; compensable and halted only rise.
+//     A row is inserted only for an active (pending or claimed) queue row.
+//   - trg_wq_ready_writer: a change of state, attempts, parked or claim_rev of a managed row must bump ready_rev by
+//     exactly one. It watches the same columns as the receipt triggers, so an older claim (which bumps attempts) or
+//     settlement (state, parked) is refused before any receipt changes.
+//   - trg_wq_ready_rev: ready_rev only ever stays or rises by one (an unmanaged row's writes add zero).
+//   - leases: a managed lease is never inserted without a discriminator, never updated without the exact bump (a
+//     same-owner expiry refresh included) and never deleted.
+//   - workflows: the journal anchor of an active managed run is never deleted (a managed full save keeps it), and its
+//     rollback marker, once set, is never cleared and its trigger never changed (the rollback must finish under its
+//     original trigger, and its settlement needs the proof of that).
+const readyRunSchema = `
+CREATE TABLE IF NOT EXISTS ready_runs (
+    workflow_id TEXT    PRIMARY KEY,
+    capability  INTEGER NOT NULL CHECK (capability IN (1, 2)),
+    compensable INTEGER NOT NULL DEFAULT 0 CHECK (compensable IN (0, 1)),
+    halted      INTEGER NOT NULL DEFAULT 0 CHECK (halted IN (0, 1)),
+    bound_at    INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_ready_runs_insert BEFORE INSERT ON ready_runs
+    WHEN NOT EXISTS (SELECT 1 FROM work_queue q WHERE q.workflow_id = NEW.workflow_id AND q.state IN ('pending', 'claimed'))
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ready_runs_sticky BEFORE UPDATE ON ready_runs
+    WHEN NEW.workflow_id IS NOT OLD.workflow_id OR NEW.capability IS NOT OLD.capability OR NEW.bound_at IS NOT OLD.bound_at
+      OR NEW.compensable < OLD.compensable OR NEW.halted < OLD.halted
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_ready_runs_keep BEFORE DELETE ON ready_runs
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_wq_ready_writer BEFORE UPDATE OF state, attempts, parked, claim_rev ON work_queue
+    WHEN EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = OLD.workflow_id) AND NEW.ready_rev IS NOT OLD.ready_rev + 1
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_wq_ready_rev BEFORE UPDATE OF ready_rev ON work_queue
+    WHEN NEW.ready_rev IS NOT OLD.ready_rev AND NEW.ready_rev IS NOT OLD.ready_rev + 1
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_wq_ready_delete BEFORE DELETE ON work_queue
+    WHEN EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = OLD.workflow_id)
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_leases_ready_insert BEFORE INSERT ON leases
+    WHEN NEW.ready_rev = 0 AND EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = NEW.workflow_id)
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_leases_ready_update BEFORE UPDATE ON leases
+    WHEN EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = OLD.workflow_id) AND NEW.ready_rev IS NOT OLD.ready_rev + 1
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_leases_ready_delete BEFORE DELETE ON leases
+    WHEN EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = OLD.workflow_id)
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_workflows_ready_marker BEFORE UPDATE ON workflows
+    WHEN OLD.rolling_back <> 0 AND (NEW.rolling_back = 0 OR NEW.trigger_cause IS NOT OLD.trigger_cause)
+     AND EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = OLD.id)
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyMarkerMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_workflows_ready_delete BEFORE DELETE ON workflows
+    WHEN EXISTS (SELECT 1 FROM ready_runs r JOIN work_queue q ON q.workflow_id = r.workflow_id
+                  WHERE r.workflow_id = OLD.id AND q.state IN ('pending', 'claimed'))
+BEGIN SELECT RAISE(ABORT, '` + sqlReadyRunManagedMsg + `'); END;`
+
+// readyManagedError is the refusal of op on a managed workflow.
+func readyManagedError(op, workflowID string) error {
+	return fmt.Errorf("%w: %s %q", ErrReadyRunManaged, op, workflowID)
+}
+
+// isReadyManaged reports whether workflowID is a managed ready run, read through q (a transaction for a decision that
+// must hold at its write). Membership never ends, so a "managed" answer stays true.
+func isReadyManaged(ctx context.Context, q rowQuerier, workflowID string) (bool, error) {
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?)`, workflowID).Scan(&n); err != nil {
+		return false, classifyTxErr("ready run check", err)
+	}
+	return n == 1, nil
+}
+
+// refuseReadyManaged returns the refusal of op when workflowID is managed, and fails closed on a read error.
+func refuseReadyManaged(ctx context.Context, q rowQuerier, op, workflowID string) error {
+	managed, err := isReadyManaged(ctx, q, workflowID)
+	if err != nil {
+		return err
+	}
+	if managed {
+		return readyManagedError(op, workflowID)
+	}
+	return nil
+}
+
+// refuseReadyManagedNow is refuseReadyManaged for a public single-statement writer, read under s.mu. Membership never
+// ends, so a run bound after this read is still refused by the triggers at the write itself.
+func (s *SQLiteStore) refuseReadyManagedNow(op, workflowID string) error {
+	return refuseReadyManaged(context.Background(), s.db, op, workflowID)
+}
+
+// queueAuthority is the authority of a queue drive over a managed run: its exact claim. A drive fence carrying one may
+// write the run's journal; every write re-checks it in its own transaction (checkQueueAuthorityLocked).
+type queueAuthority struct {
+	claim claimRef
+	// facts, when set, returns the sticky facts this drive has committed so far; each journal write records them in
+	// the same transaction (R3d-2b).
+	facts func() (compensable, halted bool)
+}
+
+// checkExactClaimLocked refuses (ErrFencedOut) unless c is workflowID's current claim: the latest receipt, still
+// open, under a lease at exactly c's token with an owner, on a claimed row. An expired lease that nobody has taken
+// over keeps its token; a released one has no owner and no longer authorizes anything.
+func checkExactClaimLocked(ctx context.Context, q rowQuerier, workflowID string, c claimRef) error {
+	if c.token == 0 || c.seq == 0 {
+		return fmt.Errorf("%w: %q: no queue claim", ErrFencedOut, workflowID)
+	}
+	var (
+		latest, disp, leaseToken sql.NullInt64
+		owner, state             sql.NullString
+	)
+	err := q.QueryRowContext(ctx, `SELECT
+		(SELECT MAX(claim_seq) FROM dispatch_receipts WHERE workflow_id = ?1),
+		(SELECT disposition FROM dispatch_receipts WHERE claim_seq = ?2 AND workflow_id = ?1 AND token = ?3),
+		(SELECT fencing_token FROM leases WHERE workflow_id = ?1),
+		(SELECT owner_id FROM leases WHERE workflow_id = ?1),
+		(SELECT state FROM work_queue WHERE workflow_id = ?1)`,
+		workflowID, int64(c.seq), int64(c.token)).Scan(&latest, &disp, &leaseToken, &owner, &state) //nolint:gosec // a claim sequence fits int64
+	if err != nil {
+		return classifyTxErr("ready claim check", err)
+	}
+	switch {
+	case !latest.Valid || latest.Int64 != int64(c.seq), //nolint:gosec // a claim sequence fits int64
+		!disp.Valid || disp.Int64 != int64(DispositionUnknown),
+		!leaseToken.Valid || leaseToken.Int64 != int64(c.token),
+		!owner.Valid || owner.String == "",
+		!state.Valid || state.String != wqClaimed:
+		return fmt.Errorf("%w: %q: claim %d is not the current open claim", ErrFencedOut, workflowID, c.seq)
+	}
+	return nil
+}
+
+// checkQueueAuthorityLocked authorizes a journal write of a managed run (or refuses one that is not managed but
+// carries an authority): the drive's own claim must be the current open claim, the inherited conditions must hold, and
+// the lease is renewed under the discriminator in the same transaction.
+//
+// journal says the write is a journal write: only those record the drive's sticky facts (a mailbox acknowledgement
+// renews and is authorized, but publishes nothing).
+func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, managed, journal bool) error {
+	switch {
+	case !managed:
+		return fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
+	case f.queue == nil:
+		return readyManagedError("journal write", workflowID)
+	case !f.bound || f.token != f.queue.claim.token:
+		return fmt.Errorf("%w: %q: the drive is not bound to its queue claim", ErrValidation, workflowID)
+	}
+	if n := len(f.conds); n > 0 && f.conds[n-1].id != workflowID {
+		return fmt.Errorf("%w: a write of %q under the fence of the drive of %q", ErrValidation, workflowID, f.conds[n-1].id)
+	}
+	if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
+		return err
+	}
+	if err := checkExactClaimLocked(ctx, tx, workflowID, f.queue.claim); err != nil {
+		return err
+	}
+	if err := execOneRow(ctx, tx, "ready lease renewal", `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
+		WHERE workflow_id = ? AND fencing_token = ? AND owner_id <> ''`,
+		s.leaseExpiryNanos(), workflowID, int64(f.token)); err != nil {
+		return err
+	}
+	if journal && f.queue.facts != nil {
+		compensable, halted := f.queue.facts()
+		return markReadyFacts(ctx, tx, workflowID, compensable, halted)
+	}
+	return nil
+}
+
+// markReadyFacts records a run's sticky facts in the transaction of the journal write that committed them. Exactly
+// one row must change; anything else rolls the whole write back.
+func markReadyFacts(ctx context.Context, tx *sql.Tx, workflowID string, compensable, halted bool) error {
+	return execOneRow(ctx, tx, "ready run facts", `UPDATE ready_runs SET compensable = MAX(compensable, ?), halted = MAX(halted, ?) WHERE workflow_id = ?`,
+		boolToInt(compensable), boolToInt(halted), workflowID)
+}
+
+// bindReadyRunClaimed makes workflowID a managed run needing capability, under c — which must be its current open
+// claim — inside tx. The first binding refuses a run that already has journal progress (R3d-2 adopts nothing) and
+// enables featureReadyQueue; both writes are read back. Binding again with the same capability is a no-op that keeps
+// the run's facts and progress. The enqueue-time binding of a queued child is R3d-2d's.
+func bindReadyRunClaimed(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, capability int) error {
+	if capability != readyCapQueue && capability != readyCapChild {
+		return fmt.Errorf("%w: bind %q: unsupported ready capability %d", ErrValidation, workflowID, capability)
+	}
+	if err := checkExactClaimLocked(ctx, tx, workflowID, c); err != nil {
+		return err
+	}
+	var have sql.NullInt64
+	switch err := tx.QueryRowContext(ctx, `SELECT capability FROM ready_runs WHERE workflow_id = ?`, workflowID).Scan(&have); {
+	case err == nil:
+		if have.Int64 != int64(capability) {
+			return fmt.Errorf("%w: bind %q: bound with capability %d, not %d", ErrValidation, workflowID, have.Int64, capability)
+		}
+		return nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return classifyTxErr("ready bind read", err)
+	}
+	var progress int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?)`, workflowID).Scan(&progress); err != nil {
+		return classifyTxErr("ready bind journal", err)
+	}
+	if progress == 1 {
+		return fmt.Errorf("%w: bind %q: the run already has journal progress", ErrValidation, workflowID)
+	}
+	if err := execOneRow(ctx, tx, "ready bind", `INSERT INTO ready_runs(workflow_id, capability, bound_at) VALUES (?, ?, ?) ON CONFLICT(workflow_id) DO NOTHING`,
+		workflowID, capability, unixNanoNow()); err != nil {
+		return err
+	}
+	if err := enableEngineFeature(ctx, tx, featureReadyQueue); err != nil {
+		return err
+	}
+	var bound, enabled int
+	if err := tx.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM ready_runs WHERE workflow_id = ? AND capability = ?),
+		(SELECT COUNT(*) FROM engine_features WHERE name = ?)`, workflowID, capability, featureReadyQueue).Scan(&bound, &enabled); err != nil {
+		return classifyTxErr("ready bind read-back", err)
+	}
+	if bound != 1 || enabled != 1 {
+		return fmt.Errorf("%w: bind %q: binding not recorded", ErrCorruptData, workflowID)
+	}
+	return nil
+}
+
+// readyFacts is the durable state a managed run's settlement decides from, read in the settlement transaction.
+type readyFacts struct {
+	capability      int
+	compensable     bool // a compensable completion was committed (sticky)
+	halted          bool // a hard halt was committed (sticky)
+	hasJournal      bool
+	rollingBack     bool
+	trigger         TriggerCause
+	journalRev      int64
+	cancelRequested bool
+	attempts        int
+}
+
+// readReadyFacts reads the facts of a managed run (ok=false: not managed).
+func readReadyFacts(ctx context.Context, q rowQuerier, workflowID string) (f readyFacts, ok bool, err error) {
+	var (
+		journal          int
+		rollingBack, trg sql.NullInt64
+		cancel           sql.NullInt64
+		attempts         sql.NullInt64
+		state            sql.NullString
+	)
+	err = q.QueryRowContext(ctx, `SELECT r.capability, r.compensable, r.halted,
+		       w.id IS NOT NULL, w.rolling_back, w.trigger_cause,
+		       COALESCE((SELECT rev FROM journal_revs j WHERE j.workflow_id = r.workflow_id), 0),
+		       q.cancel_requested, q.attempts, q.state
+		  FROM ready_runs r
+		  LEFT JOIN work_queue q ON q.workflow_id = r.workflow_id
+		  LEFT JOIN workflows w ON w.id = r.workflow_id
+		 WHERE r.workflow_id = ?`, workflowID).Scan(&f.capability, &f.compensable, &f.halted,
+		&journal, &rollingBack, &trg, &f.journalRev, &cancel, &attempts, &state)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return readyFacts{}, false, nil
+	case err != nil:
+		return readyFacts{}, false, classifyTxErr("ready facts", err)
+	case !state.Valid || !attempts.Valid:
+		return readyFacts{}, false, fmt.Errorf("%w: ready run %q has no queue row", ErrCorruptData, workflowID)
+	}
+	f.hasJournal = journal == 1
+	switch {
+	case f.hasJournal && (rollingBack.Int64 < 0 || rollingBack.Int64 > 1):
+		return readyFacts{}, false, fmt.Errorf("%w: ready run %q: rolling_back %d", ErrCorruptData, workflowID, rollingBack.Int64)
+	case f.hasJournal && (trg.Int64 < int64(TriggerNone) || trg.Int64 > int64(TriggerDeadlineExceeded)):
+		return readyFacts{}, false, fmt.Errorf("%w: ready run %q: trigger cause %d", ErrCorruptData, workflowID, trg.Int64)
+	case f.hasJournal && f.journalRev <= 0:
+		return readyFacts{}, false, fmt.Errorf("%w: ready run %q has a journal with no revision", ErrCorruptData, workflowID)
+	}
+	f.rollingBack = rollingBack.Int64 == 1
+	f.trigger = TriggerCause(trg.Int64) //nolint:gosec // range-checked above
+	f.cancelRequested = cancel.Valid
+	f.attempts = int(attempts.Int64)
+	return f, true, nil
+}
+
+// readyOutcome is the typed result a queue drive settles a managed run with — what this invocation established, never
+// an error matched by errors.Is.
+type readyOutcome uint8
+
+const (
+	readySucceeded  readyOutcome = iota + 1 // every node settled, validated
+	readyParked                             // a genuine wait (signal, timer, approval, child)
+	readyRetry                              // a transient infrastructure fault
+	readyShutdown                           // this invocation's own interruption, no cancellation acted on
+	readyFallback                           // recovery cannot proceed now: leave the open claim for a later owner
+	readyPoison                             // a failure with no committed halt (factory, seed, identity, ...)
+	readyHalted                             // a hard halt this drive committed
+	readyCancelled                          // a validated cancellation with nothing to compensate
+	readyRolledBack                         // a finished rollback; needs the drive's proof
+)
+
+// rollbackProof is the evidence that a rollback finished: built only by the drive that confirmed the final save of
+// that rollback (R3d-2b), for its own claim, the stored trigger and the journal revision that save produced.
+type rollbackProof struct {
+	claim      claimRef
+	trigger    TriggerCause
+	journalRev int64
+}
+
+// readySettle is the authority to settle a managed run: the drive's typed outcome and, for a finished rollback, its
+// proof.
+type readySettle struct {
+	outcome     readyOutcome
+	proof       *rollbackProof
+	maxAttempts int
+}
+
+var (
+	// errSettleRedirectCancel: a cancellation was requested before this settlement; nothing was written. The drive
+	// runs the cancellation under the same claim and settles again.
+	errSettleRedirectCancel = errors.New("ready settlement: cancellation requested; run the cancellation first")
+	// errSettleBlocked: the run owes work that this outcome cannot discharge (an unproven rollback, compensable work
+	// that may not be abandoned); nothing was written. The drive leaves its claim open (readyFallback) for recovery.
+	errSettleBlocked = errors.New("ready settlement: the run owes a rollback or compensation; left for recovery")
+)
+
+// decideReady is the disposition a managed run may be settled with, by precedence: a rollback in progress keeps its
+// trigger and settles only with proof; a committed halt is final (even after a late cancel); a requested cancellation
+// takes over every outcome but its own; otherwise the outcome decides, and compensable work is never abandoned.
+// proven says p was validated against the claim, the stored trigger and the journal revision.
+func decideReady(f readyFacts, o readyOutcome, proven bool, maxAttempts int) (Disposition, error) {
+	corrupt := func(why string) (Disposition, error) {
+		return DispositionUnknown, fmt.Errorf("%w: ready settlement: %s", ErrCorruptData, why)
+	}
+	switch {
+	case f.rollingBack && f.trigger != TriggerFailure && f.trigger != TriggerCanceled:
+		return corrupt("rollback with no ready trigger")
+	case !f.rollingBack && f.trigger != TriggerNone:
+		return corrupt("a trigger without a rollback")
+	case f.rollingBack && f.trigger == TriggerFailure && !f.halted:
+		return corrupt("a failure rollback without a committed halt")
+	case f.rollingBack && f.trigger == TriggerCanceled && f.halted:
+		return corrupt("a cancellation rollback after a committed halt")
+	case f.rollingBack && f.trigger == TriggerCanceled && !f.cancelRequested:
+		return corrupt("a cancellation rollback without a committed cancellation request")
+	case f.halted && f.compensable && !f.rollingBack:
+		return corrupt("a halted run with compensable work and no rollback")
+	case (f.rollingBack || f.halted || f.compensable) && !f.hasJournal:
+		return corrupt("run facts with no journal")
+	}
+	if o == readyFallback {
+		return DispositionLeftClaimed, nil
+	}
+	needsJournal := o == readySucceeded || o == readyParked || o == readyHalted || o == readyRolledBack
+	if needsJournal && !f.hasJournal {
+		return corrupt("an outcome with no journal")
+	}
+	retry := func(abandon bool) (Disposition, error) {
+		if f.attempts < maxAttempts {
+			return DispositionRequeued, nil
+		}
+		if abandon {
+			return DispositionFailed, nil
+		}
+		return DispositionUnknown, errSettleBlocked
+	}
+	switch {
+	case f.rollingBack:
+		switch o {
+		case readyRolledBack:
+			if !proven {
+				return DispositionUnknown, errSettleBlocked
+			}
+			if f.trigger == TriggerFailure {
+				return DispositionFailed, nil
+			}
+			return DispositionCancelled, nil
+		case readyShutdown:
+			return DispositionLeftClaimed, nil
+		case readyRetry:
+			return retry(false)
+		case readyPoison, readyHalted:
+			return DispositionUnknown, errSettleBlocked
+		default:
+			return corrupt("an outcome that ignores the rollback in progress")
+		}
+	case f.halted:
+		switch o {
+		case readyShutdown:
+			return DispositionLeftClaimed, nil
+		case readyRetry, readyPoison, readyHalted, readyCancelled:
+			return DispositionFailed, nil
+		default:
+			return corrupt("an outcome that ignores the committed halt")
+		}
+	case f.cancelRequested:
+		switch o {
+		case readyCancelled:
+			if f.compensable {
+				return DispositionUnknown, errSettleRedirectCancel // compensable work needs the rollback marker first
+			}
+			return DispositionCancelled, nil
+		case readyHalted, readyRolledBack:
+			return corrupt("an outcome with no durable halt or rollback")
+		default:
+			return DispositionUnknown, errSettleRedirectCancel
+		}
+	default:
+		switch o {
+		case readySucceeded:
+			return DispositionDone, nil
+		case readyParked:
+			return DispositionParked, nil
+		case readyRetry:
+			return retry(!f.compensable)
+		case readyShutdown:
+			return DispositionLeftClaimed, nil
+		case readyPoison:
+			if f.compensable {
+				return DispositionUnknown, errSettleBlocked
+			}
+			return DispositionFailed, nil
+		default:
+			return corrupt("an outcome with no durable halt, rollback or cancellation")
+		}
+	}
+}
+
+// decideReadyLocked decides a managed run's settlement inside the settlement transaction: c must be the exact open
+// claim, a proof must match c, the stored trigger and the current journal revision.
+func decideReadyLocked(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, rs *readySettle) (Disposition, error) {
+	if err := checkExactClaimLocked(ctx, tx, workflowID, c); err != nil {
+		return DispositionUnknown, err
+	}
+	f, ok, err := readReadyFacts(ctx, tx, workflowID)
+	if err != nil {
+		return DispositionUnknown, err
+	}
+	if !ok {
+		return DispositionUnknown, fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
+	}
+	proven := false
+	if p := rs.proof; p != nil {
+		if rs.outcome != readyRolledBack {
+			return DispositionUnknown, fmt.Errorf("%w: ready settlement of %q: a proof without a rollback outcome", ErrValidation, workflowID)
+		}
+		if p.claim != c || p.trigger != f.trigger || !f.rollingBack || p.journalRev != f.journalRev {
+			return DispositionUnknown, fmt.Errorf("%w: ready settlement of %q: the rollback proof does not match the run", ErrCorruptData, workflowID)
+		}
+		proven = true
+	}
+	return decideReady(f, rs.outcome, proven, rs.maxAttempts)
+}

@@ -183,9 +183,20 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
 	if err := w.preflightReady(); err != nil { // M26 R3: before delivering or claiming anything
 		return err
 	}
+	if err := refuseManagedDrive(w); err != nil { // M26 R3d-2a: its queue drive consumes its signals
+		return err
+	}
 	// Deliver first WITHOUT the drive lease (the mailbox write is independently
 	// safe under the store's own lock; delivery is decoupled from the drive).
-	if err := w.DeliverSignal(sig); err != nil {
+	// M26 R3d-2a: on the SQLite store the delivery itself refuses a queued ready run, so a run bound after the check
+	// above but before the delivery is refused with nothing written. One bound after the delivery commits keeps that
+	// delivery (it was made while the run was unmanaged), and its drive is refused below. (A store that embeds one delivers through its own method; a run bound
+	// between the check and that delivery keeps the delivered signal for its queue drive, and the drive is refused.)
+	if s, ok := w.Store.(*SQLiteStore); ok && s != nil {
+		if err := s.deliverSignal(w.WorkflowID, sig, true); err != nil {
+			return err
+		}
+	} else if err := w.DeliverSignal(sig); err != nil {
 		return err
 	}
 	// Then acquire the per-WorkflowID lease at this public drive entry and delegate

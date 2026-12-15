@@ -23,6 +23,14 @@ var _ SignalStore = (*SQLiteStore)(nil)
 // buffering). The payload is JSON-encoded (the same marshal the file stores use), so the ph90
 // defensive decode tolerates the round-trip.
 func (s *SQLiteStore) DeliverSignal(workflowID string, sig Signal) error {
+	return s.deliverSignal(workflowID, sig, false)
+}
+
+// deliverSignal is DeliverSignal; refuseManaged makes the delivery itself refuse a queued ready run (M26 R3d-2a):
+// the membership test is a predicate of the one write statement, so a run already bound when it executes is refused
+// with nothing written. A delivery that commits before the run is bound stands (a same-id replacement included), even
+// when DeliverAndResume's drive is then refused — delivery and drive are independent steps.
+func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged bool) error {
 	if err := validateWorkflowID(workflowID); err != nil {
 		return err
 	}
@@ -81,13 +89,15 @@ func (s *SQLiteStore) DeliverSignal(workflowID string, sig Signal) error {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO signals(workflow_id, sig_id, name, payload, enqueued_at)
 		 SELECT ?, ?, ?, ?, ?
-		 WHERE EXISTS (SELECT 1 FROM signals WHERE workflow_id = ? AND sig_id = ?)
-		    OR (SELECT COUNT(*) FROM signals WHERE workflow_id = ?) < ?
+		 WHERE (EXISTS (SELECT 1 FROM signals WHERE workflow_id = ? AND sig_id = ?)
+		    OR (SELECT COUNT(*) FROM signals WHERE workflow_id = ?) < ?)
+		   AND (? = 0 OR NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?))
 		 ON CONFLICT(workflow_id, sig_id)
 		 DO UPDATE SET name=excluded.name, payload=excluded.payload, enqueued_at=excluded.enqueued_at`,
 		workflowID, sig.ID, sig.Name, payloadStr, time.Now().UnixNano(),
 		workflowID, sig.ID,
 		workflowID, signalMailboxCap,
+		boolToInt(refuseManaged), workflowID,
 	)
 	if err != nil {
 		return fmt.Errorf("%w: cannot persist signal: %w", ErrIO, err)
@@ -104,6 +114,14 @@ func (s *SQLiteStore) DeliverSignal(workflowID string, sig Signal) error {
 	n, rerr := res.RowsAffected()
 	if rerr != nil {
 		return fmt.Errorf("%w: cannot confirm signal delivery: %w", ErrIO, rerr)
+	}
+	if n == 0 && refuseManaged {
+		// Membership is sticky (a ready_runs row is never deleted): a run managed at the write is managed now. The
+		// converse does not hold — a full mailbox may have refused a delivery just before a concurrent bind — and
+		// reporting the managed refusal then is still safe, as nothing was written either way.
+		if err := s.refuseReadyManagedNow("deliver and resume", workflowID); err != nil {
+			return err
+		}
 	}
 	if n == 0 {
 		var count int
@@ -232,18 +250,33 @@ func (s *SQLiteStore) AckSignals(workflowID string, ids []string) error {
 		return nil
 	}
 
-	ctx := context.Background()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, id := range ids {
 		if err := validateSignalID(id); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx,
+	}
+	ctx := context.Background()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// M26 R3d-2a: a queued ready run's mailbox is consumed only by its queue drive (under its claim) — the membership
+	// check and the deletes share one transaction, so a run bound concurrently is never acked here.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return classifyTxErr("ack signals begin", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	if err := refuseReadyManaged(ctx, tx, "ack signals", workflowID); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM signals WHERE workflow_id = ? AND sig_id = ?`, workflowID, id,
 		); err != nil {
 			return fmt.Errorf("%w: cannot ack signal %q: %w", ErrIO, id, err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return classifyTxErr("ack signals commit", err)
 	}
 	return nil
 }

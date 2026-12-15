@@ -128,7 +128,8 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	if err := s.checkFencingLocked(ctx, tx, id, f); err != nil {
+	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f)
+	if err != nil {
 		return err
 	}
 
@@ -140,6 +141,9 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 		id, boolToInt(d.IsRollingBack()), int64(d.TriggerCause()), unixNanoNow(),
 	); err != nil {
 		return fmt.Errorf("upsert workflow: %w", err)
+	}
+	if err := checkAnchorRevLocked(ctx, tx, id, preRev); err != nil {
+		return err
 	}
 
 	// nodes: for each reported node, re-read its status + output from d. A node with NEITHER

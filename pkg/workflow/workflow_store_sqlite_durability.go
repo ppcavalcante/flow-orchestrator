@@ -415,6 +415,9 @@ func (s *SQLiteStore) Sync(workflowID string) error {
 func journalWrite(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
 	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
+		if strings.Contains(err.Error(), sqlReadyMarkerMsg) || strings.Contains(err.Error(), sqlReadyRunManagedMsg) {
+			return classifyTxErr("journal write", err) // a ready-run guard refused it (M26 R3d-2a): a caller error, not IO
+		}
 		return fmt.Errorf("%w: %w", ErrIO, err)
 	}
 	if n, _ := res.RowsAffected(); n != 1 { //nolint:errcheck // modernc always returns it

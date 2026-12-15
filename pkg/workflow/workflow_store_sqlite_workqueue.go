@@ -274,7 +274,7 @@ func buildTypeFilter(typeFilter []string) (clause string, args []interface{}) {
 // one write lock, so exactly one claims any given row; a terminal row is NEVER returned (the
 // `state='pending'` scan filter — C2). Requires mp mode.
 func (s *SQLiteStore) ClaimNext(ownerID string, typeFilter ...string) (WorkItem, error) {
-	return s.claimNext(ownerID, "", "", typeFilter)
+	return s.claimNext(ownerID, "", "", typeFilter, readyCapNone)
 }
 
 // ClaimNextForHost is ClaimNext scoped to a DESIGNATED HOST (M25 §14.B2): it claims (and reclaims) ONLY rows
@@ -289,7 +289,7 @@ func (s *SQLiteStore) ClaimNextForHost(ownerID, host string, typeFilter ...strin
 	if host == "" {
 		return WorkItem{}, fmt.Errorf("%w: ClaimNextForHost requires a non-empty host (use ClaimNext for generic work)", ErrValidation)
 	}
-	return s.claimNext(ownerID, host, "", typeFilter)
+	return s.claimNext(ownerID, host, "", typeFilter, readyCapNone)
 }
 
 // ClaimSpecificForHost claims the SPECIFICALLY REQUESTED run `workflowID` through the same atomic host-bound,
@@ -307,7 +307,7 @@ func (s *SQLiteStore) ClaimSpecificForHost(ownerID, host, workflowID string) (Wo
 	if err := validateWorkflowID(workflowID); err != nil {
 		return WorkItem{}, err
 	}
-	return s.claimNext(ownerID, host, workflowID, nil)
+	return s.claimNext(ownerID, host, workflowID, nil, readyCapNone)
 }
 
 // ClaimSpecific claims the SPECIFICALLY REQUESTED GENERIC (unbound) run `workflowID` through the same atomic,
@@ -324,7 +324,7 @@ func (s *SQLiteStore) ClaimSpecific(ownerID, workflowID string) (WorkItem, error
 	if err := validateWorkflowID(workflowID); err != nil {
 		return WorkItem{}, err
 	}
-	return s.claimNext(ownerID, "", workflowID, nil)
+	return s.claimNext(ownerID, "", workflowID, nil, readyCapNone)
 }
 
 // claimNext is the shared claim body. host=="" is a GENERIC claim (owner_host IS NULL — every pre-B2 row, so
@@ -332,7 +332,12 @@ func (s *SQLiteStore) ClaimSpecific(ownerID, workflowID string) (WorkItem, error
 // the single requested row (workflow_id = wantID), so an unavailable/at-cap/terminal/other-host requested row
 // yields ErrNoWork with NO fallback to other work (B2-SEC-1). These predicates are the ONLY difference between
 // the forms — the scan/claim/flip/cap/fencing machinery is identical.
-func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []string) (WorkItem, error) {
+//
+// readyCap is the caller's ready dispatch capability (M26 R3d-2a): a managed ready run that needs more is neither
+// claimed nor reclaimed, nor cancel-terminalized here (a specific request for it is refused with ErrReadyRunManaged).
+// The raw public claims pass readyCapNone. A managed run that is claimed is claimed under the ready discriminator and
+// never takes the factory-free cancel shortcut: its cancellation is decided by its queue drive.
+func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []string, readyCap int) (WorkItem, error) {
 	if !s.dur.mp {
 		return WorkItem{}, fmt.Errorf("%w: ClaimNext requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -394,16 +399,18 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	cancelledAny := false         // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
 	for {
 		excludeClause, excludeArgs := buildNotInFilter(tried)
-		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version FROM work_queue
+		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version,
+		                   EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id) FROM work_queue
 		            WHERE (state='pending'
 		                   OR (state='claimed'
 		                       AND EXISTS (SELECT 1 FROM leases l
-		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?)))` +
+		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?)))
+		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)` +
 			hostClause + wantClause + typeClause + excludeClause + `
 		            ORDER BY enqueued_at LIMIT 1`
 		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then the host bind, then the
 		// specific-run bind (if any), then the type/exclude clauses.
-		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow), hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
+		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, readyCap), hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
 
 		var (
 			wf, typ, state         string
@@ -413,8 +420,9 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			parkedCol              sql.NullInt64  // M20 ph98: NULL = running-slot / plain-pending; set = this reclaim candidate is a parked child re-driving
 			cancelReqCol           sql.NullInt64  // M18 ph87: set = an operator cancel is pending → this row will be TERMINALIZED, not run (cap-exempt)
 			childVersionCol        sql.NullString // M26 R8: the pinned child definition version (NULL = unpinned)
+			managed                bool           // M26 R3d-2a: a queued ready run this caller is capable of driving
 		)
-		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol)
+		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol, &managed)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
 			// A SPECIFIC request that came back empty for a non-cap reason names it (absent / terminal / bound
@@ -424,7 +432,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			if capRefusal != nil {
 				refusal = capRefusal
 			} else if wantID != "" {
-				re, known, rErr := s.specificRefusal(ctx, tx, wantID, host, typeFilter, reclaimNow)
+				re, known, rErr := s.specificRefusal(ctx, tx, wantID, host, typeFilter, reclaimNow, readyCap)
 				if rErr != nil {
 					return WorkItem{}, rErr
 				}
@@ -499,7 +507,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			}
 			cancelRollingBack = rb
 		}
-		cancelCleanup := cancelReqCol.Valid && !cancelRollingBack
+		cancelCleanup := cancelReqCol.Valid && !cancelRollingBack && !managed // a managed run's cancellation is its drive's
 		occupiesNewSlot := (state == wqPending || (state == wqClaimed && (parkedCol.Valid || host != ""))) && !cancelCleanup
 		if occupiesNewSlot && !s.caps.isUnbounded() {
 			overCap, capErr := s.claimWouldExceedCap(ctx, tx, typ, wf, reclaimNow)
@@ -525,7 +533,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// Claim the M16 fencing lease for this id INSIDE this txn (the sole safety arbiter, untouched).
 		// A lapsed-`claimed` reclaim → claimLocked bumps the token (fencing the dead/stalled owner); a
 		// row whose lease re-lived under another owner since the scan → ErrClaimLost → skip.
-		token, claimErr := s.claimLockedFresh(ctx, tx, wf, ownerID, true)
+		token, claimErr := s.claimLockedFresh(ctx, tx, wf, ownerID, true, managed)
 		if errors.Is(claimErr, ErrClaimLost) {
 			tried = append(tried, wf) // a live foreign lease → skip this id, re-scan the rest in-txn.
 			continue
@@ -554,7 +562,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			// stand. It is reclaimed like any lapsed row instead (cap-gated above); the new owner resumes the
 			// journal, which finishes the rollback (Execute → finishRollback), and disposeExecErr settles it as for
 			// the original owner (cancelled for a cancel-triggered rollback; a failure-triggered one stays failed).
-			if reqTS.Valid && !cancelRollingBack {
+			if reqTS.Valid && !cancelRollingBack && !managed {
 				if _, terr := tx.ExecContext(ctx,
 					`UPDATE work_queue SET state='cancelled', updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state='claimed'`,
 					unixNanoNow(), wf); terr != nil {
@@ -608,14 +616,15 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		}
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1
+				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1,
+				        ready_rev=ready_rev+?
 				 WHERE workflow_id=? AND state='pending'`,
-				unixNanoNow(), wf)
+				unixNanoNow(), boolToInt(managed), wf)
 		} else { // wqClaimed reclaim — keep state, bump attempts + clear parked under the new token.
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1
+				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1, ready_rev=ready_rev+?
 				 WHERE workflow_id=? AND state='claimed'`,
-				unixNanoNow(), wf)
+				unixNanoNow(), boolToInt(managed), wf)
 		}
 		if upErr != nil {
 			return WorkItem{}, classifyTxErr("claimnext flip", upErr)
@@ -728,6 +737,9 @@ func (s *SQLiteStore) flipState(workflowID, from, to string) (flipped bool, err 
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.refuseReadyManagedNow("queue transition", workflowID); err != nil { // M26 R3d-2a
+		return false, err
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?`,
 		to, unixNanoNow(), workflowID, from)
@@ -799,6 +811,11 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	}
 	ctx := context.Background()
 	s.mu.Lock()
+	// M26 R3d-2a: a queued ready run is settled only by its queue drive — refused on every path (held token or none).
+	if err := s.refuseReadyManagedNow("terminal transition", workflowID); err != nil {
+		s.mu.Unlock()
+		return false, err
+	}
 	held := s.tokenState[workflowID]
 	if held == 0 {
 		defer s.mu.Unlock()
@@ -846,6 +863,9 @@ func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued
 		return false, fmt.Errorf("%w: MarkForRetry requires a multi-process store", ErrValidation)
 	}
 	if err := validateWorkflowID(workflowID); err != nil {
+		return false, err
+	}
+	if err := s.refuseReadyManagedNow("requeue", workflowID); err != nil { // M26 R3d-2a
 		return false, err
 	}
 	held := s.heldToken(workflowID)
@@ -900,6 +920,9 @@ func (s *SQLiteStore) markWorkQueueParked(workflowID string) (marked bool, err e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.refuseReadyManagedNow("park", workflowID); err != nil { // M26 R3d-2a
+		return false, err
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE work_queue SET attempts=0, parked=?, updated_at=? WHERE workflow_id=? AND state='claimed'`,
 		unixNanoNow(), unixNanoNow(), workflowID)

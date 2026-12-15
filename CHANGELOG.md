@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Storage guards for queued ready runs, and `ErrReadyRunManaged`** (M26 R3d-2a). A `DurableReadyNodes` run driven
+  by the work queue will be *managed*: its queue row, lease and journal change only through the queue drive holding
+  its exact current claim, and its terminal disposition is decided inside the settlement transaction from its durable
+  state — a committed hard halt beats a later cancel, a cancel committed before a success or park redirects that
+  drive to the cancellation, a rollback in progress settles only with proof that its final save is durable, and work
+  with a committed compensable completion is never abandoned (dead-lettered) while it still owes compensation. This
+  release lands the guards only: nothing becomes managed yet (dispatch still refuses ready graphs).
+  - Every public writer of a managed run — `MarkDone`, `MarkFailed`, `MarkForRetry`, `CancelPending`, `Claim`,
+    `Renew`, `Release`, `AckSignals`, `Delete` (while the run is pending or claimed; a finished run may be deleted),
+    `Save`/`SaveCheckpoint`/`SaveDeltaCheckpoint`, and `Execute`/`ExecuteResumable`/`Tick`/`DeliverAndResume` of its
+    workflow id, also through a store that embeds a `*SQLiteStore` — returns an error matching `ErrReadyRunManaged`
+    (which wraps `ErrValidation`) and writes nothing. A drive is refused before any action runs, including when the
+    run is bound while the drive is starting. On the SQLite store, if the run is already managed when `DeliverAndResume`
+    writes the signal, the delivery is refused and the mailbox kept; if the delivery commits before the run becomes
+    managed, that delivery stands (a same-id signal replaced included) even though the resume is then refused. Through
+    a store that embeds a `*SQLiteStore`, a run bound between the check and that store's own delivery likewise keeps
+    the delivered signal for its queue drive.
+    `CancelRunning` and `DeliverSignal` stay available (they record intent and input; the queue drive acts on them),
+    as do reads. `ClaimNext` and
+    friends skip a managed run; `ClaimSpecific`/`ClaimSpecificForHost` refuse it with a `*RunRefusedError` whose reason
+    is `ErrReadyRunManaged`.
+  - SQLite triggers enforce the same rules for any other writer, including a connection of an older engine binary
+    that is already open: its claim, reclaim, settlement, park, cancel shortcut, lease refresh, release or delete of
+    a managed run aborts. The first managed run enables the `ready_queue.v1` engine feature, so an older M26 binary
+    refuses to open the store. **Upgrade:** drain or upgrade every worker before running queued ready workflows, and
+    stop direct (non-queue) writers of the workflow ids you will queue as ready runs.
+  - `QueuedSubmission` (`InspectSubmission`, `ListSubmissions`) gains `ReadyManaged`, `HasCompensableCompletion`,
+    `HardHalted`, `RollingBack` and `RollbackTrigger`: stored facts, not verdicts.
 - **`Workflow.ExecuteResumable` and `ErrInterrupted` — a host interruption is not a cancellation** (M26 R3d). For a
   `DurableReadyNodes` workflow, the end of the caller's context (a shutdown or a deadline) stops new launches and
   asks the running nodes to stop; what completes is committed and synced as usual, a node stopped by the request

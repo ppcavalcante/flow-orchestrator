@@ -70,6 +70,12 @@ func classifyTxErr(op string, err error) error {
 	if isBusy(err) {
 		return fmt.Errorf("%w: %s: %w", ErrBusy, op, err)
 	}
+	if strings.Contains(err.Error(), sqlReadyRunManagedMsg) { // a ready-run guard trigger: the run is managed
+		return fmt.Errorf("%w: %s: %w", ErrReadyRunManaged, op, err)
+	}
+	if strings.Contains(err.Error(), sqlReadyMarkerMsg) { // a write that would clear a managed rollback marker
+		return fmt.Errorf("%w: %s: %w", ErrValidation, op, err)
+	}
 	if strings.Contains(err.Error(), sqlReservedIDMsg) { // trg_wq_reserved_lease_prefix: a caller error, not IO
 		return fmt.Errorf("%w: %s: workflow id uses the reserved %q prefix: %w", ErrValidation, op, scheduleLeasePrefix, err)
 	}
@@ -212,6 +218,72 @@ func (s *SQLiteStore) heldTokenLocked(workflowID string) FencingToken {
 // SEED-THE-BREAK anchor: the `held < current` predicate is THE guard. Removing it lets a stale
 // zombie write land → the store-level bite reddens (guard-must-bite; the ph74 hard bar).
 func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence) error {
+	return s.checkFencing(ctx, tx, workflowID, f, false)
+}
+
+// anchorRev is the journal revision a queued ready run's journal write starts from (managed=false: not such a write).
+type anchorRev struct {
+	managed bool
+	pre     int64
+}
+
+// checkJournalFencingLocked is checkFencingLocked for a journal write (M26 R3d-2a). For a queue drive's write it also
+// records the drive's sticky facts in this transaction and returns the journal revision before the write, which
+// checkAnchorRevLocked requires the anchor write to have advanced by exactly one.
+//
+// An existing journal of a managed run must carry a positive revision: one that was lost would otherwise be recreated
+// by this write at a value an earlier rollback proof already names. Only a run with no journal yet starts from zero.
+func (s *SQLiteStore) checkJournalFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence) (anchorRev, error) {
+	if err := s.checkFencing(ctx, tx, workflowID, f, true); err != nil {
+		return anchorRev{}, err
+	}
+	if f.queue == nil {
+		return anchorRev{}, nil
+	}
+	var (
+		anchored int
+		rev      sql.NullInt64
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?1),
+		(SELECT rev FROM journal_revs WHERE workflow_id = ?1)`, workflowID).Scan(&anchored, &rev); err != nil {
+		return anchorRev{}, classifyTxErr("journal revision", err)
+	}
+	switch {
+	case anchored == 1 && (!rev.Valid || rev.Int64 <= 0):
+		return anchorRev{}, fmt.Errorf("%w: the journal of ready run %q has no positive revision", ErrCorruptData, workflowID)
+	case rev.Valid && rev.Int64 < 0:
+		return anchorRev{}, fmt.Errorf("%w: ready run %q has a negative journal revision", ErrCorruptData, workflowID)
+	}
+	return anchorRev{managed: true, pre: rev.Int64}, nil
+}
+
+// checkAnchorRevLocked confirms that a queued ready run's anchor write advanced its journal revision by exactly one.
+// A revision that did not move would leave an earlier rollback proof valid over a changed journal.
+func checkAnchorRevLocked(ctx context.Context, tx *sql.Tx, workflowID string, ar anchorRev) error {
+	if !ar.managed {
+		return nil
+	}
+	rev, err := readJournalRev(ctx, tx, workflowID)
+	if err != nil {
+		return err
+	}
+	if rev != ar.pre+1 {
+		return fmt.Errorf("%w: the journal revision of %q moved from %d to %d on one write", ErrCorruptData, workflowID, ar.pre, rev)
+	}
+	return nil
+}
+
+// checkFencing is checkFencingLocked; journal says the write is a journal write (see checkQueueAuthorityLocked).
+func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, journal bool) error {
+	// M26 R3d-2a: a queued ready run's journal is written only by its queue drive, under its exact claim — checked here,
+	// in the write's own transaction, on every handle (a single-process handle included).
+	managed, err := isReadyManaged(ctx, tx, workflowID)
+	if err != nil {
+		return err
+	}
+	if managed || f.queue != nil {
+		return s.checkQueueAuthorityLocked(ctx, tx, workflowID, f, managed, journal)
+	}
 	if !s.dur.mp {
 		return nil // single-process: no fencing.
 	}
@@ -239,7 +311,7 @@ func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workfl
 		current FencingToken
 		owner   string
 	)
-	err := tx.QueryRowContext(ctx, `SELECT fencing_token, owner_id FROM leases WHERE workflow_id = ?`, workflowID).Scan(&current, &owner)
+	err = tx.QueryRowContext(ctx, `SELECT fencing_token, owner_id FROM leases WHERE workflow_id = ?`, workflowID).Scan(&current, &owner)
 	switch {
 	case errors.Is(err, sql.ErrNoRows), err == nil && owner == "":
 		// We believe we hold a token but the lease is gone or RELEASED (owner_id=''). Treat as
@@ -284,13 +356,28 @@ var _ ClaimStore = (*SQLiteStore)(nil)
 // caller does that AFTER a successful Commit, so a rolled-back claim never leaves a stale token).
 // Returns ErrClaimLost when the workflow is held by a LIVE lease under a DIFFERENT owner.
 func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, ownerID string) (FencingToken, error) {
-	return s.claimLockedFresh(ctx, tx, workflowID, ownerID, false)
+	return s.claimLockedFresh(ctx, tx, workflowID, ownerID, false, false)
 }
 
 // claimLockedFresh is claimLocked; with fresh, a same-owner refresh of a live lease ALSO issues a new token (M26 R6): a
 // queue claim is a new claim incarnation, so it must fence every earlier one — including another handle, or an earlier
 // claim, of the same owner — and a token then names exactly one claim.
-func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflowID, ownerID string, fresh bool) (FencingToken, error) {
+//
+// ready is the authority of a capable queue claim over a managed ready run (M26 R3d-2a): only such a claim may take a
+// managed run's lease, and it bumps the lease's ready_rev with every write; any other claim of a managed run is
+// refused (and would be by trg_leases_ready_insert/_update).
+func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflowID, ownerID string, fresh, ready bool) (FencingToken, error) {
+	managed, err := isReadyManaged(ctx, tx, workflowID)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case managed && !ready:
+		return 0, readyManagedError("claim", workflowID)
+	case ready && !managed:
+		return 0, fmt.Errorf("%w: a ready claim of %q, which is not a queued ready run", ErrValidation, workflowID)
+	}
+	readyBump := boolToInt(ready)
 	var (
 		curOwner  string
 		curExpiry int64
@@ -306,8 +393,8 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 		// z4: never-claimed workflow → INSERT with token 1.
 		token := FencingToken(1)
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token, lease_rev) VALUES (?,?,?,?,1)`,
-			workflowID, ownerID, s.leaseExpiryNanos(), int64(token)); err != nil {
+			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token, lease_rev, ready_rev) VALUES (?,?,?,?,1,?)`,
+			workflowID, ownerID, s.leaseExpiryNanos(), int64(token), readyBump); err != nil {
 			return 0, fmt.Errorf("%w: claim insert: %w", ErrIO, err)
 		}
 		return token, nil
@@ -317,23 +404,23 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 		// Lease LAPSED → re-claim: bump the token (this is what FENCES the old owner) + take it.
 		token := curToken + 1
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET owner_id=?, expiry=?, fencing_token=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`,
-			ownerID, s.leaseExpiryNanos(), int64(token), workflowID); err != nil {
+			`UPDATE leases SET owner_id=?, expiry=?, fencing_token=?, lease_rev = lease_rev + 1, ready_rev = ready_rev + ? WHERE workflow_id=?`,
+			ownerID, s.leaseExpiryNanos(), int64(token), readyBump, workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim reclaim: %w", ErrIO, err)
 		}
 		return token, nil
 	case curOwner == ownerID && fresh:
 		token := curToken + 1
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET expiry=?, fencing_token=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`,
-			s.leaseExpiryNanos(), int64(token), workflowID); err != nil {
+			`UPDATE leases SET expiry=?, fencing_token=?, lease_rev = lease_rev + 1, ready_rev = ready_rev + ? WHERE workflow_id=?`,
+			s.leaseExpiryNanos(), int64(token), readyBump, workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim refresh: %w", ErrIO, err)
 		}
 		return token, nil
 	case curOwner == ownerID:
 		// LIVE lease held by US (re-entrant) → idempotent: keep the token, refresh expiry.
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET expiry=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`, s.leaseExpiryNanos(), workflowID); err != nil {
+			`UPDATE leases SET expiry=?, lease_rev = lease_rev + 1, ready_rev = ready_rev + ? WHERE workflow_id=?`, s.leaseExpiryNanos(), readyBump, workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim refresh: %w", ErrIO, err)
 		}
 		return curToken, nil
@@ -415,6 +502,9 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.refuseReadyManagedNow("renew", workflowID); err != nil { // M26 R3d-2a: its queue drive renews it
+		return err
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE leases SET expiry=?, lease_rev = lease_rev + 1 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, // a RELEASED lease is never revived
 		s.leaseExpiryNanos(), workflowID, int64(token))
@@ -453,6 +543,9 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.refuseReadyManagedNow("release", workflowID); err != nil { // M26 R3d-2a: its settlement releases it
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(token)); err != nil {
 		return classifyTxErr("release", err) // SQLITE_BUSY → ErrBusy (transient, retryable); else ErrIO.
@@ -477,13 +570,36 @@ func (s *SQLiteStore) verifyOwnership(workflowID string) error {
 
 // verifyOwnershipBound is verifyOwnership for the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) error {
+	if f.queue == nil {
+		// M26 R3d-2a: a run its queue may have bound since this drive started (while it built, locked or loaded) is
+		// refused here, before any effect — on every path without queue authority: unbound, single-process, a store
+		// that embeds this one. A bind after this point is caught by the next journal write's own check.
+		if err := s.refuseReadyManagedNow("drive", workflowID); err != nil {
+			return err
+		}
+	}
 	if !s.dur.mp {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if f.bound {
-		return checkCondsLocked(context.Background(), s.db, f.conds)
+		if err := checkCondsLocked(context.Background(), s.db, f.conds); err != nil {
+			return err
+		}
+		if f.queue == nil {
+			return nil
+		}
+		// M26 R3d-2a: a queue drive of a ready run may act only while its claim is the run's current OPEN claim — a
+		// claim its drive already settled (its receipt closed, its lease perhaps still held) authorizes nothing.
+		managed, err := isReadyManaged(context.Background(), s.db, workflowID)
+		if err != nil {
+			return err
+		}
+		if !managed {
+			return fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
+		}
+		return checkExactClaimLocked(context.Background(), s.db, workflowID, f.queue.claim)
 	}
 	held := s.heldTokenLocked(workflowID)
 	if held == 0 {

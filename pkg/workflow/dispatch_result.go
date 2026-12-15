@@ -173,7 +173,23 @@ func (s *SQLiteStore) handleClaim(workflowID string) claimRef {
 // other error when the outcome is not confirmed (the transaction failed, its commit was ambiguous, or the receipt did
 // not record exactly this settlement — rolled back). DispositionLeftClaimed writes only the receipt. maxAttempts
 // bounds DispositionRequeued. The receipt itself is closed by the state-change triggers (see dispatchReceiptSchema).
+//
+// A queued ready run is refused here (ErrReadyRunManaged): only settleReadyClaim settles one.
 func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool) (Disposition, error) {
+	return s.settle(workflowID, c, want, maxAttempts, executed, nil)
+}
+
+// settleReadyClaim settles a queued ready run (M26 R3d-2a) from its queue drive's typed outcome: the disposition is
+// decided inside the settlement transaction (decideReady), from the run's durable facts and the cancel intent read
+// there, so a cancellation committed before it always wins over success, park, retry or shutdown. c must be the run's
+// exact current open claim. errSettleRedirectCancel and errSettleBlocked report that nothing was written; the drive
+// acts on them under the same claim and settles again. A confirmed supersession is reported as for settleClaim.
+func (s *SQLiteStore) settleReadyClaim(workflowID string, c claimRef, rs readySettle, executed bool) (Disposition, error) {
+	return s.settle(workflowID, c, DispositionUnknown, rs.maxAttempts, executed, &rs)
+}
+
+// settle is settleClaim; with rs, the settlement of a queued ready run.
+func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool, rs *readySettle) (Disposition, error) {
 	ctx := context.Background()
 	if c.token == 0 {
 		return DispositionUnknown, fmt.Errorf("%w: settle %q: no claim", ErrValidation, workflowID)
@@ -198,6 +214,30 @@ func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Dispositio
 			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
 		}
 	}()
+
+	// M26 R3d-2a: a queued ready run settles only through its queue drive's settleReadyClaim, and only it. Read in
+	// this transaction, before anything is written.
+	managed, err := isReadyManaged(ctx, tx, workflowID)
+	if err != nil {
+		return DispositionUnknown, err
+	}
+	switch {
+	case managed && rs == nil:
+		return DispositionUnknown, readyManagedError("settle", workflowID)
+	case !managed && rs != nil:
+		return DispositionUnknown, fmt.Errorf("%w: a ready settlement of %q, which is not a queued ready run", ErrValidation, workflowID)
+	}
+	readyBump := boolToInt(managed) // every authorized change of a managed row bumps its discriminator by one
+	// c must name a claim of THIS workflow: its receipt carries the workflow and the token (M26 R3d-2a review — a
+	// claim of another workflow must never read, report or mark that workflow's receipt).
+	var mine int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM dispatch_receipts WHERE claim_seq = ? AND workflow_id = ? AND token = ?)`,
+		int64(c.seq), workflowID, int64(c.token)).Scan(&mine); err != nil { //nolint:gosec // a claim sequence fits int64
+		return DispositionUnknown, classifyTxErr("settle claim receipt", err)
+	}
+	if mine != 1 {
+		return DispositionUnknown, fmt.Errorf("%w: settle %q: claim %d is not a claim of this workflow", ErrValidation, workflowID, c.seq)
+	}
 
 	var (
 		seq        = int64(c.seq) //nolint:gosec // a claim sequence fits int64
@@ -249,20 +289,25 @@ func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Dispositio
 	if open != int(DispositionUnknown) {
 		return DispositionUnknown, errNotSettled
 	}
+	if rs != nil {
+		if want, err = decideReadyLocked(ctx, tx, workflowID, c, rs); err != nil {
+			return DispositionUnknown, err // nothing written: a redirect, a block, a lost claim or inconsistent state
+		}
+	}
 	const fence = ` AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token = ?)`
 	now := unixNanoNow()
 	var res sql.Result
 	switch want {
 	case DispositionDone, DispositionFailed, DispositionCancelled:
 		to := map[Disposition]string{DispositionDone: wqDone, DispositionFailed: wqFailed, DispositionCancelled: wqCancelled}[want]
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1
-			 WHERE workflow_id=? AND state='claimed'`+fence, to, now, workflowID, int64(c.token))
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?
+			 WHERE workflow_id=? AND state='claimed'`+fence, to, now, readyBump, workflowID, int64(c.token))
 	case DispositionRequeued:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1
-			 WHERE workflow_id=? AND state='claimed' AND attempts < ?`+fence, now, workflowID, maxAttempts, int64(c.token))
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?
+			 WHERE workflow_id=? AND state='claimed' AND attempts < ?`+fence, now, readyBump, workflowID, maxAttempts, int64(c.token))
 	case DispositionParked:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?
-			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token))
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?
+			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, workflowID, int64(c.token))
 	case DispositionLeftClaimed:
 		res, err = tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=? WHERE claim_seq=? AND disposition=0
 			 AND EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=? AND state='claimed')`,
@@ -306,9 +351,11 @@ func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Dispositio
 	// in which the claim's release could hit a later claim.
 	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued
 	if release {
-		if _, err := tx.ExecContext(ctx, `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1
-			 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(c.token)); err != nil {
-			return DispositionUnknown, classifyTxErr("settle release", err)
+		// Exactly one lease row: a release that changed nothing would confirm a settlement whose lease still blocks the
+		// next claim (M26 R3d-2a review).
+		if err := execOneRow(ctx, tx, "settle release", `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1, ready_rev = ready_rev + ?
+			 WHERE workflow_id=? AND fencing_token=?`, readyBump, workflowID, int64(c.token)); err != nil {
+			return DispositionUnknown, err
 		}
 	}
 	if err := s.commitSettle(tx); err != nil {

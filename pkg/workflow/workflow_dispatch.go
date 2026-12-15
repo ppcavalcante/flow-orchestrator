@@ -470,7 +470,7 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 // still respects the registered-type filter, so an unregistered-type requested row stays pending rather than
 // being claimed-then-failed by a worker that cannot build it.
 func claimForRun(store *SQLiteStore, ownerID, host, wantID string, types []string) (WorkItem, error) {
-	return store.claimNext(ownerID, host, wantID, types)
+	return store.claimNext(ownerID, host, wantID, types, readyDispatchCapability)
 }
 
 // failClaimedItem terminalizes a claimed item as `failed`, then WAKES its parent (if it is a

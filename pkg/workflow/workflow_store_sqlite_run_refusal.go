@@ -58,16 +58,18 @@ func (e *RunRefusedError) Unwrap() error { return e.Reason }
 
 // specificRefusal explains why the requested run `wf` was not claimed by a specific-run scan that found nothing,
 // reading the row inside the SAME claim txn. ok=false when no known reason applies (the caller then keeps ErrNoWork). Cold path: only reached after a specific request came back empty.
-func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host string, typeFilter []string, now int64) (re *RunRefusedError, ok bool, err error) {
+func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host string, typeFilter []string, now int64, readyCap int) (re *RunRefusedError, ok bool, err error) {
 	var (
 		typ, state         string
 		ownerHost, leaseBy sql.NullString
 		expiry             sql.NullInt64
+		readyNeeds         sql.NullInt64
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry
+		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry, r.capability
 		 FROM work_queue q LEFT JOIN leases l ON l.workflow_id = q.workflow_id
-		 WHERE q.workflow_id = ?`, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry)
+		 LEFT JOIN ready_runs r ON r.workflow_id = q.workflow_id
+		 WHERE q.workflow_id = ?`, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry, &readyNeeds)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &RunRefusedError{WorkflowID: wf, Reason: ErrRunNotFound}, true, nil
 	}
@@ -78,6 +80,8 @@ func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host 
 	switch {
 	case state == wqDone || state == wqFailed || state == wqCancelled:
 		re.Reason = ErrRunTerminal
+	case readyNeeds.Valid && readyNeeds.Int64 > int64(readyCap): // M26 R3d-2a: a queued ready run this caller cannot drive
+		re.Reason = ErrReadyRunManaged
 	case ownerHost.String != host: // generic request ("") vs bound row, or host request vs generic/other host
 		re.Reason = ErrRunBoundElsewhere
 	case state == wqClaimed && expiry.Valid && expiry.Int64 >= now:

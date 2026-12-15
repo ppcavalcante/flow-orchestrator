@@ -396,6 +396,13 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
 		}
 	}
+	for _, m := range readyRunMigrations { // M26 R3d-2a
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
+			!strings.Contains(err.Error(), "duplicate column name") {
+			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
+		}
+	}
 	for _, m := range scheduleDecisionMigrations { // M26 R2
 		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
 			!strings.Contains(err.Error(), "duplicate column name") {
@@ -430,6 +437,12 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if _, err := db.ExecContext(ctx, rollbackGuardSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: rollback guard schema: %w", ErrIO, err)
+	}
+	// M26 R3d-2a: LAST — the ready-run guards reference columns the migrations above add, and must see every other
+	// trigger already installed.
+	if _, err := db.ExecContext(ctx, readyRunSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: ready run schema: %w", ErrIO, err)
 	}
 	// M16 (ph75): resolve the lease-liveness clock + TTL (defaults when unset). Lease liveness only.
 	clock := dur.clock
@@ -581,7 +594,8 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		return err
 	}
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	if err := s.checkFencingLocked(ctx, tx, id, f); err != nil {
+	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f)
+	if err != nil {
 		return err
 	}
 	if precondition != nil {
@@ -594,7 +608,14 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 	// column names are HARDCODED literals (this loop + idCol), never user input — only
 	// the `?`-bound workflowID carries external data — so this concatenation is not an
 	// injection surface.
+	// M26 R3d-2a: a queued ready run (checkFencingLocked admitted it only under its queue authority) keeps its
+	// workflows anchor — an active managed anchor is never deleted (trg_workflows_ready_delete) — and has it
+	// overwritten in place below; its subordinate rows are replaced as for any run.
+	managed := f.queue != nil
 	for _, tbl := range []string{"workflows", "nodes", "data_kv", "waits"} {
+		if managed && tbl == "workflows" {
+			continue
+		}
 		//nolint:gosec // G202: table/id-col are hardcoded literals, not user input; the only user value is the ?-bound id
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE "+idCol(tbl)+" = ?", id); err != nil {
 			return fmt.Errorf("%w: clear %s: %w", ErrIO, tbl, err)
@@ -602,11 +623,18 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 	}
 
 	// workflows row (run-level scalars).
-	if err := journalWrite(ctx, tx,
-		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)`,
+	anchor := `INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)`
+	if managed {
+		anchor += ` ON CONFLICT(id) DO UPDATE SET rolling_back = excluded.rolling_back, trigger_cause = excluded.trigger_cause,
+		  updated_at = excluded.updated_at`
+	}
+	if err := journalWrite(ctx, tx, anchor,
 		id, boolToInt(data.IsRollingBack()), int64(data.TriggerCause()), unixNanoNow(),
 	); err != nil {
 		return fmt.Errorf("insert workflow: %w", err)
+	}
+	if err := checkAnchorRevLocked(ctx, tx, id, preRev); err != nil {
+		return err
 	}
 
 	// node rows (status + output). Output is encoded the SAME way the FB store does
@@ -895,6 +923,17 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 			tx.Rollback() //nolint:errcheck,gosec // best-effort
 		}
 	}()
+
+	// M26 R3d-2a: an active queued ready run's journal and mailbox belong to its queue drive — refused before anything
+	// is deleted. (A managed run that has reached a terminal state may be deleted like any other.)
+	var activeManaged int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ready_runs r JOIN work_queue q ON q.workflow_id = r.workflow_id
+		WHERE r.workflow_id = ? AND q.state IN ('pending', 'claimed'))`, workflowID).Scan(&activeManaged); err != nil {
+		return classifyTxErr("delete ready check", err)
+	}
+	if activeManaged == 1 {
+		return readyManagedError("delete", workflowID)
+	}
 
 	// Reclaim the durable mailbox FIRST + UNCONDITIONALLY — the SQLite analog of the file stores'
 	// removeSignalDir, which reclaims the mailbox even for a never-Saved workflow (early-buffered

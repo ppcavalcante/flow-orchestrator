@@ -45,6 +45,58 @@ type QueuedSubmission struct {
 	OwnerHost       string // §14.B2 designated-host binding ("" = generic, any worker); lets a caller
 	// validate/fail-closed on a run's durable host identity before driving it.
 	BusinessKey string // M26 R1 exclusion key ("" = unkeyed); held until this run's committed terminal state
+
+	// Stored facts of the run's journal and, for a queued ready run, of its queue drive (M26 R3d-2). They are
+	// observations, not a verdict: the run's terminal state is State.
+	ReadyManaged             bool         // a queued ready run, changed only by its queue drive
+	HasCompensableCompletion bool         // a compensable completion was committed (ready runs; never cleared)
+	HardHalted               bool         // a hard halt was committed (ready runs; never cleared)
+	RollingBack              bool         // the journal is in rollback (it stays set after the rollback finished)
+	RollbackTrigger          TriggerCause // what started that rollback (TriggerNone when not rolling back)
+}
+
+// submissionSelect projects one QueuedSubmission per work_queue row (q), with its ready-run facts (r) and journal
+// anchor (w) when they exist; a row without a journal reads as not rolling back.
+const submissionSelect = `SELECT q.workflow_id, q.type, q.input, q.state, q.attempts, q.enqueued_at, q.updated_at, q.parent_id,
+       q.parent_signal, q.depth, q.cancel_requested, q.owner_host, q.business_key,
+       r.workflow_id IS NOT NULL, COALESCE(r.compensable, 0), COALESCE(r.halted, 0),
+       COALESCE(w.rolling_back, 0), COALESCE(w.trigger_cause, 0)
+  FROM work_queue q
+  LEFT JOIN ready_runs r ON r.workflow_id = q.workflow_id
+  LEFT JOIN workflows w ON w.id = q.workflow_id`
+
+// scanSubmission reads one submissionSelect row.
+func scanSubmission(sc interface{ Scan(dest ...any) error }) (QueuedSubmission, error) {
+	var (
+		sub                    QueuedSubmission
+		parentID, parentSignal sql.NullString
+		ownerHost              sql.NullString
+		depth                  sql.NullInt64
+		cancelReq              sql.NullInt64
+		businessKey            []byte
+		trigger, rollingBack   int64
+	)
+	if err := sc.Scan(&sub.WorkflowID, &sub.Type, &sub.Input, &sub.State, &sub.Attempts, &sub.EnqueuedAt, &sub.UpdatedAt,
+		&parentID, &parentSignal, &depth, &cancelReq, &ownerHost, &businessKey,
+		&sub.ReadyManaged, &sub.HasCompensableCompletion, &sub.HardHalted, &rollingBack, &trigger); err != nil {
+		return QueuedSubmission{}, err
+	}
+	sub.Input = copyBytes(sub.Input) // defensive copy — the caller cannot mutate our read buffer into the row.
+	sub.ParentID = parentID.String
+	sub.ParentSignal = parentSignal.String
+	sub.Depth = int(depth.Int64)
+	sub.CancelRequested = cancelReq.Valid
+	sub.OwnerHost = ownerHost.String
+	sub.BusinessKey = string(businessKey)
+	if rollingBack < 0 || rollingBack > 1 {
+		return QueuedSubmission{}, fmt.Errorf("%w: submission %q: rolling_back %d", ErrCorruptData, sub.WorkflowID, rollingBack)
+	}
+	sub.RollingBack = rollingBack == 1
+	if trigger < int64(TriggerNone) || trigger > int64(TriggerDeadlineExceeded) {
+		return QueuedSubmission{}, fmt.Errorf("%w: submission %q: trigger cause %d", ErrCorruptData, sub.WorkflowID, trigger)
+	}
+	sub.RollbackTrigger = TriggerCause(trigger) //nolint:gosec // range-checked above
+	return sub, nil
 }
 
 // InspectSubmission returns the authoritative durable record for workflowID BY ID, or ErrNotFound when there
@@ -64,33 +116,16 @@ func (s *SQLiteStore) InspectSubmission(workflowID string) (*QueuedSubmission, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var (
-		sub                    = &QueuedSubmission{WorkflowID: workflowID}
-		parentID, parentSignal sql.NullString
-		ownerHost              sql.NullString
-		depth                  sql.NullInt64
-		cancelReq              sql.NullInt64
-		businessKey            []byte
-	)
-	err := s.db.QueryRowContext(ctx,
-		`SELECT type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host, business_key
-		 FROM work_queue WHERE workflow_id=?`, workflowID).
-		Scan(&sub.Type, &sub.Input, &sub.State, &sub.Attempts, &sub.EnqueuedAt, &sub.UpdatedAt,
-			&parentID, &parentSignal, &depth, &cancelReq, &ownerHost, &businessKey)
+	sub, err := scanSubmission(s.db.QueryRowContext(ctx, submissionSelect+` WHERE q.workflow_id=?`, workflowID))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, fmt.Errorf("%w: no submission for %q", ErrNotFound, workflowID)
+	case errors.Is(err, ErrCorruptData):
+		return nil, err
 	case err != nil:
 		return nil, classifyTxErr("inspectsubmission", err) // SQLITE_BUSY → ErrBusy; else ErrIO.
 	}
-	sub.Input = copyBytes(sub.Input) // defensive copy — the caller cannot mutate our read buffer into the row.
-	sub.ParentID = parentID.String
-	sub.ParentSignal = parentSignal.String
-	sub.Depth = int(depth.Int64)
-	sub.CancelRequested = cancelReq.Valid
-	sub.OwnerHost = ownerHost.String
-	sub.BusinessKey = string(businessKey)
-	return sub, nil
+	return &sub, nil
 }
 
 // Submission-discovery paging bounds. A caller may request any limit; it is clamped to [1, MaxSubmissionPageLimit]
@@ -154,8 +189,7 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	query := `SELECT workflow_id, type, input, state, attempts, enqueued_at, updated_at, parent_id, parent_signal, depth, cancel_requested, owner_host, business_key
-	          FROM work_queue`
+	query := submissionSelect
 	var (
 		conds []string
 		args  []interface{}
@@ -166,7 +200,7 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 	}
 	if after != nil {
 		// Keyset: strictly after the cursor position in (enqueued_at, workflow_id) order.
-		conds = append(conds, "(enqueued_at > ? OR (enqueued_at = ? AND workflow_id > ?))")
+		conds = append(conds, "(q.enqueued_at > ? OR (q.enqueued_at = ? AND q.workflow_id > ?))")
 		args = append(args, after.EnqueuedAt, after.EnqueuedAt, after.WorkflowID)
 	}
 	if len(conds) > 0 {
@@ -175,7 +209,7 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 		query += " WHERE " + joinAnd(conds) //nolint:gosec // G202: placeholder-only fragments, values are ?-bound
 	}
 	// Fetch limit+1 to detect whether a further page exists without a second COUNT query.
-	query += " ORDER BY enqueued_at, workflow_id LIMIT ?"
+	query += " ORDER BY q.enqueued_at, q.workflow_id LIMIT ?"
 	args = append(args, limit+1)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -186,25 +220,10 @@ func (s *SQLiteStore) ListSubmissions(states []string, limit int, after *Submiss
 
 	var page SubmissionPage
 	for rows.Next() {
-		var (
-			sub                    QueuedSubmission
-			parentID, parentSignal sql.NullString
-			ownerHost              sql.NullString
-			depth                  sql.NullInt64
-			cancelReq              sql.NullInt64
-			businessKey            []byte
-		)
-		if err := rows.Scan(&sub.WorkflowID, &sub.Type, &sub.Input, &sub.State, &sub.Attempts,
-			&sub.EnqueuedAt, &sub.UpdatedAt, &parentID, &parentSignal, &depth, &cancelReq, &ownerHost, &businessKey); err != nil {
+		sub, err := scanSubmission(rows)
+		if err != nil {
 			return SubmissionPage{}, fmt.Errorf("%w: scan submission row: %w", ErrCorruptData, err)
 		}
-		sub.Input = copyBytes(sub.Input)
-		sub.ParentID = parentID.String
-		sub.ParentSignal = parentSignal.String
-		sub.Depth = int(depth.Int64)
-		sub.CancelRequested = cancelReq.Valid
-		sub.OwnerHost = ownerHost.String
-		sub.BusinessKey = string(businessKey)
 		page.Items = append(page.Items, sub)
 	}
 	if err := rows.Err(); err != nil {
@@ -231,7 +250,7 @@ func buildStateFilter(states []string) (clause string, args []interface{}) {
 		ph[i] = "?"
 		args[i] = st
 	}
-	return "state IN (" + joinComma(ph) + ")", args
+	return "q.state IN (" + joinComma(ph) + ")", args
 }
 
 // joinAnd / joinComma are tiny string joiners kept local so the query builder reads top-to-bottom without

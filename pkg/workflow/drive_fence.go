@@ -26,6 +26,7 @@ type driveFence struct {
 	token FencingToken
 	bound bool
 	conds []fenceCond
+	queue *queueAuthority // M26 R3d-2: set only for the queue drive of a managed ready run (its exact claim)
 }
 
 // fenceCond is one lease condition. Owned: workflow id is claimed, at exactly token. Unowned: id has no live owner
@@ -148,13 +149,33 @@ func inheritedConds(ctx context.Context, store *SQLiteStore) []fenceCond {
 // nested drive binds its own).
 func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLiteStore, driveFence, bool, error) {
 	s, ok := w.Store.(*SQLiteStore)
-	if !ok || s == nil || !s.dur.mp {
+	if !ok || s == nil {
+		// A store that embeds a *SQLiteStore writes through its public methods, unbound — and never with queue
+		// authority, which only the concrete store is offered (M26 R3d-2a).
+		if err := refuseManagedDrive(w); err != nil {
+			return ctx, nil, driveFence{}, false, err
+		}
 		return ctx, nil, driveFence{}, false, nil
 	}
-	var f driveFence
-	if offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer); offer != nil && offer.w == w { //nolint:errcheck // absent = no offer
-		f = offer.f
-	} else {
+	var (
+		f       driveFence
+		offered bool
+	)
+	if offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer); offer != nil && offer.w == w && s.dur.mp { //nolint:errcheck // absent = no offer
+		f, offered = offer.f, true
+	}
+	if f.queue == nil {
+		// M26 R3d-2a: a queued ready run is driven only by its queue drive, which offers its queue authority; any other
+		// drive of it (Execute, ExecuteResumable, Tick, a signal or approval resume, a single-process handle) is
+		// refused here, before it can run anything. Every journal write re-checks this in its own transaction.
+		if err := s.refuseReadyManagedNow("drive", w.WorkflowID); err != nil {
+			return ctx, nil, driveFence{}, false, err
+		}
+	}
+	if !s.dur.mp {
+		return ctx, nil, driveFence{}, false, nil
+	}
+	if !offered {
 		var err error
 		if f, err = s.bindDrive(w.WorkflowID, inheritedConds(ctx, s)); err != nil {
 			return ctx, nil, driveFence{}, false, err
@@ -163,6 +184,17 @@ func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLi
 	ctx = context.WithValue(ctx, driveFenceOfferKey{}, (*driveFenceOffer)(nil))
 	ctx = context.WithValue(ctx, inheritScopeKey{}, (*driveScope)(nil))
 	return context.WithValue(ctx, driveScopeKey{}, &driveScope{store: s, conds: f.conds}), s, f, true, nil
+}
+
+// refuseManagedDrive refuses a drive of a queued ready run that does not come from its queue drive (M26 R3d-2a): any
+// drive of w on a SQLite store — or a store embedding one — before it delivers, reads timers, claims or runs anything.
+// The queue drive offers its authority to the concrete store, where resolveDriveFence admits it.
+func refuseManagedDrive(w *Workflow) error {
+	s := backingSQLite(w.Store)
+	if s == nil {
+		return nil
+	}
+	return s.refuseReadyManagedNow("drive", w.WorkflowID)
 }
 
 // claimedFence is the fence of a drive started under the claim (id, token) its caller just acquired.

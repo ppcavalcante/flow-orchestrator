@@ -258,6 +258,9 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	if err := w.preflightReady(); err != nil { // M26 R3: before the locker can claim anything
 		return false, err
 	}
+	if err := refuseManagedDrive(w); err != nil { // M26 R3d-2a: its queue drive fires its timers
+		return false, err
+	}
 	// Acquire the per-WorkflowID lease at this public drive entry, then delegate to
 	// the lease-free executeLocked (single-funnel discipline — Tick does NOT call
 	// public Execute, so the non-reentrant lease is acquired exactly once even
