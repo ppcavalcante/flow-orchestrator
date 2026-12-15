@@ -35,14 +35,14 @@ func TestDispatchMetrics_FenceRejection_Fires(t *testing.T) {
 
 	require.Zero(t, m.FenceRejections(), "no reject yet")
 	// A holds the STALE token 1 → its terminal flip is a 0-row no-op = a fence-rejection.
-	s.setToken("wf", 1)
+	s.restoreQueueClaimForTest(t, "wf", 1)
 	flipped, err := s.MarkFailed("wf")
 	require.NoError(t, err)
 	require.False(t, flipped, "A's stale-token flip is a 0-row no-op (the reject)")
 	require.Equal(t, int64(1), m.FenceRejections(), "BITE 2: a real fence-rejection increments fenceRejections by exactly 1")
 
 	// SEED-BREAK (in-test): a CURRENT-token holder's flip is NOT a reject — the counter must NOT move.
-	s.setToken("wf", 2) // B's current token
+	s.restoreQueueClaimForTest(t, "wf", 2) // B's current token
 	before := m.FenceRejections()
 	flipped, err = s.MarkDone("wf")
 	require.NoError(t, err)
@@ -79,16 +79,21 @@ func TestDispatchMetrics_SupersededAbort_And_DeadLetter_Fire(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.ClaimNext("w")
 	require.NoError(t, err)
-	s.setToken("wf", 1)
+	s.restoreQueueClaimForTest(t, "wf", 1)
 
 	// superseded-abort: disposeExecErr on ErrFencedOut → increment supersededAborts, no queue transition.
 	require.Zero(t, m.SupersededAborts())
-	require.Error(t, disposeExecErr(s, "wf", 3, fmt.Errorf("cp: %w", ErrFencedOut)))
+	require.Error(t, disposeErr(s, "wf", 3, fmt.Errorf("cp: %w", ErrFencedOut)))
 	require.Equal(t, int64(1), m.SupersededAborts(), "BITE 2: ErrFencedOut → supersededAborts +1")
 
-	// dead-letter: a poison *ExecutionError → MarkFailed terminal → increment deadLetters.
+	// dead-letter: a poison *ExecutionError → MarkFailed terminal → increment deadLetters. (A claim settles once — its
+	// receipt is then closed — so the dead-letter is staged on a claim of its own.)
+	_, err = s.Enqueue("wf2", "T", nil)
+	require.NoError(t, err)
+	_, err = s.ClaimNext("w")
+	require.NoError(t, err)
 	require.Zero(t, m.DeadLetters())
-	require.Error(t, disposeExecErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("boom: %w", ErrValidation)}})))
+	require.Error(t, disposeErr(s, "wf2", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("boom: %w", ErrValidation)}})))
 	require.Equal(t, int64(1), m.DeadLetters(), "BITE 2: a poison dead-letter → deadLetters +1")
 }
 
@@ -118,11 +123,11 @@ func TestDispatchMetrics_RetriesAttempted_Fires(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.ClaimNext("w")
 	require.NoError(t, err)
-	s.setToken("wf", 1)
+	s.restoreQueueClaimForTest(t, "wf", 1)
 
 	// a transient ErrBusy under budget (attempts 1 < max 3) → MarkForRetry requeues → retriesAttempted +1.
 	require.Zero(t, m.RetriesAttempted())
-	require.Error(t, disposeExecErr(s, "wf", 3, fmt.Errorf("cp: %w", ErrBusy)))
+	require.Error(t, disposeErr(s, "wf", 3, fmt.Errorf("cp: %w", ErrBusy)))
 	require.Equal(t, int64(1), m.RetriesAttempted(), "BITE 2: a requeued transient fault increments retriesAttempted")
 	require.Zero(t, m.DeadLetters(), "a requeue is NOT a dead-letter — deadLetters unchanged")
 }
@@ -148,12 +153,14 @@ func TestDispatchMetrics_F3_BenignDoubleFlip_NotCounted(t *testing.T) {
 	require.Equal(t, FencingToken(1), s.heldToken("wf"), "the claim set a LIVE token")
 
 	// First flip: flipTerminalFenced DIRECTLY (token-guarded branch, held=1 is current) → claimed→done,
-	// n==1. Crucially this does NOT clear the token (no Release) — so the token stays LIVE for the 2nd flip.
+	// n==1. Since M26 R6 a done settlement releases the lease in its own transaction (clearing the handle's
+	// token), so the token is re-set to keep it LIVE for the 2nd flip.
 	flipped, err := s.flipTerminalFenced("wf", wqDone)
 	require.NoError(t, err)
 	require.True(t, flipped, "first flip lands (current token)")
 	require.Zero(t, m.FenceRejections(), "a successful flip is not a reject")
-	require.Equal(t, FencingToken(1), s.heldToken("wf"), "token STILL held (flipTerminalFenced does not Release) — so the 2nd flip enters the token-guarded branch")
+	s.restoreQueueClaimForTest(t, "wf", 1)
+	require.Equal(t, FencingToken(1), s.heldToken("wf"), "token held again — so the 2nd flip enters the token-guarded branch")
 
 	// SECOND flip on the now-`done` row, token still LIVE (held=1 != 0) → enters the token-guarded branch →
 	// UPDATE matches 0 rows (state is `done`, not `claimed`) → n==0. This is a BENIGN idempotent double-flip,

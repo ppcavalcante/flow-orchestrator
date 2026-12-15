@@ -44,13 +44,14 @@ const defaultPollInterval = 100 * time.Millisecond
 // setters run only inside NewPool), so its methods are safe to call once and it carries no per-run
 // mutable state.
 type Pool struct {
-	factory      StoreFactory                     // opens each worker's OWN store (per-worker tokenState isolation)
-	reg          *Registry                        // the type→DAGFactory registry every worker claims + rebuilds through
-	ownerID      string                           // the ownerID PREFIX; worker i derives ownerID = prefix+"-"+i (distinct)
-	size         int                              // number of worker goroutines
-	pollInterval time.Duration                    // idle backoff between empty claims (ctx-cancellable)
-	maxAttempts  int                              // retry budget passed down to runNext (RunNext freezes at defaultMaxAttempts)
-	observer     func(workerIndex int, err error) // AUD-035: optional; surfaces otherwise-swallowed runNext errors
+	factory      StoreFactory                                         // opens each worker's OWN store (per-worker tokenState isolation)
+	reg          *Registry                                            // the type→DAGFactory registry every worker claims + rebuilds through
+	ownerID      string                                               // the ownerID PREFIX; worker i derives ownerID = prefix+"-"+i (distinct)
+	size         int                                                  // number of worker goroutines
+	pollInterval time.Duration                                        // idle backoff between empty claims (ctx-cancellable)
+	maxAttempts  int                                                  // retry budget passed down to runNext (RunNext freezes at defaultMaxAttempts)
+	observer     func(workerIndex int, err error)                     // AUD-035: optional; surfaces otherwise-swallowed runNext errors
+	results      func(workerIndex int, res DispatchResult, err error) // M26 R6: optional; every dispatch's result
 }
 
 // PoolOption configures a Pool at construction (variadic on NewPool).
@@ -87,6 +88,13 @@ func WithPollInterval(d time.Duration) PoolOption {
 // by openStores and never reach here. nil observer (the default) preserves the prior swallow.
 func WithErrorObserver(fn func(workerIndex int, err error)) PoolOption {
 	return func(p *Pool) { p.observer = fn }
+}
+
+// WithResultObserver reports every dispatch a worker makes — DispositionNoWork polls included — with the same
+// DispatchResult and error RunNextResult would return for it (M26 R6). It runs on the worker's goroutine, after the
+// dispatch settled: keep it fast. nil (the default) reports nothing.
+func WithResultObserver(fn func(workerIndex int, res DispatchResult, err error)) PoolOption {
+	return func(p *Pool) { p.results = fn }
 }
 
 // NewPool builds a Pool. factory (non-nil) opens each worker's own store, reg (non-nil) is the shared
@@ -241,7 +249,11 @@ func (p *Pool) runWorker(ctx context.Context, idx int, store *SQLiteStore) error
 		// the Pool's maxAttempts budget (not RunNext's frozen defaultMaxAttempts). We deliberately do
 		// NOT wrap the drive in WithMultiProcessLocker — ClaimNext already claimed; a second Acquire
 		// would double-claim.
-		ran, rerr := runNext(ctx, store, p.reg, ownerID, "", "", p.maxAttempts)
+		res, rerr := dispatch(ctx, store, p.reg, ownerID, "", "", p.maxAttempts)
+		ran := res.Claimed
+		if p.results != nil {
+			p.results(idx, res, rerr)
+		}
 		if rerr != nil && p.observer != nil {
 			// AUD-035: surface the error the loop otherwise swallows. runNext has already
 			// resolved the queue state (ran=true → the row was terminalized; ran=false → a

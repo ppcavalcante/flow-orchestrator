@@ -111,7 +111,7 @@ func TestOTelDispatch_ProviderIsolation(t *testing.T) {
 	clk.Advance(6 * time.Second)
 	_, err = s2.ClaimNext("B")
 	require.NoError(t, err)
-	s2.setToken("wf", 1)
+	s2.restoreQueueClaimForTest(t, "wf", 1)
 	_, err = s2.MarkFailed("wf") // stale-token → fence-rejection
 	require.NoError(t, err)
 	require.Equal(t, int64(1), m2.FenceRejections(), "the in-process counter STILL works with NO OTel bridge — metrics degrade gracefully, dispatch never breaks")

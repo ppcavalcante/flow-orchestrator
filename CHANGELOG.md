@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Dispatch results and receipts — `RunNextResult`, `DispatchResult`, `Disposition`,
+  `ErrDispositionUnknown`/`*DispositionUnknownError`, `ErrParentNotification`,
+  `SQLiteStore.DispatchOutcome`/`DispatchHistory`, `WithResultObserver`** (M26 R6, requested by a downstream consumer). A dispatch reports the item it claimed
+  — on every path — and the disposition its fenced state change recorded (`Done`, `Failed`, `Cancelled`,
+  `Requeued`, `Parked`, `LeftClaimed`, `Superseded`); an unconfirmed settlement is `DispositionUnknown` with a
+  typed error preserving the store and execution errors. Every claim, by any binary, opens a durable receipt
+  (`dispatch_receipts`, by trigger) with a never-reused claim sequence, closed by trigger in the transaction of
+  the claim's own state change (so older binaries' transitions are recorded) and never rewritten; a newer claim
+  marks older open ones superseded. A failed parent wake is now returned (`ErrParentNotification`). `RunNext` and `Pool` share the
+  path. **Behaviour change:** a failed or ambiguous done/park/requeue write after a drive was ignored and
+  reported as success; it is now returned (`ErrDispositionUnknown`) from `RunNext` and to a `Pool`'s error
+  observer. Two more: every queue claim now issues a **fresh fencing token**, even a same-owner refresh of a
+  live lease (it fences any earlier claim of that owner — another handle included); and a done/failed/requeue
+  settlement **releases the lease in its own transaction** instead of in a separate best-effort call. And a
+  claim **settles once**: `MarkDone`/`MarkFailed`/`MarkForRetry` return false for a claim that already settled
+  (e.g. parked — the next claim drains it), and for a handle that holds only a lease from `Claim` rather than a
+  queue claim from `ClaimNext` (a lapsed claimed row is taken over with `ClaimNext`).
 - **Semantic definition version — `WorkflowBuilder.WithDefinitionVersion`, `DAG.DefinitionVersion`,
   `NodeBuilder.WithExpectedChildVersion`** (M26 R8, requested by a downstream consumer). A host-owned version
   joins the definition identity, so a resume onto changed behaviour that the structural digest cannot see (a

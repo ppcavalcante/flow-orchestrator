@@ -57,7 +57,7 @@ func TestDispositionGate_CancelTerminalizes(t *testing.T) {
 
 	// A's Execute returns a bare context.Canceled (the ctx-watcher cancelled it). disposeExecErr with the
 	// flag SET → terminalize cancelled.
-	require.Error(t, disposeExecErr(s, "wf", 3, wrapCtxErr()))
+	require.Error(t, disposeErr(s, "wf", 3, wrapCtxErr()))
 	require.Equal(t, wqCancelled, wqState(t, s, "wf"), "BLOCKER-1: cancel_requested SET + context.Canceled → terminal `cancelled` (not leave-claimed)")
 }
 
@@ -73,7 +73,7 @@ func TestDispositionGate_DrainStillLeavesClaimed(t *testing.T) {
 	s.setToken("wf", 1)
 
 	// NO CancelRunning — a graceful drain (parent ctx cancelled, flag UNSET).
-	require.Error(t, disposeExecErr(s, "wf", 3, wrapCtxErr()))
+	require.Error(t, disposeErr(s, "wf", 3, wrapCtxErr()))
 	require.Equal(t, wqClaimed, wqState(t, s, "wf"), "cancel≠drain: an UNSET-flag context.Canceled STILL leaves `claimed` for TTL-reclaim (AF1 not regressed)")
 }
 

@@ -52,6 +52,7 @@ CAPSTONES=(
   "M10DurableExecutor.cfg     MCM10DurableExecutor    14380"
   "M10FailResume.cfg          MCM10FailResume         915"
   "M26KeyedAdmission.cfg      MCM26KeyedAdmission     27799"
+  "WorkQueue.cfg              WorkQueue               26460"
 )
 
 # --- seeded-break negative controls (cfg -> model -> property that MUST be violated) ---
@@ -66,6 +67,13 @@ NEGATIVES=(
   "M26KeyedAdmissionBreakTrigger.cfg   MCM26KeyedAdmission RequiredAdmitsNoUnkeyed"
   "M26KeyedAdmissionBreakCapOrder.cfg  MCM26KeyedAdmission NoCapBlockWhileJoinable"
   "M26KeyedAdmissionBreakClaimCap.cfg  MCM26KeyedAdmission CapNeverExceeded"
+  "WorkQueueBreakF1.cfg                WorkQueue           NoSupersededTerminalize"
+  "WorkQueueBreakC2.cfg                WorkQueue           NoReclaimOfTerminal"
+  "WorkQueueBreakLostWork.cfg          WorkQueue           NoLostWork"
+  "WorkQueueBreakWriter.cfg            WorkQueue           AtMostOneClaimedWriter"
+  "WorkQueueBreakCancel.cfg            WorkQueue           NoResumeAfterCancel"
+  "WorkQueueBreakIgnoredWrite.cfg      WorkQueue           ReportIsOwnTransition"
+  "WorkQueueBreakSupersededFallback.cfg WorkQueue          ReportIsOwnTransition"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

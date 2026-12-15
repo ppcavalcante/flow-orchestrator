@@ -234,7 +234,7 @@ func TestParked_Migration_ExistingDBGainsColumn(t *testing.T) {
 	_, err = s1.Enqueue("m1", "X", []byte("payload"))
 	require.NoError(t, err)
 	// Simulate a pre-ph98 schema: drop the parked column (SQLite 3.35+ supports DROP COLUMN).
-	_, err = s1.db.Exec(`ALTER TABLE work_queue DROP COLUMN parked`)
+	_, err = s1.db.Exec(`DROP TRIGGER trg_dispatch_receipt_park; ALTER TABLE work_queue DROP COLUMN parked`) // an old DB has no M26 triggers
 	require.NoError(t, err)
 	require.NoError(t, s1.Close())
 

@@ -225,22 +225,67 @@ func RunSpecific(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID
 // the claim to a designated host; wantID!="" narrows it to a specific requested run (§14.B2) — the ONLY
 // difference is which claim predicate is used.
 func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, wantID string, maxAttempts int) (ran bool, err error) {
+	res, err := dispatch(ctx, store, reg, ownerID, host, wantID, maxAttempts)
+	return res.Claimed, err
+}
+
+// RunNextResult is RunNext reporting what it did (M26 R6): the item the claim returned — on every path, including a
+// factory, seed, cancellation or execution failure — and the disposition this claim recorded, confirmed by the
+// fenced state change that made it. An empty registry or no eligible item is DispositionNoWork with no id; a claim
+// error is an error. When the settlement cannot be confirmed the result carries the id, the claim sequence and
+// DispositionUnknown, and the error is a *DispositionUnknownError (ErrDispositionUnknown) preserving both the
+// settlement cause and the execution error: reconcile with DispatchOutcome before retrying. RunNext is the boolean
+// adapter over the same path (ran = Claimed), as is every Pool worker.
+func RunNextResult(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID string) (DispatchResult, error) {
+	if store == nil || reg == nil {
+		return DispatchResult{}, fmt.Errorf("%w: RunNextResult requires a store and a registry", ErrValidation)
+	}
+	return dispatch(ctx, store, reg, ownerID, "", "", defaultMaxAttempts)
+}
+
+// settled turns a settlement into the dispatch result: the confirmed disposition with the drive's own error, or
+// DispositionUnknown with a *DispositionUnknownError. A failed parent notification (notifyErr) is joined separately:
+// it never changes the child's disposition.
+func settled(res DispatchResult, d Disposition, serr, execErr, notifyErr error) (DispatchResult, error) {
+	if serr != nil {
+		res.Disposition = DispositionUnknown
+		return res, errors.Join(&DispositionUnknownError{WorkflowID: res.WorkflowID, ClaimSequence: res.ClaimSequence,
+			Cause: serr, ExecErr: execErr}, notifyErr)
+	}
+	res.Disposition = d
+	return res, errors.Join(execErr, notifyErr)
+}
+
+// ErrParentNotification matches a dispatch whose child reached its recorded disposition but whose completion signal to
+// the waiting parent could not be delivered (M26 R6). The child's disposition stands; re-driving the parent re-checks
+// the child.
+var ErrParentNotification = errors.New("sub-workflow completion not delivered to its parent")
+
+// settleAndRelease settles the claim; a settlement that ends this claim's hold (done, failed, requeued) releases the
+// lease in its own transaction (settleClaim).
+func settleAndRelease(store *SQLiteStore, workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool) (Disposition, error) {
+	return store.settleClaim(workflowID, c, want, maxAttempts, executed)
+}
+
+func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, wantID string, maxAttempts int) (DispatchResult, error) {
 	types := reg.Types()
 	if len(types) == 0 {
 		// EMPTY REGISTRY (review ph81-F1): an empty type filter would make ClaimNext claim ANY pending
 		// type (buildTypeFilter emits no `type IN (…)` clause on an empty slice) — the exact opposite of
 		// D3 ("claim ONLY registered types"). A worker with nothing registered has no runnable work, so
 		// short-circuit to ErrNoWork's outcome BEFORE claiming — never steal + strand a peer's item.
-		return false, nil
+		return DispatchResult{Disposition: DispositionNoWork}, nil
 	}
 	// claim ONLY registered types (D3), host-scoped if set, narrowed to wantID if a specific run was requested.
 	item, err := claimForRun(store, ownerID, host, wantID, types)
 	if err != nil {
 		if errors.Is(err, ErrNoWork) {
-			return false, nil // nothing claimable — the poller backs off (ph82).
+			return DispatchResult{Disposition: DispositionNoWork}, nil // nothing claimable — the poller backs off (ph82).
 		}
-		return false, err
+		return DispatchResult{}, err
 	}
+	res := DispatchResult{WorkflowID: item.WorkflowID, Type: item.Type, Claimed: true, ClaimSequence: item.claimSeq}
+	claim := claimRef{token: item.Token, seq: item.claimSeq} // every settlement is THIS claim's, never the handle's latest
 
 	// POST-RECLAIM CANCEL RE-READ (M18 ph87, BLOCKER-2 defense-in-depth): ClaimNext's in-txn cancel-gate
 	// terminalizes a LAPSED cancel-set row before offering it, but a cancel can land on a FRESH-pending
@@ -253,12 +298,11 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// would skip compensation.
 	if cancelled, cerr := store.isCancelRequested(ctx, item.WorkflowID); cerr == nil && cancelled &&
 		!store.mustFinishRollback(ctx, item.WorkflowID) {
-		_, _ = store.flipTerminalFenced(item.WorkflowID, wqCancelled) //nolint:errcheck // best-effort; token-guarded
+		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionCancelled, 0, false) // token-guarded
 		// A cancelled child is TERMINAL → wake its parent so the parent renders the outcome (INV-01)
 		// and does not park forever (F-P94-02). deliverSubWorkflowCompletion re-reads the now-cancelled
 		// state + fires only for a sub-workflow child (ParentID != "").
-		deliverSubWorkflowCompletion(store, item)
-		return true, nil // ran=true (we handled the item — terminalized cancelled, did not Execute)
+		return settled(res, d, serr, nil, deliverSubWorkflowCompletion(store, item)) // did not Execute
 	}
 
 	entry, ok := reg.lookup(item.Type)
@@ -267,7 +311,7 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 		// invariant violation (a registry mutated between Types() and lookup — a programmer error in the
 		// single-worker model). TERMINALIZE the claimed row (review ph81-F1: do NOT leak it `claimed` —
 		// every RunNext error path terminalizes so a live worker never strands a runnable item).
-		return failClaimedItem(store, item, fmt.Errorf("%w: claimed type %q is not registered (registry mutated mid-claim?)", ErrValidation, item.Type))
+		return failClaimedItem(store, res, claim, item, fmt.Errorf("%w: claimed type %q is not registered (registry mutated mid-claim?)", ErrValidation, item.Type))
 	}
 
 	// Build from the DURABLE queued input. A legacy Register'd type ignores it (input-ignoring adapter);
@@ -276,18 +320,18 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// on a re-claim the SAME durable input rebuilds an equivalent fresh graph (C5).
 	dag, ferr := entry.build(item.Input)
 	if ferr != nil {
-		return failClaimedItem(store, item, fmt.Errorf("%w: factory for type %q failed: %w", ErrValidation, item.Type, ferr))
+		return failClaimedItem(store, res, claim, item, fmt.Errorf("%w: factory for type %q failed: %w", ErrValidation, item.Type, ferr))
 	}
 	if dag == nil {
 		// A factory that returns (nil, nil) is a validation failure, caught BEFORE any action runs (C7) —
 		// never a nil-DAG drive. Mirrors the queue path's nil-child guard.
-		return failClaimedItem(store, item, fmt.Errorf("%w: factory for type %q returned a nil DAG", ErrValidation, item.Type))
+		return failClaimedItem(store, res, claim, item, fmt.Errorf("%w: factory for type %q returned a nil DAG", ErrValidation, item.Type))
 	}
 	// M26 R8: a queued child pinned to a definition version runs only on that version, checked before any of its
 	// actions. A worker whose registry builds another version fails the child loudly (its parent then renders
 	// the failure) rather than run a definition its parent did not expect.
 	if item.childVersion != "" && dag.DefinitionVersion() != item.childVersion {
-		return failClaimedItem(store, item, &ChildVersionMismatchError{ChildID: item.WorkflowID, Type: item.Type,
+		return failClaimedItem(store, res, claim, item, &ChildVersionMismatchError{ChildID: item.WorkflowID, Type: item.Type,
 			Expected: item.childVersion, Actual: dag.DefinitionVersion()})
 	}
 
@@ -309,16 +353,16 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 			// FRESH run — no prior journal → safe to seed the input.
 			seed := NewWorkflowData(item.WorkflowID)
 			if serr := seedInput(seed, item.Input); serr != nil {
-				return failClaimedItem(store, item, fmt.Errorf("%w: seed input for %q: %w", ErrValidation, item.WorkflowID, serr))
+				return failClaimedItem(store, res, claim, item, fmt.Errorf("%w: seed input for %q: %w", ErrValidation, item.WorkflowID, serr))
 			}
 			if sverr := store.Save(seed); sverr != nil {
 				// A transient seed-Save failure (ErrBusy/ErrIO under MP contention) must TERMINALIZE the row,
 				// not leak it `claimed` (review ph81-F2 — consistent with every other error path; retry is ph82).
-				return failClaimedItem(store, item, fmt.Errorf("seed save for %q: %w", item.WorkflowID, sverr))
+				return failClaimedItem(store, res, claim, item, fmt.Errorf("seed save for %q: %w", item.WorkflowID, sverr))
 			}
 		} else if lerr != nil && !errors.Is(lerr, ErrNotFound) {
 			// A non-not-found Load error (corrupt/IO) is a terminal failure — don't seed over a bad read.
-			return failClaimedItem(store, item, fmt.Errorf("seed freshness-check load for %q: %w", item.WorkflowID, lerr))
+			return failClaimedItem(store, res, claim, item, fmt.Errorf("seed freshness-check load for %q: %w", item.WorkflowID, lerr))
 		}
 		// else: a prior journal EXISTS (re-claim) → do NOT re-seed; Execute resumes from the committed frontier.
 	}
@@ -352,6 +396,7 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 	// bounded by the ceiling across the dispatch, not reset to 0 at each worker. depth 0 (a plain M17
 	// dispatch) seeds nothing → byte-unchanged.
 	w := &Workflow{dag: dag, WorkflowID: item.WorkflowID, Store: store, registry: reg}
+	res.Executed = true
 	execErr := w.Execute(withDepthSeed(runCtx, item.Depth))
 	close(done) // Execute returned → tell the watcher to exit (leak-free).
 	cancel()    // release the child ctx (idempotent; harmless if the watcher already cancelled).
@@ -372,24 +417,29 @@ func runNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, ho
 		// transient-infra retry budget → a coincident ErrBusy/ErrIO on its eventual terminalizing drive
 		// would wrongly dead-letter it instead of retrying. The retry budget is for FAILURES; a park
 		// (like a successful checkpoint) is not one, so it does not consume it. Best-effort.
-		_, _ = store.markWorkQueueParked(item.WorkflowID) //nolint:errcheck // best-effort; a failed mark only risks over-counting a slot, never a lost child
-		return true, nil                                  // ran=true (we drove it; it parked). The row stays claimed; TTL-lapse → reclaim → resume.
+		// A failed mark only risks over-counting a slot, never a lost child; it is reported as an unknown disposition.
+		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionParked, 0, true)
+		return settled(res, d, serr, nil, nil) // the row stays claimed; TTL-lapse → reclaim → resume.
 	}
 
 	if execErr != nil {
-		dispErr := disposeExecErr(store, item.WorkflowID, maxAttempts, execErr)
+		d, serr, note := disposeExecErr(store, item.WorkflowID, claim, maxAttempts, execErr)
 		// A sub-workflow child that reached a genuine TERMINAL disposition (done/failed/cancelled)
 		// must wake its parent — including on FAILURE, so the parent renders the fail verdict and does
 		// not park forever. A leave-claimed drain/reclaim does NOT fire (the child is not terminal; a
 		// later reclaim re-runs it and fires then). Signal-after-terminal (F-92-04): the disposition is
 		// durable before we deliver.
-		deliverSubWorkflowCompletion(store, item)
-		return true, dispErr
+		if note != nil {
+			execErr = errors.Join(execErr, note)
+		}
+		return settled(res, d, serr, execErr, deliverSubWorkflowCompletion(store, item))
 	}
-	_, _ = store.MarkDone(item.WorkflowID) //nolint:errcheck // ph80 CAS flip claimed->done (idempotent)
-	// The child is durably `done` → deliver the completion signal to the parent (if a sub-workflow).
-	deliverSubWorkflowCompletion(store, item)
-	return true, nil
+	// ph80 CAS flip claimed->done, with the claim's receipt (M26 R6). A failed or ambiguous flip is reported, never
+	// assumed: the run succeeded but its settlement is unconfirmed.
+	d, serr := settleAndRelease(store, item.WorkflowID, claim, DispositionDone, 0, true)
+	// The child is durably `done` → deliver the completion signal to the parent (if a sub-workflow). It reads the row,
+	// so it also fires after a committed settlement whose acknowledgement was lost.
+	return settled(res, d, serr, nil, deliverSubWorkflowCompletion(store, item))
 }
 
 // claimForRun claims the next runnable item for ownerID among the registered types — generically (host=="")
@@ -408,18 +458,16 @@ func claimForRun(store *SQLiteStore, ownerID, host, wantID string, types []strin
 // parent — parked on the child — was never woken to render the failure. deliverSubWorkflowCompletion
 // is a no-op for a plain M17 dispatch (ParentID == ""); for a child it fires now that the row is
 // terminal `failed`. Centralizing it means a NEW failure path cannot forget the wake.
-func failClaimedItem(store *SQLiteStore, item WorkItem, cause error) (bool, error) {
-	if _, mferr := store.MarkFailed(item.WorkflowID); mferr != nil {
-		// The terminalize itself FAULTED (store busy/IO): the row is NOT recorded `failed` — it stays
-		// `claimed` and is reclaimed on lease lapse. Do NOT report a clean recorded failure (§5A: a store
-		// failure must not be reported as a successfully recorded failure) — surface the persistence error
-		// JOINED with the cause so the strand is visible and the caller's retry/alerting can see the ErrIO/
-		// ErrBusy class. No completion is delivered: the child is not terminal, so deliverSubWorkflowCompletion
-		// would be a no-op, and firing it would wrongly wake the parent on an unrecorded failure.
-		return true, errors.Join(cause, fmt.Errorf("failed to record terminal failure for %q (row remains claimed; reclaimed on lease lapse): %w", item.WorkflowID, mferr))
+func failClaimedItem(store *SQLiteStore, res DispatchResult, claim claimRef, item WorkItem, cause error) (DispatchResult, error) {
+	d, serr := settleAndRelease(store, item.WorkflowID, claim, DispositionFailed, 0, false)
+	if serr != nil {
+		// The terminalize FAULTED or was not confirmed (§5A: never report an unconfirmed failure as recorded). A row
+		// still claimed is reclaimed on lease lapse.
+		serr = fmt.Errorf("failed to record terminal failure for %q: %w", item.WorkflowID, serr)
 	}
-	deliverSubWorkflowCompletion(store, item)
-	return true, cause
+	// Wake a waiting parent whenever the child IS terminal — even when the settlement's acknowledgement was lost (the
+	// wake re-reads the row and fires only for a terminal child; idempotent).
+	return settled(res, d, serr, cause, deliverSubWorkflowCompletion(store, item))
 }
 
 // deliverSubWorkflowCompletion delivers a bare completion trigger to a sub-workflow child's PARENT
@@ -436,22 +484,26 @@ func failClaimedItem(store *SQLiteStore, item WorkItem, cause error) (bool, erro
 // child — the parent can be re-driven and will re-check the child journal; a lost signal degrades to a
 // host re-drive, not a lost result. The parent's ph92 journal-gate is the validation: it completes ONLY for
 // ITS OWN deterministic child ID, so a misrouted/spurious signal → the parent re-parks, never a false wake.
-func deliverSubWorkflowCompletion(store *SQLiteStore, item WorkItem) {
+func deliverSubWorkflowCompletion(store *SQLiteStore, item WorkItem) error {
 	if item.ParentID == "" {
-		return // a plain M17 dispatch (no parent) → no completion signal.
+		return nil // a plain M17 dispatch (no parent) → no completion signal.
 	}
 	// Read the authoritative terminal state (the disposition may have left the row `claimed` on a
 	// drain/reclaim — do NOT signal then).
 	var state string
 	if err := store.db.QueryRowContext(context.Background(),
 		`SELECT state FROM work_queue WHERE workflow_id=?`, item.WorkflowID).Scan(&state); err != nil {
-		return // best-effort: a read error → the parent can re-drive later.
+		return fmt.Errorf("%w: read child %q: %w", ErrParentNotification, item.WorkflowID, err)
 	}
 	if state != wqDone && state != wqFailed && state != wqCancelled {
-		return // not terminal (leave-claimed) → a reclaim will re-run + fire.
+		return nil // not terminal (leave-claimed) → a reclaim will re-run + fire.
 	}
-	sigID := "subworkflow-complete:" + item.WorkflowID                                 // deterministic → idempotent by sig.ID
-	_ = store.DeliverSignal(item.ParentID, Signal{ID: sigID, Name: item.ParentSignal}) //nolint:errcheck // best-effort; a lost signal degrades to a parent re-drive
+	sigID := "subworkflow-complete:" + item.WorkflowID // deterministic → idempotent by sig.ID
+	if err := store.DeliverSignal(item.ParentID, Signal{ID: sigID, Name: item.ParentSignal}); err != nil {
+		// The child's disposition stands; a lost signal degrades to a parent re-drive. Reported, not swallowed (M26 R6).
+		return fmt.Errorf("%w: child %q to parent %q: %w", ErrParentNotification, item.WorkflowID, item.ParentID, err)
+	}
+	return nil
 }
 
 // cancelPollInterval is how often the ctx-watcher polls cancel_requested. 500ms: well under the default
@@ -504,7 +556,21 @@ func cancelWatcher(runCtx context.Context, cancel context.CancelFunc, done <-cha
 //     consuming: MarkFailed, never requeued. (If version-skew ever comes in-scope this flips to
 //     release-and-retry-elsewhere — documented for the record.)
 //   - DEFAULT = any UNCLASSIFIED error → dead-letter (fail-closed). Never route an unknown error to retry.
-func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, execErr error) error {
+//
+// It returns the confirmed disposition, the settlement error (non-nil = unconfirmed), and a note to join to the drive's
+// error (a requeue that failed before a confirmed dead-letter).
+func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAttempts int, execErr error) (d Disposition, settleErr, note error) {
+	leaveClaimed := func() (Disposition, error, error) { // no terminal write; the receipt says so (superseded if a newer claim exists)
+		d, err := store.settleClaim(workflowID, claim, DispositionLeftClaimed, 0, true)
+		return d, err, nil
+	}
+	deadLetter := func() (Disposition, error, error) {
+		d, err := settleAndRelease(store, workflowID, claim, DispositionFailed, 0, true)
+		if err == nil && d == DispositionFailed {
+			store.metrics.incDeadLetters() // only a flip that happened is a dead-letter (round-7 review)
+		}
+		return d, err, nil
+	}
 	// SUPERSEDED (ErrFencedOut) TAKES ABSOLUTE PRECEDENCE — abort SILENTLY, touch NO queue state (review
 	// ph82-F1). A fenced worker has LOST this workflow to a re-claimer B (D1's reclaim-broadening: A stalled
 	// past TTL, B reclaimed under a bumped token, the row stays `claimed` under B). A's checkpoint returned
@@ -516,7 +582,7 @@ func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, exec
 	// suspenders: even a mis-routed terminal write can't clobber a higher-token owner's row.)
 	if isSupersededError(execErr) {
 		store.metrics.incSupersededAborts() // OBS-MET-02 (nil-safe: no-op when metrics unset)
-		return execErr                      // lost the workflow to a re-claim → abort, leave the queue row to the live owner.
+		return leaveClaimed()               // lost the workflow to a re-claim → abort, leave the queue row to the live owner.
 	}
 	// GRACEFUL SHUTDOWN / DEADLINE is NOT a failure (review ph82-AF1, HIGH — data loss on the normal drain
 	// path). Pool.Run's drain cancels the ctx handed to the in-flight runNext → when the PARENT ctx is
@@ -561,7 +627,7 @@ func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, exec
 		finishedRollback := errors.Is(execErr, ErrRolledBack) || errors.As(execErr, &partial)
 		cancelled, cerr := store.isCancelRequested(context.Background(), workflowID)
 		if cerr != nil {
-			return execErr // intent unknown → settle nothing; leave claimed, a reclaim re-derives the outcome (round-7 review)
+			return leaveClaimed() // intent unknown → settle nothing; leave claimed, a reclaim re-derives the outcome (round-7 review)
 		}
 		if cancelled {
 			// A run whose journal is in rollback is settled only by the drive that FINISHED that rollback. One that
@@ -572,42 +638,49 @@ func disposeExecErr(store *SQLiteStore, workflowID string, maxAttempts int, exec
 			// unfinished — this drive's own result can.)
 			if !finishedRollback {
 				if rb, rerr := rollingBack(context.Background(), store.db, workflowID); rerr != nil || rb {
-					return execErr
+					return leaveClaimed()
 				}
 			}
-			_, _ = store.flipTerminalFenced(workflowID, wqCancelled) //nolint:errcheck // best-effort terminalize; a superseded flip is a fencing-safe 0-row no-op
-			return execErr                                           // operator-cancel → terminal cancelled (NOT a dead-letter; a distinct terminal disposition)
+			// operator-cancel → terminal cancelled (NOT a dead-letter; a distinct terminal disposition); a superseded
+			// flip is a fencing-safe 0-row no-op, reported as superseded.
+			d, err := store.settleClaim(workflowID, claim, DispositionCancelled, 0, true)
+			return d, err, nil
 		}
 		if finishedRollback {
 			// A shutdown/deadline triggered the saga and the rollback COMPLETED: there is nothing left to resume, so
 			// leaving it claimed would re-drive it forever (each reclaim reconstructs the same result) and hold its
 			// business key (round-6 review). It is settled `failed` — an undone run nobody cancelled, the same
 			// disposition as a rollback a node failure triggers; `cancelled` stays reserved for operator intent.
-			if flipped, _ := store.MarkFailed(workflowID); flipped { //nolint:errcheck // token-guarded; a superseded flip is a 0-row no-op
-				store.metrics.incDeadLetters() // only a flip that happened is a dead-letter (round-7 review)
-			}
-			return execErr
+			return deadLetter() // token-guarded; a superseded flip is a 0-row no-op
 		}
-		return execErr // no cancel intent → parent shutdown/deadline (AF1) → leave claimed for TTL-reclaim; no Release.
+		return leaveClaimed() // no cancel intent → parent shutdown/deadline (AF1) → leave claimed for TTL-reclaim; no Release.
 	}
 	if isRetryableInfra(execErr) {
-		requeued, rerr := store.MarkForRetry(workflowID, maxAttempts)
-		if rerr != nil {
-			// The requeue itself faulted (store error). Best-effort dead-letter so the row can't strand
-			// `claimed`; surface the ORIGINAL execErr (the run's real failure), not the requeue fault.
-			_, _ = store.MarkFailed(workflowID) //nolint:errcheck // terminalize; requeue faulted
-			store.metrics.incDeadLetters()      // review ph86-F2: this IS a dead-letter (terminal MarkFailed) — count it (nil-safe)
-			return execErr
-		}
-		if requeued {
-			store.metrics.incRetriesAttempted() // OBS-MET-03 retry event (nil-safe)
-			return execErr                      // back to pending under budget — a sibling (or this worker) re-claims + retries.
+		d, rerr := settleAndRelease(store, workflowID, claim, DispositionRequeued, maxAttempts, true)
+		switch {
+		case rerr == nil: // requeued, or superseded
+			if d == DispositionRequeued {
+				store.metrics.incRetriesAttempted() // OBS-MET-03 retry event (nil-safe)
+			}
+			return d, nil, nil // back to pending under budget — a sibling (or this worker) re-claims + retries.
+		case !errors.Is(rerr, errNotSettled):
+			// The requeue's outcome is unknown. A fenced dead-letter that lands proves the requeue did not (the row
+			// was still claimed under this claim) and stops the row stranding `claimed`; otherwise it stays unknown.
+			// Either way the requeue failure stays in the error chain.
+			// Only a CONFIRMED fallback resolves it. A dead-letter that lands proves the requeue did not (the row was
+			// still claimed by this claim). A confirmed supersession does too: settleClaim confirms it from this claim's
+			// own receipt, which a committed requeue would have closed as requeued in its own transaction. A receipt
+			// that says requeued (the requeue committed; its reply was lost) settles nothing: the outcome stays
+			// unknown, to be reconciled from the receipt.
+			d, ferr, note := deadLetter()
+			if ferr == nil {
+				return d, nil, errors.Join(fmt.Errorf("requeue failed: %w", rerr), note)
+			}
+			return DispositionUnknown, errors.Join(rerr, ferr), note
 		}
 		// budget exhausted → fall through to dead-letter.
 	}
-	_, _ = store.MarkFailed(workflowID) //nolint:errcheck // poison / drift / unclassified / budget-spent
-	store.metrics.incDeadLetters()      // OBS-MET-03 dead-letter event (nil-safe)
-	return execErr
+	return deadLetter() // poison / drift / unclassified / budget-spent
 }
 
 // isRetryableInfra reports whether an Execute failure is a TRANSIENT INFRASTRUCTURE fault worth retrying

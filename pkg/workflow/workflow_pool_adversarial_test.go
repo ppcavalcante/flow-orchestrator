@@ -177,7 +177,7 @@ func TestAdversarial_KillStorm_SingleWorkflow_ExactlyOnce(t *testing.T) {
 					// superseded — do NOT terminalize (disposeExecErr policy). Loop to maybe re-claim.
 				default:
 					otherErr.Add(1)
-					_ = disposeExecErr(s, item.WorkflowID, 3, xerr) //nolint:errcheck // dispose sets queue state; return ignored
+					_ = disposeErr(s, item.WorkflowID, 3, xerr) //nolint:errcheck // dispose sets queue state; return ignored
 				}
 				time.Sleep(time.Duration(rng.Intn(3)) * time.Millisecond)
 			}
@@ -403,7 +403,7 @@ func TestAdversarial_RetryClassifier_BoundExact(t *testing.T) {
 		drives++
 		require.LessOrEqual(t, drives, maxAttempts, "transient retry is bounded by maxAttempts (drive %d)", drives)
 		// Simulate a transient infra fault (bare ErrBusy — NOT wrapped in an *ExecutionError → retryable).
-		disp := disposeExecErr(s, item.WorkflowID, maxAttempts, fmt.Errorf("%w: transient", ErrBusy))
+		disp := disposeErr(s, item.WorkflowID, maxAttempts, fmt.Errorf("%w: transient", ErrBusy))
 		require.ErrorIs(t, disp, ErrBusy, "disposeExecErr always surfaces the original error")
 		// After each dispose the row is either back to pending (requeued) or terminal failed (budget spent).
 	}
@@ -419,7 +419,7 @@ func TestAdversarial_RetryClassifier_BoundExact(t *testing.T) {
 	// A node-logic failure surfaces as an *ExecutionError — poison, classified first, never retryable.
 	poisonErr := &ExecutionError{FailedNodes: []NodeError{{NodeName: "n0", Err: fmt.Errorf("%w: bad", ErrExecutionFailed)}}}
 	require.False(t, isRetryableInfra(poisonErr), "an *ExecutionError is poison — never retryable")
-	disp := disposeExecErr(s, pItem.WorkflowID, maxAttempts, poisonErr)
+	disp := disposeErr(s, pItem.WorkflowID, maxAttempts, poisonErr)
 	require.ErrorIs(t, disp, ErrExecutionFailed)
 	require.Equal(t, wqFailed, stateOf(t, s, "poison"), "poison dead-letters on the FIRST drive (no retry)")
 	// Confirm it is NOT re-claimable (terminal).
@@ -737,7 +737,7 @@ func TestAdversarial_GracefulDrainMidFlight_DeadLettersHealthyWork(t *testing.T)
 	require.NotErrorIs(t, xerr, ErrFencedOut, "this is a cancel, NOT a supersede — disposeExecErr must not treat it as poison")
 
 	// Drive the EXACT pool error path (runWorker → runNext → disposeExecErr with the pool's maxAttempts).
-	_ = disposeExecErr(s, item.WorkflowID, 5, xerr) //nolint:errcheck // dispose sets queue state; return ignored
+	_ = disposeErr(s, item.WorkflowID, 5, xerr) //nolint:errcheck // dispose sets queue state; return ignored
 
 	st := stateOf(t, s, "wf")
 	// EXPECTED (the oracle = the moat, at-least-once-from-committed-frontier): a drained item is resumable,

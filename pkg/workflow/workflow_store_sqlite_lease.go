@@ -169,6 +169,9 @@ func withSQLiteLeaseTTL(ttl time.Duration) SQLiteOption {
 // Guarded by mu (uniform with shadow/ckptCount).
 func (s *SQLiteStore) setToken(workflowID string, token FencingToken) {
 	s.mu.Lock()
+	if s.tokenState[workflowID] != token {
+		delete(s.claimSeqs, workflowID) // a new token ends the handle's queue claim
+	}
 	s.tokenState[workflowID] = token
 	s.mu.Unlock()
 }
@@ -265,6 +268,13 @@ var _ ClaimStore = (*SQLiteStore)(nil)
 // caller does that AFTER a successful Commit, so a rolled-back claim never leaves a stale token).
 // Returns ErrClaimLost when the workflow is held by a LIVE lease under a DIFFERENT owner.
 func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, ownerID string) (FencingToken, error) {
+	return s.claimLockedFresh(ctx, tx, workflowID, ownerID, false)
+}
+
+// claimLockedFresh is claimLocked; with fresh, a same-owner refresh of a live lease ALSO issues a new token (M26 R6): a
+// queue claim is a new claim incarnation, so it must fence every earlier one — including another handle, or an earlier
+// claim, of the same owner — and a token then names exactly one claim.
+func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflowID, ownerID string, fresh bool) (FencingToken, error) {
 	var (
 		curOwner  string
 		curExpiry int64
@@ -294,6 +304,14 @@ func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, o
 			`UPDATE leases SET owner_id=?, expiry=?, fencing_token=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`,
 			ownerID, s.leaseExpiryNanos(), int64(token), workflowID); err != nil {
 			return 0, fmt.Errorf("%w: claim reclaim: %w", ErrIO, err)
+		}
+		return token, nil
+	case curOwner == ownerID && fresh:
+		token := curToken + 1
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE leases SET expiry=?, fencing_token=?, lease_rev = lease_rev + 1 WHERE workflow_id=?`,
+			s.leaseExpiryNanos(), int64(token), workflowID); err != nil {
+			return 0, fmt.Errorf("%w: claim refresh: %w", ErrIO, err)
 		}
 		return token, nil
 	case curOwner == ownerID:
@@ -362,6 +380,9 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 		return 0, classifyTxErr("claim commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}
 	committed = true
+	if s.tokenState[workflowID] != token {
+		delete(s.claimSeqs, workflowID) // a new token ends the handle's queue claim; a same-token refresh keeps it
+	}
 	s.tokenState[workflowID] = token // in-process token for the checkpoint CAS (mu held)
 	return token, nil
 }
@@ -424,6 +445,7 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 	// this handle's newer claim (M26 review — it made the new owner's MarkDone a silent no-op).
 	if s.tokenState[workflowID] == token {
 		delete(s.tokenState, workflowID)
+		delete(s.claimSeqs, workflowID)
 	}
 	return nil
 }

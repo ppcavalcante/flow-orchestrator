@@ -451,6 +451,46 @@ Read-only recovery/inspection over the durable queue row, independent of any jou
   continuing that sweep — run a **fresh sweep**, or track ids and re-`InspectSubmission` them, where
   concurrent completeness matters. Do not log raw submission `Input` (it is opaque caller payload).
 
+## Dispatch results and receipts (added M26)
+
+`RunNext` says only whether it drove something. `RunNextResult` says **which item** it claimed and **what it
+did with it**:
+
+```go
+res, err := workflow.RunNextResult(ctx, store, reg, "worker-1")
+// res.WorkflowID, res.Type, res.Claimed, res.Executed, res.Disposition, res.ClaimSequence
+```
+
+- **Every claim is reported**, including one whose factory, seed, pre-drive cancellation or execution failed.
+  An empty registry or no eligible item is `DispositionNoWork` with no id; a claim error is an error, never
+  an empty poll.
+- **`Disposition`** is `Done`, `Failed`, `Cancelled`, `Requeued`, `Parked`, `LeftClaimed` (no terminal
+  write — a graceful drain, unknown cancel intent, an unfinished rollback, a lapsed lease nobody took) or
+  `Superseded` (a newer claim of the item exists). It is reported **only from the fenced state change that
+  made it**: never inferred from a nil action error, a checkpoint, the clock or another worker's completion.
+  A stale owner racing a successor reports `Superseded`, never the successor's `Done`.
+- **An unconfirmed settlement** (its write failed or its commit acknowledgement was lost) returns the id, the
+  claim sequence, `DispositionUnknown` and a `*DispositionUnknownError` (`ErrDispositionUnknown`) that wraps
+  both the store error and the drive's own error. Reconcile before retrying.
+- **`Executed`** says the drive entered `Workflow.Execute`; it does not assert that an action ran.
+
+**Receipts.** Every claim — by any binary, through any claim path — opens a durable receipt with a
+store-issued `ClaimSequence` (never reused; independent of retry counters, which can reset). The receipt is
+closed **by the state change itself** (database triggers on the queue row, so an older binary's done, failed,
+cancelled, requeue or park is recorded too), and a dispatch confirms its own receipt inside that transaction —
+settling only the exact claim it made, never a later claim on the same store handle. A newer claim marks older
+open receipts `Superseded`. A closed receipt is never rewritten. So a reply lost in transit is recoverable:
+
+```go
+r, err := store.DispatchOutcome(ctx, res.WorkflowID, res.ClaimSequence) // one claim; ErrNotFound if none
+rs, err := store.DispatchHistory(ctx, "worker-1", afterSeq, 100)       // this owner's claims, oldest first
+```
+
+An open receipt reads `DispositionUnknown`. Receipts are kept until pruning (a later item) removes them.
+A completion signal to a parent is separate from the child's recorded disposition: a failed notification
+does not change it, and is returned joined to the result as `ErrParentNotification`. The parent is woken
+whenever the child is terminal — even when the child's own settlement reply was lost. `Pool` workers share the same path; `WithResultObserver` reports every dispatch they make.
+
 ## Keyed admission — one active run per business key (added M26)
 
 A recurring business job is often started by several racing triggers — a timer, an operator, a CLI —

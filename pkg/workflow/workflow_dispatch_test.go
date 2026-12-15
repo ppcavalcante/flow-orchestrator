@@ -196,9 +196,11 @@ func TestRunNext_ReconciliationSeam_Idempotent(t *testing.T) {
 	// already-complete journal, and terminalizes the row — proving the drive is idempotent + the CAS flip
 	// fires exactly once, WITHOUT needing ph82's queue-reclaim. This mirrors the M16 token-seam structure.
 	clk.Advance(6 * time.Second)
-	tokB, err := s.Claim(context.Background(), "wf", "B") // B re-claims the lapsed LEASE → token 2 (fences A)
+	// Since ph82 the lapsed claimed row IS re-claimable through ClaimNext, and since M26 R6 only a queue claim
+	// (token + its own receipt) can settle the row — a bare lease Claim settles nothing.
+	itB, err := s.ClaimNext("B") // B re-claims the lapsed claim → token 2 (fences A)
 	require.NoError(t, err)
-	require.Equal(t, FencingToken(2), tokB, "the lapsed lease re-claim bumped the token (A fenced)")
+	require.Equal(t, FencingToken(2), itB.Token, "the lapsed re-claim bumped the token (A fenced)")
 
 	// B rebuilds the DAG (same registry) + re-Executes on the SAME store (checkpoint CAS reads token 2).
 	dag, ferr := reg.entries["chain"].build(nil)
@@ -380,7 +382,7 @@ func TestFencedWorker_StructuralTokenGuard(t *testing.T) {
 	s := fenceReclaimSetup(t)
 
 	// A holds the STALE token 1 (B's reclaim bumped durable current to 2). Model A's view + attempt the flips.
-	s.setToken("wf", 1)
+	s.restoreQueueClaimForTest(t, "wf", 1)
 	flipped, err := s.MarkFailed("wf")
 	require.NoError(t, err)
 	require.False(t, flipped, "guard(i): A's stale-token MarkFailed is a 0-row no-op — cannot flip B's row to failed")
@@ -392,7 +394,7 @@ func TestFencedWorker_StructuralTokenGuard(t *testing.T) {
 	require.Equal(t, wqClaimed, wqState(t, s, "wf"), "row STILL claimed (B's) — not requeued out from under B")
 
 	// B (current token 2) terminalizes its OWN row normally — proving the guard blocks ONLY the stale worker.
-	s.setToken("wf", 2)
+	s.restoreQueueClaimForTest(t, "wf", 2)
 	flipped, err = s.MarkDone("wf")
 	require.NoError(t, err)
 	require.True(t, flipped, "B (current token) terminalizes its own row → done")
@@ -412,15 +414,18 @@ func TestFencedWorker_ClassifierAborts(t *testing.T) {
 	// real reclaim A holds the stale token; we hold current here precisely to DISARM guard (i) and prove the
 	// classifier stands on its own — otherwise guard (i) would mask a broken classifier, the defense-in-depth
 	// vacuity trap, [[guard-must-bite-seed-the-break]].)
-	s.setToken("wf", 2)
-	derr := disposeExecErr(s, "wf", defaultMaxAttempts, fmt.Errorf("checkpoint: %w", ErrFencedOut))
+	s.restoreQueueClaimForTest(t, "wf", 2)
+	derr := disposeErr(s, "wf", defaultMaxAttempts, fmt.Errorf("checkpoint: %w", ErrFencedOut))
 	require.ErrorIs(t, derr, ErrFencedOut, "the superseded error is surfaced")
 	require.Equal(t, wqClaimed, wqState(t, s, "wf"),
 		"guard(ii): ErrFencedOut → disposeExecErr aborts, NO queue transition — even though the current token would ALLOW a flip")
 
 	// Control: with the SAME current token, a NON-superseded error (poison) DOES flip (proving the guard is
-	// specific to ErrFencedOut, not blocking all transitions — the assert above isn't vacuously true).
-	control := disposeExecErr(s, "wf", defaultMaxAttempts, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("boom")}}))
+	// specific to ErrFencedOut, not blocking all transitions — the assert above isn't vacuously true). A claim
+	// settles once (M26 R6: the abort above recorded it left-claimed), so the control runs on an identical setup.
+	s = fenceReclaimSetup(t)
+	s.restoreQueueClaimForTest(t, "wf", 2)
+	control := disposeErr(s, "wf", defaultMaxAttempts, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("boom")}}))
 	require.Error(t, control)
 	require.Equal(t, wqFailed, wqState(t, s, "wf"), "control: a poison *ExecutionError under the SAME token DOES MarkFailed — the abort is ErrFencedOut-specific")
 }
@@ -460,8 +465,8 @@ func TestMarkForRetry_Boundaries(t *testing.T) {
 		require.Equal(t, wqPending, wqState(t, s, "wf"))
 	})
 	t.Run("stale_token_noop", func(t *testing.T) {
-		s := fenceReclaimSetup(t) // A(token1) fenced, B(token2) owns the claimed row
-		s.setToken("wf", 1)       // model stale A
+		s := fenceReclaimSetup(t)              // A(token1) fenced, B(token2) owns the claimed row
+		s.restoreQueueClaimForTest(t, "wf", 1) // model stale A
 		requeued, err := s.MarkForRetry("wf", 99)
 		require.NoError(t, err)
 		require.False(t, requeued, "guard: a stale-token requeue is a no-op — cannot requeue B's row")
@@ -497,7 +502,7 @@ func TestDisposeExecErr_Classification(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := claimFresh(t)
-			require.Error(t, disposeExecErr(s, "wf", 3, tc.err), "disposeExecErr always surfaces the run failure")
+			require.Error(t, disposeErr(s, "wf", 3, tc.err), "disposeExecErr always surfaces the run failure")
 			require.Equal(t, tc.final, wqState(t, s, "wf"), tc.name)
 		})
 	}
@@ -506,7 +511,7 @@ func TestDisposeExecErr_Classification(t *testing.T) {
 	// ExecutionError.Unwrap exposes the cause to errors.Is, so this pins the errors.As-first ordering.
 	t.Run("ExecutionError_wrapping_ErrIO_is_poison_not_retry", func(t *testing.T) {
 		s := claimFresh(t)
-		require.Error(t, disposeExecErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node io: %w", ErrIO)}})))
+		require.Error(t, disposeErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node io: %w", ErrIO)}})))
 		require.Equal(t, wqFailed, wqState(t, s, "wf"), "a node failing with an ErrIO cause is STILL poison (errors.As(*ExecutionError) first) — NOT requeued")
 	})
 
@@ -519,12 +524,12 @@ func TestDisposeExecErr_Classification(t *testing.T) {
 	// Seed-break: drop the `!errors.As(&xe)` gate on the cancel-guard → these two flip to wqClaimed → redden.
 	t.Run("ExecutionError_wrapping_DeadlineExceeded_is_poison_not_shutdown", func(t *testing.T) {
 		s := claimFresh(t)
-		require.Error(t, disposeExecErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node deadline: %w", context.DeadlineExceeded)}})))
+		require.Error(t, disposeErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node deadline: %w", context.DeadlineExceeded)}})))
 		require.Equal(t, wqFailed, wqState(t, s, "wf"), "a node failing via its OWN deadline is POISON (errors.As first), NOT a shutdown — dead-lettered, never left-claimed (would loop forever)")
 	})
 	t.Run("ExecutionError_wrapping_Canceled_is_poison_not_shutdown", func(t *testing.T) {
 		s := claimFresh(t)
-		require.Error(t, disposeExecErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node cancel: %w", context.Canceled)}})))
+		require.Error(t, disposeErr(s, "wf", 3, newExecutionError([]NodeError{{NodeName: "n", Err: fmt.Errorf("node cancel: %w", context.Canceled)}})))
 		require.Equal(t, wqFailed, wqState(t, s, "wf"), "a node failing via its OWN cancel is POISON (errors.As first), NOT a shutdown — dead-lettered")
 	})
 
@@ -533,7 +538,7 @@ func TestDisposeExecErr_Classification(t *testing.T) {
 	// real target after the poison-first gate.
 	t.Run("bare_Canceled_is_shutdown_leaves_claimed", func(t *testing.T) {
 		s := claimFresh(t)
-		require.Error(t, disposeExecErr(s, "wf", 3, fmt.Errorf("workflow cancelled during level 0: %w", context.Canceled)))
+		require.Error(t, disposeErr(s, "wf", 3, fmt.Errorf("workflow cancelled during level 0: %w", context.Canceled)))
 		require.Equal(t, wqClaimed, wqState(t, s, "wf"), "a bare parent-ctx shutdown leaves the row claimed for TTL-reclaim (at-least-once), NOT failed")
 	})
 }
@@ -624,4 +629,20 @@ func idsOf(items []PendingItem) []string {
 		out[i] = it.WorkflowID
 	}
 	return out
+}
+
+// disposeErr runs disposeExecErr and returns the drive's error, as the pre-R6 disposeExecErr did; the
+// settlement's own result is covered by the R6 dispatch-result tests.
+func disposeErr(s *SQLiteStore, workflowID string, maxAttempts int, execErr error) error {
+	_, _, _ = disposeExecErr(s, workflowID, s.handleClaim(workflowID), maxAttempts, execErr) //nolint:errcheck,dogsled // see above
+	return execErr
+}
+
+func (s *SQLiteStore) restoreQueueClaimForTest(t *testing.T, id string, tok FencingToken) {
+	t.Helper()
+	var seq uint64
+	require.NoError(t, s.db.QueryRow("SELECT claim_seq FROM dispatch_receipts WHERE workflow_id=? AND token=?", id, int64(tok)).Scan(&seq))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tokenState[id], s.claimSeqs[id] = tok, seq
 }

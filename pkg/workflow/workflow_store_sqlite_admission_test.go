@@ -237,9 +237,17 @@ func TestEnqueueOrJoin_KeyHeldUntilCommittedTerminal(t *testing.T) {
 	require.True(t, requested)
 	mustJoin("cancel-requested (draining)")
 
+	// The park settled w1's claim (a claim settles once, M26 R6), so w1 cannot also fail it: the drain belongs to the
+	// next claim. Once w1's lease lapses, the reclaim scan terminalizes the cancel-requested row cancelled.
 	flipped, err := s.MarkFailed("run-1")
 	require.NoError(t, err)
-	require.True(t, flipped)
+	require.False(t, flipped, "a settled (parked) claim settles nothing more")
+	mustJoin("parked claim cannot settle again")
+	_, err = s.db.Exec(`UPDATE leases SET expiry=1, lease_rev=lease_rev+1 WHERE workflow_id='run-1'`)
+	require.NoError(t, err)
+	_, err = s.ClaimNext("w2", "job")
+	require.ErrorIs(t, err, ErrNoWork, "the reclaim drained the cancel-requested row instead of claiming it")
+	require.Equal(t, wqCancelled, wqState(t, s, "run-1"))
 	require.Equal(t, AdmissionResult{WorkflowID: "run-2", Created: true}, admit(t, s, "r2", "run-2", "k", nil), "terminal released the key")
 
 	// Delayed retry (claimed -> pending) keeps holding it.

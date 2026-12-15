@@ -229,6 +229,11 @@ type SQLiteStore struct {
 	// ph67, does not apply). Still guarded by mu (uniform with shadow/ckptCount). Empty +
 	// unused when mp=false (the CAS is mp-gated), so the single-process path is untouched.
 	tokenState map[string]FencingToken
+	// claimSeqs (M26 R6): the receipt sequence of this handle's current queue claim per workflow (mu).
+	claimSeqs map[string]uint64
+	// settleFaultForTest (tests only) runs at "begin" (before the settlement transaction) and may inject a settlement
+	// fault at "commit" (the write fails; rolled back) or "ack" (committed, but the reply is lost). Set before use.
+	settleFaultForTest func(stage string) error
 	// M16 (ph75): clock + leaseTTL govern the LEASE liveness only (Claim/Renew expiry +
 	// renew-on-checkpoint). Default clock = SystemClock; tests inject a FakeClock to make
 	// lease-lapse deterministic. DEC-M16-D3: expiry is a LIVENESS heuristic read through the
@@ -384,6 +389,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: journal revision schema: %w", ErrIO, err)
 	}
+	if _, err := db.ExecContext(ctx, dispatchReceiptSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: dispatch receipt schema: %w", ErrIO, err)
+	}
 	if _, err := db.ExecContext(ctx, childVersionSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: child version schema: %w", ErrIO, err)
@@ -408,6 +417,7 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		dur:        dur,
 		ckptCount:  make(map[string]uint),
 		tokenState: make(map[string]FencingToken),
+		claimSeqs:  make(map[string]uint64),
 		clock:      clock,
 		leaseTTL:   leaseTTL,
 		metrics:    dur.dispatchMetrics,

@@ -43,6 +43,8 @@ type WorkItem struct {
 	// childVersion (M26 R8) is the definition version a queued child's parent pinned ("" = unpinned);
 	// RunNext refuses to drive a definition of any other version.
 	childVersion string
+	// claimSeq (M26 R6) is the claim's dispatch-receipt sequence.
+	claimSeq uint64
 }
 
 // Enqueue durably submits workflowID for dispatch as a `pending` work_queue row of the given type.
@@ -516,7 +518,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// Claim the M16 fencing lease for this id INSIDE this txn (the sole safety arbiter, untouched).
 		// A lapsed-`claimed` reclaim → claimLocked bumps the token (fencing the dead/stalled owner); a
 		// row whose lease re-lived under another owner since the scan → ErrClaimLost → skip.
-		token, claimErr := s.claimLocked(ctx, tx, wf, ownerID)
+		token, claimErr := s.claimLockedFresh(ctx, tx, wf, ownerID, true)
 		if errors.Is(claimErr, ErrClaimLost) {
 			tried = append(tried, wf) // a live foreign lease → skip this id, re-scan the rest in-txn.
 			continue
@@ -593,6 +595,10 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// a reclaimed lapsed row that WAS parked (a re-offered sub-workflow child) is now running again under a
 		// fresh token, so it re-occupies a running slot → parked MUST return to NULL (else it would stay excluded
 		// from the cap COUNT forever, a slot leak). Riding the same flip UPDATE keeps it atomic with the claim.
+		prevSeq, seqErr := maxClaimSeq(ctx, tx, wf)
+		if seqErr != nil {
+			return WorkItem{}, seqErr
+		}
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
 				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1
@@ -614,11 +620,16 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 				ErrCorruptData, state, wf)
 		}
 
+		claimSeq, seqErr := readClaimSeq(ctx, tx, wf, ownerID, token, prevSeq)
+		if seqErr != nil {
+			return WorkItem{}, seqErr
+		}
 		if err := tx.Commit(); err != nil {
 			return WorkItem{}, classifyTxErr("claimnext commit", err)
 		}
 		committed = true
 		s.tokenState[wf] = token // in-process fencing token for the checkpoint CAS (mu held).
+		s.claimSeqs[wf] = claimSeq
 		if state == wqClaimed && s.metrics != nil {
 			// RECLAIM-AFTER-DEATH (OBS-MET-01): the scanned row was `claimed` (not pending) → a lapsed-claimed
 			// row was re-claimed by this live worker (a dead/stalled owner's item taken over under a bumped
@@ -626,7 +637,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			s.metrics.incReclaimAfterDeath()
 		}
 		return WorkItem{WorkflowID: wf, Type: typ, Input: input, Token: token, ParentID: parentID.String, ParentSignal: parentSignal.String, Depth: depth,
-			childVersion: childVersionCol.String}, nil
+			childVersion: childVersionCol.String, claimSeq: claimSeq}, nil
 	}
 }
 
@@ -761,6 +772,9 @@ func (s *SQLiteStore) flipTerminalAndRelease(workflowID, to string) (bool, error
 // auto-commit UPDATE as the state CAS (one statement → atomic, no TOCTOU). A held==0 (non-claimed drive,
 // e.g. single-process default) means "no claim to fence" → the guard degenerates to the plain state CAS
 // (the leases subquery is skipped). Single-process (non-mp) uses the plain flipState (no leases table).
+// terminalDisposition maps a terminal work_queue state to the disposition that records it.
+var terminalDisposition = map[string]Disposition{wqDone: DispositionDone, wqFailed: DispositionFailed, wqCancelled: DispositionCancelled}
+
 func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	if !s.dur.mp {
 		return s.flipState(workflowID, wqClaimed, to) // single-process: no fencing, plain state CAS.
@@ -770,9 +784,9 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	}
 	ctx := context.Background()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	held := s.tokenState[workflowID]
 	if held == 0 {
+		defer s.mu.Unlock()
 		// No claim of ours to fence (a non-claimed mp drive) → state CAS, inline under the held lock — but NEVER
 		// while an owner holds the lease (M26 reviews): a handle that holds no claim must not terminalize a run
 		// another owner is driving. A LAPSED lease is not proof the owner is gone — a slow owner can still renew
@@ -790,28 +804,17 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	}
 	// TOKEN-GUARDED: flip claimed→terminal ONLY IF we still hold the current token (no re-claim bumped it
 	// past us). A superseded worker (held < durable current) matches 0 rows → a no-op, never clobbers B.
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1
-		 WHERE workflow_id=? AND state=?
-		   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token <= ?)`,
-		to, unixNanoNow(), workflowID, wqClaimed, int64(held))
+	s.mu.Unlock()
+	// M26 R6: a claimed handle settles through settleClaim, which also closes the claim's dispatch receipt in the
+	// same transaction; a zero-row CAS (superseded, or no longer claimed) reports false as before.
+	d, err := s.settleClaim(workflowID, s.handleClaim(workflowID), terminalDisposition[to], 0, false)
+	if errors.Is(err, errNotSettled) {
+		return false, nil
+	}
 	if err != nil {
-		return false, classifyTxErr("workqueue terminal fenced", err)
+		return false, err
 	}
-	n, _ := res.RowsAffected() //nolint:errcheck // modernc always returns it
-	if n == 0 && s.metrics != nil {
-		// FENCE-REJECTION (OBS-MET-02): a token-guarded flip matching 0 rows has TWO causes (review
-		// ph86-F3): (a) a GENUINE fence-rejection — the row is STILL `claimed` but our token is stale
-		// (a re-claim bumped past us, the EXISTS guard fails); OR (b) a BENIGN already-terminal no-op — a
-		// live owner (held != 0) double-flips an already-terminal row (state != `claimed`). Only (a) is a
-		// fence-rejection. Distinguish by re-reading the row's state (only on this rare 0-row+metrics path,
-		// so no hot-path cost): count ONLY when the row is still `claimed`.
-		var cur string
-		if serr := s.db.QueryRowContext(ctx, `SELECT state FROM work_queue WHERE workflow_id=?`, workflowID).Scan(&cur); serr == nil && cur == wqClaimed {
-			s.metrics.incFenceRejections()
-		}
-	}
-	return n == 1, nil
+	return d == terminalDisposition[to], nil
 }
 
 // MarkForRetry attempts to requeue a claimed work item for another attempt (M17 ph82, DF-4 retry policy).
@@ -830,36 +833,18 @@ func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued
 	if err := validateWorkflowID(workflowID); err != nil {
 		return false, err
 	}
-	ctx := context.Background()
-	s.mu.Lock()
-	held := s.tokenState[workflowID]
-	// TOKEN-GUARDED requeue (review ph82-F1, structural): requeue claimed→pending ONLY IF this process
-	// still holds the current fencing token — a superseded worker (held < durable current, or held==0 =
-	// no claim) matches 0 rows → a no-op, never requeues a live reclaimer's row out from under it. The
-	// guard rides the SAME auto-commit UPDATE as the state+attempts CAS (atomic, no TOCTOU). A superseded A
-	// is already caught in disposeExecErr (ErrFencedOut → abort before MarkForRetry); this is the belt.
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1
-		 WHERE workflow_id=? AND state='claimed' AND attempts < ?
-		   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token <= ?)`,
-		unixNanoNow(), workflowID, maxAttempts, int64(held))
-	if err != nil {
-		s.mu.Unlock()
-		return false, classifyTxErr("markforretry", err)
+	held := s.heldToken(workflowID)
+	if held == 0 {
+		return false, nil // no claim of ours to requeue
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		s.mu.Unlock()
-		return false, fmt.Errorf("%w: markforretry rows: %w", ErrIO, err)
+	d, err := s.settleClaim(workflowID, s.handleClaim(workflowID), DispositionRequeued, maxAttempts, false) // M26 R6
+	if errors.Is(err, errNotSettled) {
+		return false, nil // budget exhausted or not claimed → caller dead-letters via MarkFailed.
 	}
-	s.mu.Unlock()
-	if n == 0 {
-		return false, nil // budget exhausted, not claimed, OR superseded → caller dead-letters via MarkFailed.
+	if err != nil || d != DispositionRequeued {
+		return false, err // superseded → false; caller's MarkFailed is a fenced 0-row no-op.
 	}
-	if held != 0 {
-		_ = s.Release(workflowID, held) //nolint:errcheck // best-effort; TTL lapse is the backstop.
-	}
-	return true, nil
+	return true, nil // the settlement released the lease in its own transaction
 }
 
 // CancelPending cancels a PENDING work item (CAS-guarded: only from `pending` → `cancelled`).
@@ -891,24 +876,18 @@ func (s *SQLiteStore) CancelPending(workflowID string) (bool, error) {
 // the guard degenerates to the plain state CAS (the leases subquery is skipped), byte-unchanged there.
 func (s *SQLiteStore) markWorkQueueParked(workflowID string) (marked bool, err error) {
 	ctx := context.Background()
+	if held := s.heldToken(workflowID); held != 0 {
+		d, serr := s.settleClaim(workflowID, s.handleClaim(workflowID), DispositionParked, 0, false) // M26 R6
+		if errors.Is(serr, errNotSettled) {
+			return false, nil
+		}
+		return d == DispositionParked, serr
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	held := s.tokenState[workflowID]
-	var res sql.Result
-	if held == 0 {
-		// No claim of ours to fence (single-process / non-mp) → plain state CAS.
-		res, err = s.db.ExecContext(ctx,
-			`UPDATE work_queue SET attempts=0, parked=?, updated_at=? WHERE workflow_id=? AND state='claimed'`,
-			unixNanoNow(), unixNanoNow(), workflowID)
-	} else {
-		// TOKEN-GUARDED: park-mark ONLY IF we still hold the current token (no re-claim bumped past us). A
-		// superseded worker (held < durable current) matches 0 rows → a no-op, never masks the reclaimer's slot.
-		res, err = s.db.ExecContext(ctx,
-			`UPDATE work_queue SET attempts=0, parked=?, updated_at=?
-			 WHERE workflow_id=? AND state='claimed'
-			   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token <= ?)`,
-			unixNanoNow(), unixNanoNow(), workflowID, int64(held))
-	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE work_queue SET attempts=0, parked=?, updated_at=? WHERE workflow_id=? AND state='claimed'`,
+		unixNanoNow(), unixNanoNow(), workflowID)
 	if err != nil {
 		return false, classifyTxErr("mark parked", err)
 	}

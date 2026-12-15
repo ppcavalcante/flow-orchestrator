@@ -32,6 +32,10 @@ CONSTANTS
     TerminalReclaimBlocked,  \* TRUE = C2 real model (reclaim excludes terminal); FALSE = SEED-BREAK -> NoReclaimOfTerminal Falsifies
     ReclaimEnabled,          \* TRUE = the reclaim path exists (real); FALSE = SEED-BREAK (no reclaim) -> NoLostWork Falsifies
     WinnerUnique,            \* TRUE = a fresh claim strictly bumps the token (real); FALSE = SEED-BREAK (equal winning tokens) -> AtMostOneClaimedWriter Falsifies
+    FallbackTrustsSuperseded,\* M26 R6: FALSE = real (an unconfirmed requeue is resolved only by a landed dead-letter or
+                             \* a receipt-confirmed supersession); TRUE = SEED-BREAK (ownership loss alone is trusted) -> ReportIsOwnTransition Falsifies
+    IgnoreFailedWrite,       \* M26 R6: FALSE = real (a failed settlement write is reported unknown); TRUE = SEED-BREAK
+                             \* (it is reported as the intended disposition, as pre-R6 code did) -> ReportIsOwnTransition Falsifies
     CancelGate               \* M18 ph88: TRUE = the real BLOCKER-2 reclaim-terminalizes-cancelled fix (a lapsed-claimed
                              \* cancel_requested row is terminalized -> cancelled, never resumed); FALSE = SEED-BREAK (that
                              \* row is re-offered -> claimed = resumed as fresh work) -> NoResumeAfterCancel Falsifies
@@ -42,6 +46,24 @@ ASSUME TerminalReclaimBlocked \in BOOLEAN
 ASSUME ReclaimEnabled \in BOOLEAN
 ASSUME WinnerUnique \in BOOLEAN
 ASSUME CancelGate \in BOOLEAN
+ASSUME IgnoreFailedWrite \in BOOLEAN
+ASSUME FallbackTrustsSuperseded \in BOOLEAN
+
+\* M26 R6 — dispatch results and receipts. A claim incarnation is identified by its token (strictly bumped per claim).
+\* receipt[t] is the durable receipt of the claim issued token t (the committed-claim history): "none" (no claim
+\* opened it), "open", a settled disposition, or "superseded" (a newer token was issued while it was open). rep[p] is
+\* what p's dispatch RETURNED for its claim t: "none", "unknown", or a definite disposition.
+\* Model limit: a claim is identified by its token. The code also allows a same-owner refresh to REUSE a token for a
+\* new claim of a pending row; it then identifies a claim by its receipt sequence and requires that exact receipt to
+\* be the item's latest inside the settlement transaction (settleClaim) — that reuse is not modeled here.
+Tokens == 1..MaxToken
+Settlements == {"done", "failed", "cancelled", "requeued", "parked", "leftclaimed"}
+Receipts == {"none", "open", "superseded"} \union Settlements
+Definite == Settlements \union {"superseded"}
+\* Issuing token t opens its receipt (when it is a claim that drives) and supersedes every older open one.
+IssueToken(r, t, opens) ==
+    [u \in Tokens |-> IF u = t THEN (IF opens THEN "open" ELSE r[u])
+                      ELSE IF u < t /\ r[u] = "open" THEN "superseded" ELSE r[u]]
 
 \* The queue-row lifecycle states (ph80-82). One workflow (the property is per-row;
 \* N workflows only multiply the space with no new behavior). Terminal = {done, failed}.
@@ -68,15 +90,18 @@ VARIABLES
                      \* Set by RequestCancel (no token — the operator surface); READ by the disposition gate
                      \* and the reclaim-terminalize (NOT re-decided — the flag-read faithfulness lesson).
                      \* Monotonic (FALSE->TRUE, never cleared — ph87 never clears it).
-    resumedAfterCancel \* GHOST (the NoResumeAfterCancel oracle, MODE-b — the ph87 BLOCKER-2 crux): TRUE iff a
+    resumedAfterCancel,\* GHOST (the NoResumeAfterCancel oracle, MODE-b — the ph87 BLOCKER-2 crux): TRUE iff a
                      \* Reclaim ever moved a cancel_requested row back to a PROGRESSING claimed state (resumed as
                      \* fresh work) instead of terminalizing it -> cancelled. In the real model (CancelGate=TRUE)
                      \* this is UNREACHABLE (the cancel arm terminalizes atomically); the seed-break sets it.
                      \* Lives in the NON-terminal (everTerminal=FALSE) space C2 cannot see — that is what makes
                      \* NoResumeAfterCancel non-redundant with C2 (the isolation proof).
+    receipt,         \* M26 R6: receipt[t] — the durable receipt of claim t (see IssueToken)
+    rep              \* M26 R6: rep[p] = [d |-> returned disposition, t |-> the claim it is for]
 
 vars == <<qstate, leaseOwner, leaseToken, procToken, leaseLapsed, terminalWriter, everTerminal,
-          cancel_requested, resumedAfterCancel>>
+          cancel_requested, resumedAfterCancel, receipt, rep>>
+NoRep == [d |-> "none", t |-> 0, a |-> "none"]  \* a: the settlement the dispatch attempted
 
 Init ==
     /\ qstate           = "pending"
@@ -88,6 +113,8 @@ Init ==
     /\ everTerminal     = FALSE
     /\ cancel_requested = FALSE
     /\ resumedAfterCancel = FALSE
+    /\ receipt          = [t \in Tokens |-> "none"]
+    /\ rep              = [p \in Procs |-> NoRep]
 
 \* Claim: a process claims a PENDING row (the ph80 ClaimNext pending arm). Bumps the durable
 \* token monotonically and records it. INSERT-or-CAS in one IMMEDIATE txn (TLC serializes).
@@ -101,6 +128,8 @@ Claim(p) ==
     /\ leaseToken'  = leaseToken + 1                                   \* Claim always strictly bumps
     /\ procToken'   = [procToken EXCEPT ![p] = leaseToken + 1]
     /\ leaseLapsed' = FALSE
+    /\ receipt'     = IssueToken(receipt, leaseToken + 1, TRUE)
+    /\ rep'         = [rep EXCEPT ![p] = NoRep]
     /\ UNCHANGED <<terminalWriter, everTerminal, cancel_requested, resumedAfterCancel>>
 
 \* Reclaim: a lapsed CLAIMED row is re-claimed under a bumped token (ph82 D1's reclaim-broadening).
@@ -134,6 +163,8 @@ ReclaimCancels(p) ==
     /\ qstate'      = "cancelled"
     /\ terminalWriter'  = leaseToken + 1   \* terminalized under the FRESH token -> F1 (terminalWriter=leaseToken') holds
     /\ everTerminal'    = TRUE
+    /\ receipt'         = IssueToken(receipt, leaseToken + 1, FALSE)   \* scan cleanup: supersedes, opens no claim
+    /\ rep'             = [rep EXCEPT ![p] = NoRep]
     /\ UNCHANGED <<cancel_requested, resumedAfterCancel>>
 
 Reclaim(p) ==
@@ -157,6 +188,8 @@ Reclaim(p) ==
     /\ procToken'   = [procToken EXCEPT ![p] = IF WinnerUnique THEN leaseToken + 1 ELSE leaseToken]
     /\ leaseLapsed' = FALSE
     /\ terminalWriter' = IF qstate \in Terminal THEN 0 ELSE terminalWriter  \* a re-claimed (wrongly) terminal row is no longer terminal
+    /\ receipt'        = IF WinnerUnique THEN IssueToken(receipt, leaseToken + 1, TRUE) ELSE receipt
+    /\ rep'            = [rep EXCEPT ![p] = NoRep]
     /\ UNCHANGED <<everTerminal>>                 \* NEVER reset: a wrongly-reclaimed terminal row keeps everTerminal=TRUE (the C2 witness)
     /\ UNCHANGED <<cancel_requested>>
     \* MODE-b ghost: if THIS reclaim resumed a cancel_requested row (only reachable on the CancelGate=FALSE
@@ -172,7 +205,7 @@ LeaseLapse ==
     /\ qstate = "claimed"
     /\ leaseLapsed' = TRUE
     /\ UNCHANGED <<qstate, leaseOwner, leaseToken, procToken, terminalWriter, everTerminal,
-                   cancel_requested, resumedAfterCancel>>
+                   cancel_requested, resumedAfterCancel, receipt, rep>>
 
 \* Crash: a claimed worker vanishes (SIGKILL). It drops its believed token; the row stays claimed
 \* and its lease will lapse (LeaseLapse) making it reclaimable. Models the kill-storm's dead worker.
@@ -180,22 +213,76 @@ Crash(p) ==
     /\ procToken[p] > 0
     /\ qstate = "claimed"
     /\ procToken'   = [procToken EXCEPT ![p] = 0]
+    /\ rep'         = [rep EXCEPT ![p] = NoRep]   \* a crashed dispatch returns nothing
     /\ UNCHANGED <<qstate, leaseOwner, leaseToken, leaseLapsed, terminalWriter, everTerminal,
-                   cancel_requested, resumedAfterCancel>>
+                   cancel_requested, resumedAfterCancel, receipt>>
 
 \* Terminalize: a process flips a CLAIMED row to a terminal state (ph82 MarkDone/MarkFailed).
 \* THE ph82-F1 token-guard: with TokenGuard=TRUE the flip lands ONLY if p's token is STILL current
 \* (procToken[p] = leaseToken) — a superseded worker (procToken[p] < leaseToken after a reclaim)
 \* is a 0-row no-op. TokenGuard=FALSE removes the guard -> a superseded worker terminalizes the
 \* live owner's row -> NoSupersededTerminalize Falsifies (the AF1-sibling data-integrity break).
-Terminalize(p, s) ==
+\* M26 R6: the flip, the claim's receipt and the returned result are ONE settlement (one transaction), made by the
+\* current claim at most once per dispatch (rep[p] = NoRep). d is the settlement: a terminal state; "requeued" (back
+\* to pending); "parked" or "leftclaimed" (the row stays claimed). ackLost: committed, but the reply was lost -> the
+\* dispatch returns "unknown" (reconciled from the receipt). The receipt is written only if still open.
+SettleCore(p, d, ackLost) ==
     /\ qstate = "claimed"
     /\ procToken[p] > 0
     /\ (TokenGuard => procToken[p] = leaseToken)
-    /\ qstate'         = s
-    /\ terminalWriter' = procToken[p]   \* GHOST: the token that terminalized the row
-    /\ everTerminal'   = TRUE            \* GHOST: the row has been terminal (never reset) — C2 oracle
+    /\ qstate'         = IF d \in Terminal THEN d ELSE IF d = "requeued" THEN "pending" ELSE "claimed"
+    /\ terminalWriter' = IF d \in Terminal THEN procToken[p] ELSE terminalWriter  \* GHOST: the token that terminalized
+    /\ everTerminal'   = (everTerminal \/ d \in Terminal)                           \* GHOST: C2 oracle (never reset)
+    /\ receipt'        = IF receipt[procToken[p]] = "open" THEN [receipt EXCEPT ![procToken[p]] = d] ELSE receipt
+    /\ rep'            = [rep EXCEPT ![p] = [d |-> IF ackLost THEN "unknown" ELSE d, t |-> procToken[p], a |-> d]]
+
+Settle(p, d, ackLost) == rep[p] = NoRep /\ SettleCore(p, d, ackLost)
+
+\* M26 R6: an unconfirmed requeue (its write failed, or committed with the reply lost — rep "unknown") is followed by a
+\* fenced dead-letter. One that LANDS resolves it (the row was still claimed by this claim, so the requeue did not
+\* commit). A superseded fallback resolves it only if the claim's OWN receipt was closed as superseded (the requeue
+\* would have closed it as requeued); otherwise the report stays unknown. The FallbackTrustsSuperseded seed-break
+\* reports superseded on ownership loss alone.
+FallbackDeadLetter(p) ==
+    /\ rep[p].d = "unknown"
+    /\ rep[p].a = "requeued"
+    /\ rep[p].t = procToken[p]
+    /\ SettleCore(p, "failed", FALSE)
     /\ UNCHANGED <<leaseOwner, leaseToken, procToken, leaseLapsed, cancel_requested, resumedAfterCancel>>
+
+FallbackSuperseded(p) ==
+    /\ rep[p].d = "unknown"
+    /\ rep[p].a = "requeued"
+    /\ procToken[p] > 0
+    /\ procToken[p] < leaseToken
+    /\ (FallbackTrustsSuperseded \/ receipt[procToken[p]] = "superseded")  \* confirmed from the claim's own receipt
+    /\ rep' = [rep EXCEPT ![p] = [d |-> "superseded", t |-> procToken[p], a |-> "requeued"]]
+    /\ UNCHANGED <<qstate, leaseOwner, leaseToken, procToken, leaseLapsed, terminalWriter, everTerminal,
+                   cancel_requested, resumedAfterCancel, receipt>>
+
+Terminalize(p, s, ackLost) ==
+    /\ Settle(p, s, ackLost)
+    /\ UNCHANGED <<leaseOwner, leaseToken, procToken, leaseLapsed, cancel_requested, resumedAfterCancel>>
+
+\* M26 R6: a settlement whose write FAILS (rolled back): nothing changes, and the dispatch reports unknown. The
+\* IgnoreFailedWrite seed-break reports the intended disposition anyway (pre-R6: `_, _ = store.MarkDone(id)`).
+SettleWriteFails(p, s) ==
+    /\ qstate = "claimed"
+    /\ procToken[p] > 0
+    /\ rep[p] = NoRep
+    /\ rep' = [rep EXCEPT ![p] = [d |-> IF IgnoreFailedWrite THEN s ELSE "unknown", t |-> procToken[p], a |-> s]]
+    /\ UNCHANGED <<qstate, leaseOwner, leaseToken, procToken, leaseLapsed, terminalWriter, everTerminal,
+                   cancel_requested, resumedAfterCancel, receipt>>
+
+\* M26 R6: a settlement that matches no row because a newer claim exists (the zero-row CAS, classified by a consistent
+\* read of the lease token in the same transaction): the dispatch reports superseded and writes nothing.
+SettleSuperseded(p) ==
+    /\ procToken[p] > 0
+    /\ rep[p] = NoRep
+    /\ procToken[p] < leaseToken
+    /\ rep' = [rep EXCEPT ![p] = [d |-> "superseded", t |-> procToken[p], a |-> "none"]]
+    /\ UNCHANGED <<qstate, leaseOwner, leaseToken, procToken, leaseLapsed, terminalWriter, everTerminal,
+                   cancel_requested, resumedAfterCancel, receipt>>
 
 \* M18 ph88 — RequestCancel: an operator sets the durable cancel_requested INTENT on a pending|claimed row
 \* (models CancelRunning's `WHERE state IN (pending,claimed) AND cancel_requested IS NULL`). NO token — the
@@ -206,7 +293,7 @@ RequestCancel ==
     /\ ~cancel_requested
     /\ cancel_requested' = TRUE
     /\ UNCHANGED <<qstate, leaseOwner, leaseToken, procToken, leaseLapsed, terminalWriter,
-                   everTerminal, resumedAfterCancel>>
+                   everTerminal, resumedAfterCancel, receipt, rep>>
 
 \* M18 ph88 — CancelTerminalize: the CURRENT-token holder (the ph87 disposition gate in disposeExecErr)
 \* observes cancel_requested on its own claimed row and terminalizes it -> cancelled. Token-guarded exactly
@@ -214,14 +301,9 @@ RequestCancel ==
 \* the cancel flip for free. Reads the FLAG (cancel_requested), does NOT re-decide (the faithfulness lesson:
 \* a deterministic flag-read, not a nondet cancel-vs-leave pick). The reclaim-path terminalize is the SEPARATE
 \* ReclaimCancels action (fresh bumped token); this is the live-owner path.
-CancelTerminalize(p) ==
-    /\ qstate = "claimed"
+CancelTerminalize(p, ackLost) ==
     /\ cancel_requested
-    /\ procToken[p] > 0
-    /\ (TokenGuard => procToken[p] = leaseToken)
-    /\ qstate'         = "cancelled"
-    /\ terminalWriter' = procToken[p]
-    /\ everTerminal'   = TRUE
+    /\ Settle(p, "cancelled", ackLost)
     /\ UNCHANGED <<leaseOwner, leaseToken, procToken, leaseLapsed, cancel_requested, resumedAfterCancel>>
 
 \* Done: a terminal row (done/failed) is an ABSORBING state — the workflow is complete and the
@@ -237,8 +319,12 @@ Next ==
     \/ \E p \in Procs : Reclaim(p)
     \/ \E p \in Procs : ReclaimCancels(p)           \* M18 ph88: reclaim-terminalizes-cancelled (BLOCKER-2 fix)
     \/ \E p \in Procs : Crash(p)
-    \/ \E p \in Procs, s \in {"done", "failed"} : Terminalize(p, s)  \* done/failed only; cancelled via CancelTerminalize
-    \/ \E p \in Procs : CancelTerminalize(p)        \* M18 ph88: the live-owner disposition gate (-> cancelled)
+    \/ \E p \in Procs, s \in Settlements \ {"cancelled"}, a \in BOOLEAN : Terminalize(p, s, a)  \* cancelled via CancelTerminalize
+    \/ \E p \in Procs, a \in BOOLEAN : CancelTerminalize(p, a) \* M18 ph88: the live-owner disposition gate (-> cancelled)
+    \/ \E p \in Procs, s \in Settlements : SettleWriteFails(p, s)  \* M26 R6
+    \/ \E p \in Procs : SettleSuperseded(p)         \* M26 R6
+    \/ \E p \in Procs : FallbackDeadLetter(p)       \* M26 R6: the requeue fallback
+    \/ \E p \in Procs : FallbackSuperseded(p)       \* M26 R6: a confirmed superseded fallback
     \/ RequestCancel                                \* M18 ph88: operator sets the durable cancel intent
     \/ LeaseLapse
     \/ TerminalStutter                              \* absorbing terminal state (not a deadlock)
@@ -257,6 +343,8 @@ TypeOK ==
     /\ everTerminal \in BOOLEAN
     /\ cancel_requested \in BOOLEAN
     /\ resumedAfterCancel \in BOOLEAN
+    /\ receipt \in [Tokens -> Receipts]
+    /\ rep \in [Procs -> [d : Definite \union {"none", "unknown"}, t : 0..MaxToken, a : Settlements \union {"none"}]]
 
 \* --- The four invariants (each with a biting break-cfg CONSTANT toggle) ---
 
@@ -327,5 +415,24 @@ NoLostWork ==
 \* is the actual BLOCKER-2 failure — not "it must end cancelled".
 NoResumeAfterCancel ==
     ~resumedAfterCancel
+
+\* --- M26 R6: dispatch results ---
+
+\* ReportIsOwnTransition: every definite result a dispatch returned is what the durable receipt of THAT claim
+\* records — so it was made by that claim's own settlement (or, for superseded, by the newer claim's token bump). The
+\* IgnoreFailedWrite seed-break reports a disposition whose write was rolled back -> the receipt is still open ->
+\* Falsifies.
+ReportIsOwnTransition ==
+    \A p \in Procs : rep[p].d \in Definite => receipt[rep[p].t] = rep[p].d
+
+\* NoReportOfAnotherClaimsOutcome: a returned terminal disposition is the row's terminal state, written under the
+\* reporting claim's own token — never a successor's completion.
+NoReportOfAnotherClaimsOutcome ==
+    \A p \in Procs : rep[p].d \in {"done", "failed", "cancelled"} => (qstate = rep[p].d /\ terminalWriter = rep[p].t)
+
+\* OnlyTheCurrentClaimIsOpen: a newer claim closes every older open receipt (superseded), so a later completion cannot
+\* leave an earlier claim looking open — an open receipt is always the current claim's.
+OnlyTheCurrentClaimIsOpen ==
+    \A t \in Tokens : receipt[t] = "open" => t = leaseToken
 
 =============================================================================

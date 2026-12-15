@@ -1,0 +1,460 @@
+package workflow
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// Disposition is what a dispatch did with the item it claimed (M26 R6). Every value but DispositionUnknown and
+// DispositionNoWork is reported only from the fenced state change that made it, or from a consistent read that
+// attributes the outcome to the same claim — never inferred from a nil action error, a checkpoint, the clock, or
+// another worker's later completion. The numeric values are persisted in dispatch receipts: never renumber.
+type Disposition uint8
+
+const (
+	// DispositionUnknown means the outcome could not be confirmed (an ambiguous commit), or — in a receipt — the claim is
+	// still open. Reconcile with DispatchOutcome before retrying.
+	DispositionUnknown Disposition = iota
+	// DispositionNoWork means nothing was claimed (an empty registry or no eligible item).
+	DispositionNoWork
+	// DispositionDone means this claim recorded the item done.
+	DispositionDone
+	// DispositionFailed means this claim recorded the item failed (poison, an exhausted retry budget, a factory, seed or
+	// pin failure, or a finished rollback).
+	DispositionFailed
+	// DispositionCancelled means this claim recorded the item cancelled (operator intent).
+	DispositionCancelled
+	// DispositionRequeued means this claim returned the item to pending for a retry.
+	DispositionRequeued
+	// DispositionParked means this claim recorded the item parked (a durable suspend awaiting a signal).
+	DispositionParked
+	// DispositionLeftClaimed means this claim made no terminal write and the item stays claimed for a successor (a
+	// graceful drain, unknown cancel intent, an unfinished rollback, or a lapsed lease nobody has taken yet).
+	DispositionLeftClaimed
+	// DispositionSuperseded means this claim provably lost ownership — a newer claim of the same item exists.
+	DispositionSuperseded
+)
+
+var dispositionNames = [...]string{"unknown", "no-work", "done", "failed", "cancelled", "requeued", "parked",
+	"left-claimed", "superseded"}
+
+func (d Disposition) String() string {
+	if int(d) < len(dispositionNames) {
+		return dispositionNames[d]
+	}
+	return fmt.Sprintf("Disposition(%d)", uint8(d))
+}
+
+// DispatchResult reports one dispatch: the item the claim returned and what this claim did with it.
+type DispatchResult struct {
+	WorkflowID, Type string
+	// Claimed: a claim committed (false only with DispositionNoWork).
+	Claimed bool
+	// Executed: the drive entered Workflow.Execute. It does not assert that any action ran. In a receipt read back
+	// from the store it is as recorded by the claim's own settlement (false for a claim its owner never settled, and
+	// for one settled through MarkDone/MarkFailed/MarkForRetry, which do not know).
+	Executed    bool
+	Disposition Disposition
+	// ClaimSequence identifies the claim incarnation: a store-issued sequence, unique across the store and never
+	// reused, assigned when the claim commits (independent of retry counters). 0 when nothing was claimed.
+	ClaimSequence uint64
+}
+
+// ErrDispositionUnknown matches a *DispositionUnknownError: a dispatch whose outcome could not be confirmed.
+var ErrDispositionUnknown = errors.New("dispatch disposition unknown")
+
+// DispositionUnknownError reports a claim whose settlement could not be confirmed: the store write that records it
+// failed or its commit was ambiguous, or the item left the claimed state without a newer claim. The claim's
+// identity is known; reconcile with DispatchOutcome(WorkflowID, ClaimSequence) before acting on it.
+type DispositionUnknownError struct {
+	WorkflowID    string
+	ClaimSequence uint64
+	// Cause is the settlement failure; ExecErr is the drive's own error (nil when the drive succeeded).
+	Cause, ExecErr error
+}
+
+func (e *DispositionUnknownError) Error() string {
+	msg := fmt.Sprintf("dispatch of %q (claim %d): disposition unknown: %v", e.WorkflowID, e.ClaimSequence, e.Cause)
+	if e.ExecErr != nil {
+		msg += fmt.Sprintf(" (execution: %v)", e.ExecErr)
+	}
+	return msg
+}
+
+// Is matches ErrDispositionUnknown.
+func (e *DispositionUnknownError) Is(target error) bool { return target == ErrDispositionUnknown }
+
+// Unwrap exposes both the settlement cause and the execution error to errors.Is / errors.As.
+func (e *DispositionUnknownError) Unwrap() []error {
+	errs := []error{e.Cause}
+	if e.ExecErr != nil {
+		errs = append(errs, e.ExecErr)
+	}
+	return errs
+}
+
+// dispatchReceiptSchema keeps one receipt per claim (M26 R6). Receipts are written by TRIGGERS on the queue's own state
+// changes, so every binary's writes are recorded — including binaries that predate receipts:
+//   - every claim path raises attempts on a claimed row → opens a receipt from the lease (owner, token);
+//   - a token bump (any newer claim) marks older open receipts superseded;
+//   - a transition out of claimed (done/failed/cancelled, or back to pending = requeued), or a park, closes the open
+//     receipt of the claim that holds the live lease — the writer's own claim, since every such write is fenced.
+//
+// A closed receipt is never reopened or rewritten. AUTOINCREMENT: a claim sequence is never reused, even after
+// receipts are pruned. Disposition numbers are the Disposition constants.
+const dispatchReceiptSchema = `
+CREATE TABLE IF NOT EXISTS dispatch_receipts (
+    claim_seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT    NOT NULL,
+    type        TEXT    NOT NULL,
+    owner_id    TEXT    NOT NULL,
+    token       INTEGER NOT NULL,
+    executed    INTEGER NOT NULL DEFAULT 0,
+    disposition INTEGER NOT NULL DEFAULT 0,
+    claimed_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dispatch_receipts_owner ON dispatch_receipts(owner_id, claim_seq);
+CREATE INDEX IF NOT EXISTS idx_dispatch_receipts_item  ON dispatch_receipts(workflow_id, token);
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_receipt_open AFTER UPDATE OF attempts ON work_queue
+    WHEN NEW.attempts > OLD.attempts AND NEW.state = 'claimed'
+BEGIN
+    INSERT INTO dispatch_receipts(workflow_id, type, owner_id, token, claimed_at)
+    SELECT NEW.workflow_id, NEW.type, l.owner_id, l.fencing_token, NEW.updated_at FROM leases l
+     WHERE l.workflow_id = NEW.workflow_id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_receipt_supersede AFTER UPDATE OF fencing_token ON leases
+    WHEN NEW.fencing_token > OLD.fencing_token
+BEGIN
+    UPDATE dispatch_receipts SET disposition = 8
+     WHERE workflow_id = NEW.workflow_id AND token < NEW.fencing_token AND disposition = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_receipt_settle AFTER UPDATE OF state ON work_queue
+    WHEN OLD.state = 'claimed' AND NEW.state IN ('done', 'failed', 'cancelled', 'pending')
+BEGIN
+    UPDATE dispatch_receipts
+       SET disposition = CASE NEW.state WHEN 'done' THEN 2 WHEN 'failed' THEN 3 WHEN 'cancelled' THEN 4 ELSE 5 END
+     WHERE workflow_id = NEW.workflow_id AND disposition = 0
+       AND token = (SELECT fencing_token FROM leases WHERE workflow_id = NEW.workflow_id AND owner_id <> '');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dispatch_receipt_park AFTER UPDATE OF parked ON work_queue
+    WHEN NEW.parked IS NOT NULL AND NEW.state = 'claimed'
+BEGIN
+    UPDATE dispatch_receipts SET disposition = 6
+     WHERE workflow_id = NEW.workflow_id AND disposition = 0
+       AND token = (SELECT fencing_token FROM leases WHERE workflow_id = NEW.workflow_id AND owner_id <> '');
+END;`
+
+// errNotSettled: this claim is still the current one but the transition matched no row (for a requeue: the retry
+// budget is spent; otherwise the item is no longer claimed). Nothing was written.
+var errNotSettled = errors.New("the claimed item did not take the transition")
+
+// claimRef names one claim incarnation: its fencing token and its receipt sequence. A settlement needs both: a handle
+// that holds a token but recorded no queue claim (a direct Claim) settles nothing — a token alone could name another
+// handle's claim, or a later one.
+type claimRef struct {
+	token FencingToken
+	seq   uint64
+}
+
+// handleClaim is this handle's current claim of workflowID: its token and, for a queue claim, its receipt sequence.
+func (s *SQLiteStore) handleClaim(workflowID string) claimRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return claimRef{token: s.tokenState[workflowID], seq: s.claimSeqs[workflowID]}
+}
+
+// settleClaim makes claim c of workflowID take transition `want`, in one transaction (M26 R6). Inside it, c must be
+// the exact current claim: its receipt the item's latest and its token the lease's. It returns want when the fenced
+// transition happened and c's own receipt records it; DispositionSuperseded when a newer claim exists (nothing
+// written but, at most, that c executed); errNotSettled when c is current but the transition matched no row; any
+// other error when the outcome is not confirmed (the transaction failed, its commit was ambiguous, or the receipt did
+// not record exactly this settlement — rolled back). DispositionLeftClaimed writes only the receipt. maxAttempts
+// bounds DispositionRequeued. The receipt itself is closed by the state-change triggers (see dispatchReceiptSchema).
+func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool) (Disposition, error) {
+	ctx := context.Background()
+	if c.token == 0 {
+		return DispositionUnknown, fmt.Errorf("%w: settle %q: no claim", ErrValidation, workflowID)
+	}
+	if c.seq == 0 {
+		return DispositionUnknown, errNotSettled // a token with no recorded queue claim names no claim of this handle
+	}
+	if f := s.settleFaultForTest; f != nil {
+		if err := f("begin"); err != nil {
+			return DispositionUnknown, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return DispositionUnknown, classifyTxErr("settle begin", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
+		}
+	}()
+
+	var (
+		seq        = int64(c.seq) //nolint:gosec // a claim sequence fits int64
+		latest     sql.NullInt64
+		leaseToken sql.NullInt64
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT MAX(claim_seq) FROM dispatch_receipts WHERE workflow_id=?),
+		(SELECT fencing_token FROM leases WHERE workflow_id=?)`, workflowID, workflowID).Scan(&latest, &leaseToken); err != nil {
+		return DispositionUnknown, classifyTxErr("settle current claim", err)
+	}
+	if leaseToken.Int64 > int64(c.token) || latest.Int64 > seq {
+		// A newer claim exists: proven loss of ownership — confirmed from c's own receipt, which the newer claim's token
+		// bump closed (trg_dispatch_receipt_supersede). An open one means that write did not happen: unconfirmed. One
+		// closed otherwise was already settled by c (a stale repeat): nothing to do.
+		var disp int
+		if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&disp); err != nil {
+			return DispositionUnknown, classifyTxErr("settle superseded receipt", err)
+		}
+		switch Disposition(disp) { //nolint:gosec // a stored enum
+		case DispositionSuperseded:
+		case DispositionUnknown:
+			return DispositionUnknown, fmt.Errorf("%w: receipt %d of %q is open behind a newer claim", ErrCorruptData, seq, workflowID)
+		default:
+			return DispositionUnknown, errNotSettled
+		}
+		if executed { // at most record that c executed (never lowered)
+			if err := execOne(ctx, tx, `UPDATE dispatch_receipts SET executed=1 WHERE claim_seq=?`, seq); err != nil {
+				return DispositionUnknown, err
+			}
+		}
+		if s.metrics != nil {
+			var st string
+			if tx.QueryRowContext(ctx, `SELECT state FROM work_queue WHERE workflow_id=?`, workflowID).Scan(&st) == nil && st == wqClaimed {
+				s.metrics.incFenceRejections()
+			}
+		}
+		if err := s.commitSettle(tx); err != nil {
+			return DispositionUnknown, err
+		}
+		committed = true
+		return DispositionSuperseded, nil
+	}
+
+	// A claim settles once: one whose receipt is already closed (e.g. parked) settles nothing more.
+	var open int
+	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&open); err != nil {
+		return DispositionUnknown, classifyTxErr("settle receipt", err)
+	}
+	if open != int(DispositionUnknown) {
+		return DispositionUnknown, errNotSettled
+	}
+	const fence = ` AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token = ?)`
+	now := unixNanoNow()
+	var res sql.Result
+	switch want {
+	case DispositionDone, DispositionFailed, DispositionCancelled:
+		to := map[Disposition]string{DispositionDone: wqDone, DispositionFailed: wqFailed, DispositionCancelled: wqCancelled}[want]
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1
+			 WHERE workflow_id=? AND state='claimed'`+fence, to, now, workflowID, int64(c.token))
+	case DispositionRequeued:
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1
+			 WHERE workflow_id=? AND state='claimed' AND attempts < ?`+fence, now, workflowID, maxAttempts, int64(c.token))
+	case DispositionParked:
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?
+			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token))
+	case DispositionLeftClaimed:
+		res, err = tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=? WHERE claim_seq=? AND disposition=0
+			 AND EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=? AND state='claimed')`,
+			int(DispositionLeftClaimed), seq, workflowID)
+	default:
+		return DispositionUnknown, fmt.Errorf("%w: settle %q: %v is not a settlement", ErrValidation, workflowID, want)
+	}
+	if err != nil {
+		return DispositionUnknown, classifyTxErr("settle "+want.String(), err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 { //nolint:errcheck // modernc always returns it
+		return DispositionUnknown, errNotSettled
+	}
+	// A released lease (an older binary's release, which expires it and keeps the token) no longer names its holder, so
+	// the triggers do not close a receipt under it — a write by a handle with no claim must not be credited to the
+	// released claim. Only this fenced path, which knows the exact claim, closes that claim's receipt here.
+	if want != DispositionLeftClaimed {
+		if _, err := tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=?
+			 WHERE workflow_id=? AND claim_seq=? AND token=? AND disposition=0
+			   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=dispatch_receipts.workflow_id
+			                AND l.fencing_token=dispatch_receipts.token AND l.owner_id='')`,
+			int(want), workflowID, seq, int64(c.token)); err != nil {
+			return DispositionUnknown, classifyTxErr("settle released receipt", err)
+		}
+	}
+	// c's own receipt must now record exactly this settlement (closed by the trigger, or above for left-claimed). A
+	// receipt that did not — a skipped write — makes the outcome unconfirmed: roll back.
+	var got int
+	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&got); err != nil {
+		return DispositionUnknown, classifyTxErr("settle receipt check", err)
+	}
+	if Disposition(got) != want { //nolint:gosec // a stored enum
+		return DispositionUnknown, fmt.Errorf("%w: receipt %d of %q records %v, not %v", ErrCorruptData, seq, workflowID, Disposition(got), want) //nolint:gosec // a stored enum
+	}
+	if executed {
+		if err := execOne(ctx, tx, `UPDATE dispatch_receipts SET executed=1 WHERE claim_seq=?`, seq); err != nil {
+			return DispositionUnknown, err
+		}
+	}
+	// A settlement that ends the claim's hold releases its lease IN this transaction, guarded by its token: no window
+	// in which the claim's release could hit a later claim.
+	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued
+	if release {
+		if _, err := tx.ExecContext(ctx, `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1
+			 WHERE workflow_id=? AND fencing_token=?`, workflowID, int64(c.token)); err != nil {
+			return DispositionUnknown, classifyTxErr("settle release", err)
+		}
+	}
+	if err := s.commitSettle(tx); err != nil {
+		return DispositionUnknown, err
+	}
+	committed = true
+	if release && s.tokenState[workflowID] == c.token {
+		delete(s.tokenState, workflowID)
+		delete(s.claimSeqs, workflowID)
+	}
+	if f := s.settleFaultForTest; f != nil {
+		if err := f("ack"); err != nil {
+			return DispositionUnknown, err // a lost acknowledgement: recorded, but the caller cannot know
+		}
+	}
+	return want, nil
+}
+
+// execOne runs a write that must change exactly one row (a skipped write is an unconfirmed settlement).
+func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return classifyTxErr("settle receipt", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 { //nolint:errcheck // modernc always returns it
+		return fmt.Errorf("%w: settlement receipt write changed %d rows", ErrCorruptData, n)
+	}
+	return nil
+}
+
+// commitSettle commits a settlement (tests may inject a failed write first).
+func (s *SQLiteStore) commitSettle(tx *sql.Tx) error {
+	if f := s.settleFaultForTest; f != nil {
+		if err := f("commit"); err != nil {
+			return err // a failed write: rolled back, nothing recorded
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return classifyTxErr("settle commit", err)
+	}
+	return nil
+}
+
+// DispatchOutcome reads the durable receipt of claim `claim` of workflowID (M26 R6): what that claim recorded, so a
+// caller that lost a dispatch reply can reconcile it. A claim still open (or never settled by its owner) reads
+// DispositionUnknown; one a newer claim superseded reads DispositionSuperseded. ErrNotFound if no such claim.
+func (s *SQLiteStore) DispatchOutcome(ctx context.Context, workflowID string, claim uint64) (DispatchResult, error) {
+	if err := validateWorkflowID(workflowID); err != nil {
+		return DispatchResult{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT claim_seq, workflow_id, type, executed, disposition FROM dispatch_receipts
+		 WHERE claim_seq=? AND workflow_id=?`, int64(claim), workflowID) //nolint:gosec // a claim sequence fits int64
+	if err != nil {
+		return DispatchResult{}, classifyTxErr("dispatch outcome", err)
+	}
+	out, err := scanReceipts(rows)
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	if len(out) == 0 {
+		return DispatchResult{}, fmt.Errorf("%w: no claim %d of workflow %q", ErrNotFound, claim, workflowID)
+	}
+	return out[0], nil
+}
+
+// MaxDispatchHistory bounds one DispatchHistory page.
+const MaxDispatchHistory = 1000
+
+// DispatchHistory lists ownerID's claims with a sequence after `after`, oldest first, at most limit (1 to
+// MaxDispatchHistory) — open claims included, so a worker that lost whole replies can enumerate its recent receipts.
+func (s *SQLiteStore) DispatchHistory(ctx context.Context, ownerID string, after uint64, limit int) ([]DispatchResult, error) {
+	if ownerID == "" {
+		return nil, fmt.Errorf("%w: DispatchHistory requires a non-empty owner", ErrValidation)
+	}
+	if limit < 1 || limit > MaxDispatchHistory {
+		return nil, fmt.Errorf("%w: DispatchHistory limit %d is outside 1..%d", ErrValidation, limit, MaxDispatchHistory)
+	}
+	if after >= math.MaxInt64 {
+		return nil, nil // no sequence is issued past int64
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `SELECT claim_seq, workflow_id, type, executed, disposition FROM dispatch_receipts
+		 WHERE owner_id=? AND claim_seq>? ORDER BY claim_seq LIMIT ?`, ownerID, int64(after), limit) //nolint:gosec // a claim sequence fits int64
+	if err != nil {
+		return nil, classifyTxErr("dispatch history", err)
+	}
+	return scanReceipts(rows)
+}
+
+func scanReceipts(rows *sql.Rows) ([]DispatchResult, error) {
+	defer rows.Close() //nolint:errcheck // read-only
+	var out []DispatchResult
+	for rows.Next() {
+		var (
+			seq        int64
+			r          DispatchResult
+			exec, disp int
+		)
+		if err := rows.Scan(&seq, &r.WorkflowID, &r.Type, &exec, &disp); err != nil {
+			return nil, fmt.Errorf("%w: scan dispatch receipt: %w", ErrCorruptData, err)
+		}
+		r.ClaimSequence, r.Claimed, r.Executed, r.Disposition = uint64(seq), true, exec != 0, Disposition(disp) //nolint:gosec // AUTOINCREMENT is positive; disposition is a stored enum
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classifyTxErr("dispatch receipts", err)
+	}
+	return out, nil
+}
+
+// readClaimSeq returns the receipt the claim just made in tx opened (trg_dispatch_receipt_open): it must be newer than
+// every receipt before the claim (prev) and carry this claim's owner and token, open — else the claim is refused.
+func readClaimSeq(ctx context.Context, tx *sql.Tx, workflowID, ownerID string, token FencingToken, prev int64) (uint64, error) {
+	var (
+		seq   int64
+		owner string
+		tok   int64
+		disp  int
+	)
+	err := tx.QueryRowContext(ctx, `SELECT claim_seq, owner_id, token, disposition FROM dispatch_receipts
+		 WHERE workflow_id=? ORDER BY claim_seq DESC LIMIT 1`, workflowID).Scan(&seq, &owner, &tok, &disp)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, classifyTxErr("claim sequence", err)
+	}
+	if err != nil || seq <= prev || owner != ownerID || tok != int64(token) || disp != 0 {
+		return 0, fmt.Errorf("%w: claim of %q opened no dispatch receipt of its own", ErrCorruptData, workflowID)
+	}
+	var older int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM dispatch_receipts WHERE workflow_id=? AND disposition=0 AND claim_seq<>?`,
+		workflowID, seq).Scan(&older); err != nil {
+		return 0, classifyTxErr("claim older receipts", err)
+	}
+	if older != 0 {
+		return 0, fmt.Errorf("%w: claim of %q would leave %d older dispatch receipt(s) open", ErrCorruptData, workflowID, older)
+	}
+	return uint64(seq), nil //nolint:gosec // AUTOINCREMENT is positive
+}
+
+// maxClaimSeq is the item's latest receipt sequence (0 = none), read before a claim.
+func maxClaimSeq(ctx context.Context, tx *sql.Tx, workflowID string) (int64, error) {
+	var seq sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(claim_seq) FROM dispatch_receipts WHERE workflow_id=?`, workflowID).Scan(&seq); err != nil {
+		return 0, classifyTxErr("claim sequence", err)
+	}
+	return seq.Int64, nil
+}

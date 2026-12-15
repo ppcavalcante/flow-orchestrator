@@ -285,7 +285,7 @@ func TestFinishedRollback_FencedSettleIsNotADeadLetter(t *testing.T) {
 	_, err = b.ClaimNext("B", "saga")
 	require.NoError(t, err)
 
-	_ = disposeExecErr(a, "wf", 3, errors.Join(ErrRolledBack, context.Canceled)) //nolint:errcheck // the result is the input
+	_ = disposeErr(a, "wf", 3, errors.Join(ErrRolledBack, context.Canceled)) //nolint:errcheck // the result is the input
 	require.Equal(t, wqClaimed, wqState(t, b, "wf"), "B still owns the run")
 	require.Zero(t, dm.DeadLetters())
 }

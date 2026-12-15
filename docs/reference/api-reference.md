@@ -640,6 +640,20 @@ func (r *Registry) Types() []string
 // ran=false + nil → nothing claimable (back off); ran=true → an item was driven.
 func RunNext(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID string) (ran bool, err error)
 
+// M26 R6: the same dispatch, reporting the claimed item and the disposition its fenced state change recorded.
+func RunNextResult(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID string) (DispatchResult, error)
+type DispatchResult struct {
+    WorkflowID, Type  string
+    Claimed, Executed bool
+    Disposition       Disposition // NoWork | Done | Failed | Cancelled | Requeued | Parked | LeftClaimed | Superseded | Unknown
+    ClaimSequence     uint64      // store-issued, never reused
+}
+var ErrDispositionUnknown error // *DispositionUnknownError{WorkflowID, ClaimSequence, Cause, ExecErr}
+var ErrParentNotification error // the child's disposition stands; its completion signal to the parent failed
+func (s *SQLiteStore) DispatchOutcome(ctx context.Context, id string, claim uint64) (DispatchResult, error)
+func (s *SQLiteStore) DispatchHistory(ctx context.Context, owner string, after uint64, limit int) ([]DispatchResult, error)
+func WithResultObserver(fn func(workerIndex int, res DispatchResult, err error)) PoolOption
+
 // The worker pool: N goroutines, each opening its OWN store (store-per-worker is a SAFETY
 // requirement — per-worker tokenState isolation; a shared store un-fences superseded writes).
 type StoreFactory func() (*SQLiteStore, error)

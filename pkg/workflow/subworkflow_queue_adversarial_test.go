@@ -271,7 +271,10 @@ func TestQueueAdversarial_RepeatedlyParkedChild_NotDeadLettered_ResumesOnce(t *t
 // test now asserts the FIXED contract — parks do not accumulate attempts, and a post-many-parks transient
 // fault REQUEUES the child (budget preserved). It flipped from the reproduced defect the day the fix landed.
 func TestQueueAdversarial_ParkReclaim_PreservesRetryBudget(t *testing.T) {
-	const ttl = 50 * time.Millisecond
+	// A 5s lease on the FAKE clock: the heartbeat ticks on real time every TTL/3, so a short TTL let an in-flight
+	// renewal land after a fake-clock advance and keep the parked lease live (flaky under -race load). Fake time
+	// advances by ttl+1ms, so reclaim coverage is unchanged and nothing waits in real time.
+	const ttl = 5 * time.Second
 	const maxAttempts = 3
 	clk := NewFakeClock(time.Unix(1000, 0))
 	s, _ := mkClockedQueueStore(t, clk, ttl)
@@ -310,7 +313,14 @@ func TestQueueAdversarial_ParkReclaim_PreservesRetryBudget(t *testing.T) {
 	// not poison). With the budget PRESERVED (parks didn't spend it), the child is REQUEUED, not dead-
 	// lettered — a legitimately-resumable long-parked child survives a coincident transient fault.
 	require.Equal(t, wqClaimed, wqState(t, s, childID), "the parked child is claimed under the worker's live token")
-	dispErr := disposeExecErr(s, childID, maxAttempts, ErrBusy)
+	// The last RunNext's claim settled (parked) — a claim settles once (M26 R6) — so the transient fault hits the
+	// NEXT reclaim of the parked child, as it would in production.
+	clk.Advance(ttl + time.Millisecond)
+	re, err := s.ClaimNext("worker", "approvalChild")
+	require.NoError(t, err)
+	require.Equal(t, childID, re.WorkflowID)
+	require.EqualValues(t, 1, wqAttempts(t, s, childID), "the reclaim is the first attempt since the last park")
+	dispErr := disposeErr(s, childID, maxAttempts, ErrBusy)
 	require.ErrorIs(t, dispErr, ErrBusy)
 	require.Equal(t, wqPending, wqState(t, s, childID),
 		"F-P94-01 FIXED: a post-many-parks transient fault REQUEUES the child (budget preserved), never dead-letters")
@@ -324,7 +334,7 @@ func TestQueueAdversarial_ParkReclaim_PreservesRetryBudget(t *testing.T) {
 	fresh, err := s.ClaimNext("worker2", "freshType")
 	require.NoError(t, err)
 	require.Equal(t, "fresh-child", fresh.WorkflowID)
-	dispErr = disposeExecErr(s, "fresh-child", maxAttempts, ErrBusy)
+	dispErr = disposeErr(s, "fresh-child", maxAttempts, ErrBusy)
 	require.ErrorIs(t, dispErr, ErrBusy)
 	require.Equal(t, wqPending, wqState(t, s, "fresh-child"),
 		"the fresh child is also requeued — parity with the parked child confirms parks no longer erode the budget")
@@ -527,17 +537,17 @@ func TestQueueAdversarial_StaleFencedWorker_CompletionDoesNotClobberReclaimer(t 
 	require.Equal(t, wqClaimed, wqState(t, storeA, childID), "the row is still B's (claimed), not A-terminalized")
 
 	// A's best-effort completion delivery runs anyway — but the row is not terminal → NO signal.
-	deliverSubWorkflowCompletion(storeA, itemA)
+	require.NoError(t, deliverSubWorkflowCompletion(storeA, itemA))
 	require.Empty(t, mustTake(t, storeA, parent), "a fenced worker delivers NO completion while the row is non-terminal")
 
 	// B completes legitimately (token 2) → exactly one completion.
 	flipped, err = storeB.MarkDone(childID)
 	require.NoError(t, err)
 	require.True(t, flipped, "the reclaimer terminalizes under its live token")
-	deliverSubWorkflowCompletion(storeB, itemB)
+	require.NoError(t, deliverSubWorkflowCompletion(storeB, itemB))
 
 	// Even if A's stale hook fires AGAIN now (after B's done), the deterministic sig.ID makes it idempotent.
-	deliverSubWorkflowCompletion(storeA, itemA)
+	require.NoError(t, deliverSubWorkflowCompletion(storeA, itemA))
 	require.Len(t, mustTake(t, storeB, parent), 1,
 		"exactly ONE completion in the parent mailbox — the stale worker never double-wakes (deterministic sig.ID)")
 }
