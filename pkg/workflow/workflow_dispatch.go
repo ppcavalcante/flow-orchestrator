@@ -330,6 +330,13 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// M26 R8: a queued child pinned to a definition version runs only on that version, checked before any of its
 	// actions. A worker whose registry builds another version fails the child loudly (its parent then renders
 	// the failure) rather than run a definition its parent did not expect.
+	// M26 R3: this build has no ready executor. Refuse before any seed or drive, and leave the item claimed (no
+	// terminal write, no parent wake): a worker that can run it reclaims it when the lease lapses, with its journal
+	// (an unfinished rollback included) intact.
+	if err := refuseReadyExecution(dag); err != nil {
+		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
+		return settled(res, d, serr, err, nil)
+	}
 	if item.childVersion != "" && dag.DefinitionVersion() != item.childVersion {
 		return failClaimedItem(store, res, claim, item, &ChildVersionMismatchError{ChildID: item.WorkflowID, Type: item.Type,
 			Expected: item.childVersion, Actual: dag.DefinitionVersion()})

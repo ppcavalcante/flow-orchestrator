@@ -346,6 +346,9 @@ func (w *Workflow) locker() Locker {
 // It loads any existing state, executes the DAG, and persists the final state.
 // Returns an error if execution fails.
 func (w *Workflow) Execute(ctx context.Context) error {
+	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before the locker can claim anything
+		return err
+	}
 	// Single-writer lease (M10 ph37, D37-07b): serialize concurrent drives of this
 	// WorkflowID for the WHOLE load→run→checkpoint→save→ack span. The lease is
 	// acquired at every PUBLIC drive entry (Execute, Tick, DeliverAndResume), each

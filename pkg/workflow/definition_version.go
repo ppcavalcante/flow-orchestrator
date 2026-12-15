@@ -174,7 +174,7 @@ func (d *DAG) definitionIdentity(memo map[*DAG]identity, onPath map[*DAG]bool) (
 			}
 		}
 	}
-	if d.version == "" && len(entries) == 0 {
+	if d.version == "" && len(entries) == 0 && d.mode != DurableReadyNodes {
 		id := identity{digest: structural, height: height}
 		memo[d] = id
 		return id, nil
@@ -192,6 +192,12 @@ func (d *DAG) definitionIdentity(memo map[*DAG]identity, onPath map[*DAG]bool) (
 		writeLP(h, e.name)
 		writeLP(h, e.a)
 		writeLP(h, e.b)
+	}
+	if d.mode == DurableReadyNodes { // M26 R3: a ready graph binds its mode, typed edges, routing and write sets
+		writeLP(h, "ready")
+		for _, s := range readyIdentityEntries(d) {
+			writeLP(h, s)
+		}
 	}
 	id := identity{digest: hex.EncodeToString(h.Sum(nil)), versioned: true, height: height}
 	memo[d] = id

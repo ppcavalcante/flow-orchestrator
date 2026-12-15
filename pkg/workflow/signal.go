@@ -180,6 +180,9 @@ func (w *Workflow) DeliverSignal(sig Signal) error {
 // on its own, and a crash between them just means the signal is buffered for the
 // next drive (no loss). NO background scheduler is involved.
 func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
+	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before delivering or claiming anything
+		return err
+	}
 	// Deliver first WITHOUT the drive lease (the mailbox write is independently
 	// safe under the store's own lock; delivery is decoupled from the drive).
 	if err := w.DeliverSignal(sig); err != nil {

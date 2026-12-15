@@ -159,6 +159,12 @@ type Node struct {
 	// status and branch on it. Default false preserves fail-fast.
 	continueOnError bool
 
+	// M26 R3 (DurableReadyNodes): successDeps names the dependencies that are success-only edges; writeKeys is the
+	// declared write set (writeKeysSet: WritesKeys was called). Set at Build.
+	successDeps  map[string]bool
+	writeKeys    []string
+	writeKeysSet bool
+
 	// compensation is the optional compensating action for a saga (M12). When set,
 	// a run that fails with a hard error rolls back: after this node has Completed,
 	// its compensation is invoked (reverse-topological order, fresh context) to

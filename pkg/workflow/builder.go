@@ -20,7 +20,10 @@ type NodeBuilder struct {
 	retryCount      int
 	timeout         time.Duration
 	continueOnError bool
-	compensation    Action // M12 saga: optional compensating action (WithCompensation)
+	compensation    Action   // M12 saga: optional compensating action (WithCompensation)
+	successDeps     []string // DependsOnSuccess (M26 R3; DurableReadyNodes only)
+	writeKeys       []string // WritesKeys (M26 R3; DurableReadyNodes only)
+	writeKeysSet    bool     // WritesKeys was called (an empty set is a declaration too)
 	workflow        *WorkflowBuilder
 }
 
@@ -40,6 +43,7 @@ type WorkflowBuilder struct {
 	budget          DefinitionBudget     // optional size caps enforced at Build (AUD-068); zero value = no limits
 	version         string               // semantic definition version (WithDefinitionVersion; M26 R8)
 	versionSet      bool                 // WithDefinitionVersion was called (so an explicit "" is refused, not ignored)
+	mode            ExecutionMode        // WithExecutionMode (M26 R3); zero value = LevelExecution
 }
 
 // NewWorkflowBuilder creates a new workflow builder.
@@ -183,6 +187,9 @@ func requireBuiltChild(child *DAG) error {
 	}
 	if !child.built {
 		return fmt.Errorf("%w: sub-workflow child DAG %q", ErrDAGNotBuilt, child.name)
+	}
+	if child.mode == DurableReadyNodes { // M26 R3: a ready child would run under its parent's level drive
+		return fmt.Errorf("%w: sub-workflow child DAG %q uses DurableReadyNodes, which cannot run as a sub-workflow", ErrValidation, child.name)
 	}
 	return nil
 }
@@ -594,9 +601,13 @@ func (b *WorkflowBuilder) Build() (*DAG, error) {
 // and by FromBuilder (which DOES carry the store forward onto the *Workflow, so the
 // store is not lost — the guard would be wrong there). (M14 ph62 REM-04.)
 func (b *WorkflowBuilder) build() (*DAG, error) {
+	if err := validateBuilderMode(b); err != nil {
+		return nil, err
+	}
 	// Create a new DAG with capacity hints based on the number of nodes
 	nodeCount := len(b.nodes)
 	dag := newDAGWithCapacity(b.workflowID, nodeCount)
+	dag.mode = b.mode
 
 	// Apply a custom execution config if one was provided; otherwise the DAG
 	// keeps its DefaultConfig().
@@ -624,6 +635,15 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 	effectiveDeps := make(map[string][]string, nodeCount)
 	for _, nb := range b.nodes {
 		effectiveDeps[nb.name] = append([]string(nil), nb.dependencies...)
+		// M26 R3: a success-only dependency is an edge like any other; its kind lives on the node.
+		for _, s := range nb.successDeps {
+			if slices.Contains(nb.dependencies, s) {
+				return nil, fmt.Errorf("%w: node %q names %q as both an ordinary and a success-only dependency", ErrValidation, nb.name, s)
+			}
+			if !slices.Contains(effectiveDeps[nb.name], s) {
+				effectiveDeps[nb.name] = append(effectiveDeps[nb.name], s)
+			}
+		}
 	}
 	if len(b.choiceEdges) > 0 || len(b.mergeEdges) > 0 {
 		builderByName := make(map[string]*NodeBuilder, nodeCount)
@@ -715,7 +735,18 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 			snapshot := *q
 			action = &snapshot
 		}
+		if b.mode == DurableReadyNodes { // M26 R3: a retained Choice/MergeBuilder cannot change the built graph
+			action = snapshotReadyAction(action)
+		}
 		node := newNodeWithCapacity(builder.name, action, depCapacity)
+		if len(builder.successDeps) > 0 {
+			node.successDeps = make(map[string]bool, len(builder.successDeps))
+			for _, s := range builder.successDeps {
+				node.successDeps[s] = true
+			}
+		}
+		node.writeKeys = slices.Clone(builder.writeKeys)
+		node.writeKeysSet = builder.writeKeysSet
 
 		// M23 SEAL-01: the WithRetries/WithTimeout/WithContinueOnError mutators are
 		// deleted — they were exported, so they configured a node AFTER build() had
@@ -863,6 +894,12 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 		for _, deps := range effectiveDeps {
 			edgeCount += len(deps)
 		}
+		if dag.mode == DurableReadyNodes { // M26 R3: count the final edges, reconvergence's synthetic ones included
+			edgeCount = 0
+			for _, n := range dag.nodes {
+				edgeCount += len(n.dependsOn)
+			}
+		}
 		if err := validateDefinitionBudget(nodeCount, edgeCount, dag.GetLevels(), b.budget); err != nil {
 			return nil, err
 		}
@@ -870,6 +907,14 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 
 	// M26 R8: the semantic definition version, then the identity it joins (which also refuses an inline child
 	// graph that contains itself or nests past the cap — DefinitionDigest cannot return an error).
+	// M26 R3: ready validation runs on the final graph (reconvergence's synthetic dependencies appended), after the
+	// cheap size refusals above.
+	if dag.mode == DurableReadyNodes {
+		if err := validateReadyGraph(dag); err != nil {
+			return nil, fmt.Errorf("invalid workflow: %w", err)
+		}
+	}
+
 	if b.versionSet {
 		if err := validateDefinitionVersion(b.version); err != nil {
 			return nil, err

@@ -146,7 +146,7 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 		}
 		return a.input, true, nil
 	}
-	authInput, _, err := checkDurable()
+	authInput, childExists, err := checkDurable()
 	if err != nil {
 		return err
 	}
@@ -166,6 +166,13 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// loud, typed refusal here rather than a panic much later.
 	if childDAG == nil {
 		return fmt.Errorf("%w: queue sub-workflow %q: child factory for type %q returned a nil DAG", ErrValidation, a.nodeName, a.childType)
+	}
+	// M26 R3: a new child whose type builds a ready graph is refused before it is enqueued (this build cannot run it).
+	// An existing child keeps its durable verdict, whatever its factory builds now.
+	if !childExists {
+		if err := refuseReadyExecution(childDAG); err != nil {
+			return fmt.Errorf("queue sub-workflow %q: child type %q: %w", a.nodeName, a.childType, err)
+		}
 	}
 	// M26 R8: the pinned version must be the one this registry builds, before anything is enqueued.
 	if a.expectedVersion != "" && childDAG.DefinitionVersion() != a.expectedVersion {

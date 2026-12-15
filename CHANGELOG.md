@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Ready-node execution mode, construction only — `ExecutionMode` (`LevelExecution`, `DurableReadyNodes`),
+  `WorkflowBuilder.WithExecutionMode`, `NodeBuilder.DependsOnSuccess`, `NodeBuilder.WritesKeys`,
+  `MergeBuilder.WritesKeys`** (M26 R3b, requested by a downstream consumer). A `DurableReadyNodes` graph declares
+  success-only edges and per-node write sets, and Build validates it: an unknown mode, a ready-only declaration on a
+  level graph, a dependency of both kinds, fan-out and every sub-workflow form, a merge join action without a write
+  set, a success-only edge touching a choice/merge construct, two nodes consuming one signal, an empty or
+  engine-reserved write key, and overlapping write sets of nodes that may run concurrently all fail Build. A ready
+  graph's choice and merge actions are frozen at Build (a retained builder cannot change them), and its definition
+  identity binds the mode, each node's edges by kind (merge tails apart from ordering dependencies), each choice's
+  ordered routing and each write set; a ready graph always uses the versioned identity. Level graphs, their
+  identities and their builders are unchanged. **This build cannot execute a ready graph yet:** `DAG.Execute`,
+  `Workflow.Execute`, `Tick` and `DeliverAndResume` refuse it with `ErrValidation` before touching the store, taking
+  a claim, delivering a signal or running anything. Dispatch builds the graph only after claiming the item, so it
+  refuses there, before any seed or action, and leaves the item claimed (`DispositionLeftClaimed`, nothing executed,
+  no terminal write, no parent wake): a worker that can run it reclaims it when the lease lapses, its journal (an
+  unfinished rollback included) intact. A ready graph cannot be an inline or parked sub-workflow child, and a
+  queued child whose type builds a ready graph is not enqueued (an existing child keeps its verdict). The ready
+  executor follows. A ready graph's edge budget counts its final edges, the choice-to-merge edge Build adds included.
 - **Durable slot decisions and host-side schedule planning — `ScheduleSpec.Digest`/`InitialState`/`Plan`,
   `ScheduleState`, `SlotPlan`, `SQLiteStore.ScheduleState`/`SlotDecisions`, `SlotDecision`/`SlotReason`,
   `ScheduledSlot`, `WithScheduleErrorHandler`** (M26 R2, requested by a downstream consumer). Every due slot

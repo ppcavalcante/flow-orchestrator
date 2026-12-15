@@ -255,6 +255,9 @@ func (w *Workflow) runHasHardFailure(data *WorkflowData) bool {
 // nodeName) idempotency key). A spurious early Tick (now < fireAt for every
 // timer) does nothing.
 func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err error) {
+	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before the locker can claim anything
+		return false, err
+	}
 	// Acquire the per-WorkflowID lease at this public drive entry, then delegate to
 	// the lease-free executeLocked (single-funnel discipline — Tick does NOT call
 	// public Execute, so the non-reentrant lease is acquired exactly once even

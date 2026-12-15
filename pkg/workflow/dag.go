@@ -152,6 +152,10 @@ type DAG struct {
 	// drive — not per node. This is hasFanOut's shape, the landed precedent above.
 	built bool
 
+	// mode is the scheduler the graph was built for (M26 R3). Set at Build; not part of the replaceable
+	// ExecutionConfig, so WithExecutionConfig cannot change it.
+	mode ExecutionMode
+
 	// mu protects concurrent access to the DAG. It is a POINTER, not a value, and that is
 	// load-bearing (AUD-002 / 116-GC-F7).
 	//
@@ -522,6 +526,9 @@ func (d *DAG) TopologicalSort() ([]*Node, error) {
 // Nodes are executed in topological order, with independent nodes potentially running in parallel.
 // Returns an error if execution fails.
 func (d *DAG) Execute(ctx context.Context, data *WorkflowData) (retErr error) {
+	if err := refuseReadyExecution(d); err != nil { // M26 R3: no ready executor in this build
+		return err
+	}
 	// M23 SEAL-06 — EXECUTION MEDIATION. Every forward route terminates here:
 	// executeNodesInLevel has exactly one non-test caller (this function), and (*Node).execute
 	// in turn has exactly one (executeNodesInLevel), so this is the SOLE NON-TEST GATEWAY to
