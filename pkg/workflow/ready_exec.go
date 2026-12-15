@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"time"
@@ -94,6 +95,9 @@ type readyDrive struct {
 	ack     func(ids []string) error
 	save    func(*WorkflowData) error
 	signals SignalStore
+	// resumable is the ExecuteResumable call this drive serves (nil for Execute, Tick, DeliverAndResume): the end of
+	// the host context is an interruption.
+	resumable *resumableInvocation
 }
 
 // readyConsumesSignals reports whether the graph has a node that reads the signal mailbox.
@@ -253,7 +257,7 @@ func readyClassify(n *Node, data *WorkflowData) (run bool, derived NodeStatus) {
 // (one delta transaction on an incremental store, fenced to the claim when bound) and then syncs them; consumed
 // signals are acknowledged only after that.
 func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, binder *SQLiteStore, fence driveFence,
-	isBound bool, save func(*WorkflowData) error) error {
+	isBound bool, save func(*WorkflowData) error, resumable *resumableInvocation) error {
 	inc, isInc := w.Store.(IncrementalCheckpointer)
 	cp, _ := w.Store.(Checkpointer) //nolint:errcheck // preflightReady required it
 	sy, hasSync := w.Store.(Syncer)
@@ -283,6 +287,15 @@ func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, b
 				return fmt.Errorf("sync: %w", err)
 			}
 		}
+		// A resumable drive confirms it still owns the run once the checkpoint is synced: the claim can lapse to
+		// another worker during the Sync (a barrier waiting on a pinned reader), after the fenced transaction
+		// committed, and nothing (a launch, a compensation, an interruption report) may build on a checkpoint taken
+		// over meanwhile.
+		if isBound && resumable != nil {
+			if err := binder.verifyOwnershipBound(w.WorkflowID, fence); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	signals, _ := w.Store.(SignalStore) //nolint:errcheck // absent = no mailbox
@@ -309,13 +322,13 @@ func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, b
 		}
 		return nil
 	}
-	return w.executeReady(ctx, data, commit, ack, save, signals)
+	return w.executeReady(ctx, data, commit, ack, save, signals, resumable)
 }
 
 // executeReady drives a ready graph from its loaded, identity-checked state. save is the drive's full save (fenced
 // when the drive is bound); commit checkpoints the base's captured changes and syncs them.
 func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit func() error, ack func([]string) error,
-	save func(*WorkflowData) error, signals SignalStore) error {
+	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation) error {
 	d := w.dag
 	// What an earlier drive committed but could not confirm was confirmed before this drive loaded it (the deferred
 	// flush; SQLite's drive-start barrier), so a halt reported or a node launched here builds on durable state.
@@ -347,7 +360,7 @@ func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit 
 		allowed[name] = readyAllowedKeys(d.nodes[name], w.WorkflowID)
 	}
 	x := &readyDrive{w: w, base: data, names: names, allowed: allowed, maxConc: maxConc, saga: w.hasCompensations(),
-		commit: commit, ack: ack, save: save, signals: signals}
+		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable}
 	if d.hasBoundaries { // the read model's boundary metadata, as a level drive projects it
 		if err := d.projectBoundaries(data); err != nil {
 			return err
@@ -390,6 +403,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 	defer cancelRun(nil)
 	results := make(chan readyResult, len(x.names))
 	launched := make(map[string]bool, len(x.names))
+	interrupted := make(map[string]bool)
 	running := 0
 	halted := false
 	var fault error
@@ -483,6 +497,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			}
 		case readyInterrupted:
 			// Not published: the node stays Pending (or Waiting) and runs again on the next drive.
+			interrupted[r.node.name] = true
 		case readyFault:
 			stop(r.err)
 		}
@@ -502,7 +517,21 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		}
 		return execErr
 	}
-	if err := hostCtx.Err(); err != nil {
+	if err := hostCtx.Err(); err != nil && x.resumable != nil {
+		// A host interruption (ExecuteResumable). Every result that came back was committed as it arrived and a node
+		// stopped by the request was not published; what the drained results settle without running anything
+		// (skips, bypasses) is added, and the whole state (the drive's own Pending resets included) is checkpointed
+		// and synced before the interruption is reported; on a claimed store the commit confirms ownership after its
+		// Sync, so a claim lost meanwhile is ErrFencedOut. A drain that left no work it prevented reports the run's own
+		// outcome below.
+		x.derive(launched)
+		if err := x.commit(); err != nil {
+			return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, err)
+		}
+		if x.prevented(launched, interrupted) {
+			return interruptedError(hostCtx, x.resumable)
+		}
+	} else if err != nil {
 		cause := fmt.Errorf("workflow cancelled: %w", err)
 		if x.saga {
 			// Compensate only once the rollback marker is confirmed: a marker that may be lost would let a later drive
@@ -532,6 +561,26 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		return fmt.Errorf("%w: ready drive of %q ended with node %q unsettled and nothing waiting", ErrCorruptData, x.w.WorkflowID, stalled)
 	}
 	return nil
+}
+
+// prevented reports whether the interruption kept work from running: a node it stopped, or a node this drive did
+// not get to that is ready now (a Pending node whose dependencies are resolved, or a wait whose wake this drive
+// never evaluated). A node blocked behind a wait is not prevented work.
+func (x *readyDrive) prevented(launched, interrupted map[string]bool) bool {
+	for _, name := range x.names {
+		if interrupted[name] {
+			return true
+		}
+		if launched[name] {
+			continue
+		}
+		if st, _ := x.base.GetNodeStatus(name); st == Pending || st == Waiting {
+			if run, _ := readyClassify(x.w.dag.nodes[name], x.base); run {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // disarmWaits clears every armed wait with the rollback marker: a run that rolls back never moves forward again, so
@@ -578,7 +627,7 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 	ss SignalStore, tracer trace.Tracer) readyResult {
 	spanCtx, span := tracer.Start(runCtx, n.name)
 	defer span.End()
-	res := readyAttempts(spanCtx, n, snapshot, allowed, ss)
+	res := readyAttempts(spanCtx, n, snapshot, allowed, ss, x.resumable != nil)
 	if res.kind == readyFailed {
 		span.RecordError(res.err)
 		span.SetStatus(codes.Error, "node execution failed")
@@ -586,30 +635,38 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 	return res
 }
 
-func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore) readyResult {
+func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
+	resumable bool) readyResult {
 	interrupted := func() readyResult { return readyResult{node: n, kind: readyInterrupted, err: context.Cause(ctx)} }
 	if n.suspendable { // a suspension node has no retry and no timeout (as in level mode)
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		return readyAttempt(ctx, n, snapshot, allowed, ss)
+		return readyAttempt(ctx, n, snapshot, allowed, ss, nil, resumable)
 	}
-	nodeCtx := ctx
+	// own is this node's timeout, a value of its own: a timeout inherited from an enclosing scope (an outer node
+	// driving this workflow) carries another cause, and is the drive's interruption, not this node's failure.
+	nodeCtx, own := ctx, error(nil)
 	if n.timeout > 0 {
 		var cancel context.CancelFunc
-		nodeCtx, cancel = context.WithTimeoutCause(ctx, n.timeout, errNodeTimeout)
+		own = fmt.Errorf("%w: node %s after %v", errNodeTimeout, n.name, n.timeout)
+		nodeCtx, cancel = context.WithTimeoutCause(ctx, n.timeout, own)
 		defer cancel()
 	}
 	delay := time.Second
 	var res readyResult
 	for attempt := 0; ; attempt++ {
+		// Identity, not errors.Is: a host cause's own Is method could claim to match this scope's marker.
+		if attempt > 0 && resumable && own != nil && context.Cause(nodeCtx) == own { //nolint:errorlint // identity of this scope's marker
+			return res // the node's own timeout ended its retries: the last failure stands, whatever happened since
+		}
 		switch {
 		case ctx.Err() != nil: // the drive was cancelled before this attempt: the node's outcome is still open
 			return interrupted()
 		case attempt > 0 && nodeCtx.Err() != nil: // the node's own timeout ended its retries: the last failure stands
 			return res
 		}
-		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss)
+		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss, own, resumable)
 		if res.kind != readyFailed || res.terminal || attempt >= n.retryCount {
 			return res
 		}
@@ -623,7 +680,8 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 
 // readyAttempt runs the action once on a fresh copy of the snapshot and freezes what it wrote. Only the engine's
 // signal consumers see the mailbox (ss) and a consumed-signal collector.
-func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore) readyResult {
+func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
+	own error, resumable bool) readyResult {
 	d := snapshot.Clone()
 	d.beginDeltaCapture()
 	var consumed *consumedSignals
@@ -659,13 +717,24 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 	if verr != nil {
 		return failed(true, verr)
 	}
+	// A cancellation the drive asked for: the context ended for a cause other than this node's own timeout, and the
+	// action returned that cancellation. Under ExecuteResumable the node's own timeout is this scope's cause value, so
+	// a deadline inherited from an enclosing drive is an interruption; Execute keeps counting any node timeout cause
+	// as the node's failure.
+	ownTimeout := (resumable && own != nil && cause == own) || //nolint:errorlint // identity: a cause's Is method could claim the marker
+		(!resumable && errors.Is(cause, errNodeTimeout))
+	cancelled := cause != nil && !ownTimeout &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || echoesCause(err, cause))
 	switch {
 	case err == nil, kind == readySuspended:
+	case resumable && cancelled:
+		// Under ExecuteResumable a cancellation is an interruption even when it also carries ErrSuspended (a cause
+		// wrapping it); Execute keeps treating that return as an illegal suspension.
+		return readyResult{node: n, kind: readyInterrupted, err: err}
 	case errors.Is(err, ErrSuspended):
 		return readyResult{node: n, kind: readyFailed, terminal: true,
 			err: fmt.Errorf("node %s returned ErrSuspended but is not a declared suspension node", n.name)}
-	case cause != nil && !errors.Is(cause, errNodeTimeout) &&
-		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cause)):
+	case cancelled:
 		return readyResult{node: n, kind: readyInterrupted, err: err}
 	default:
 		return failed(false, err)
@@ -674,6 +743,16 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		res.consumed = consumed.drain()
 	}
 	return res
+}
+
+// echoesCause reports whether err carries the cause. errors.Is compares with ==, which panics on a comparable type
+// holding a non-comparable value (an interface field holding a slice), so the cause is matched only when its value
+// compares safely; otherwise an action must return ctx.Err() to be recognized as cancelled.
+func echoesCause(err, cause error) bool {
+	if !reflect.ValueOf(cause).Comparable() {
+		return false
+	}
+	return errors.Is(err, cause)
 }
 
 // readyChoose selects a choice's branch. The engine evaluates the predicates itself, on a sealed copy (a predicate

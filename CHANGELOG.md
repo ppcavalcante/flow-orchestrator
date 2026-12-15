@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **`Workflow.ExecuteResumable` and `ErrInterrupted` — a host interruption is not a cancellation** (M26 R3d). For a
+  `DurableReadyNodes` workflow, the end of the caller's context (a shutdown or a deadline) stops new launches and
+  asks the running nodes to stop; what completes is committed and synced as usual, a node stopped by the request
+  goes back to `Pending` (a waiting node keeps its wait), and the call returns an error matching `ErrInterrupted`,
+  the context's error and its cause only once that state is checkpointed, synced and still owned by the drive (a
+  lost claim is `ErrFencedOut`). Nothing is compensated and no rollback starts, so a saga resumes forward. A node's
+  own timeout, or any error that is not a cancellation, is a failure, and a failure committed before or during the
+  drain takes precedence; a run whose rollback already started only resumes it. The call reports an interruption
+  only when work was kept from running (a stopped node, a ready node not reached, a wait whose wake was not
+  checked); otherwise it reports the run's outcome (`ErrSuspended` when only waits remain). When an action, a
+  migration or a compensation returns the interruption of a drive it started itself, the result keeps that error
+  (text, `errors.Is`/`errors.As` for every other target) but does not match `ErrInterrupted`. A node's timeout is
+  its own: a deadline inherited from an enclosing drive interrupts this one instead of failing the node. Resume with the same workflow id: committed nodes never run
+  again, an interrupted action may (actions must be idempotent). Only the drive `ExecuteResumable` starts has these
+  semantics (a workflow an action drives inside it keeps its own entry point's), and a level graph is refused with
+  `ErrValidation` before anything is acquired: `Execute` keeps its caller-cancel behaviour.
 - **Ready-node executor — a `DurableReadyNodes` graph now runs as a `Workflow` drive (`Execute`, `Tick`,
   `DeliverAndResume`); `ErrUndeclaredWrite`** (M26 R3c). Each node launches as soon as its dependencies' results are
   durable: it runs on its own copy of the committed state (a fresh copy per retry), and its status, output, declared

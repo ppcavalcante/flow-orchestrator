@@ -410,6 +410,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	}
 	// M26 R2: a scheduled slot reaches only the drive dispatch offered it to (see scopeScheduledSlot).
 	ctx = scopeScheduledSlot(ctx, w)
+	ctx, resumable := scopeResumable(ctx, w) // M26 R3: only the drive ExecuteResumable started
 
 	// CUR-002/AUD-031: a typed-nil Store (a non-nil interface wrapping a nil concrete pointer)
 	// passes every `w.Store != nil` guard below but panics on the first call through it. Reject it
@@ -757,11 +758,19 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		return fmt.Errorf("%w: workflow %q", ErrDAGNotBuilt, w.WorkflowID)
 	}
 
+	// M26 R3: a resumable drive on a claimed store confirms it still owns the run after everything it wrote before
+	// driving (the identity save, a migration, their barriers), before it runs forward or rolls back: the claim can
+	// lapse to another worker during such a write's post-commit barrier.
+	if resumable != nil && isBound {
+		if err := binder.verifyOwnershipBound(w.WorkflowID, fence); err != nil {
+			return err
+		}
+	}
 	if data.IsRollingBack() {
 		return w.finishRollback(data, nil, save)
 	}
 	if w.dag.mode == DurableReadyNodes {
-		return w.executeReadyLocked(ctx, data, binder, fence, isBound, save)
+		return w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
 	}
 
 	// Wire durable mid-run checkpointing when the Store supports it (M9). A Store

@@ -28,9 +28,11 @@ import (
 // that were committed. An action whose completion was not committed (it was running at a crash, its checkpoint
 // failed, or its result was discarded by a store fault) runs again when the run is resumed forward, so actions must
 // be idempotent; a durable halt stops that replay, and a rollback compensates only recorded completions, so an
-// effect that was never recorded under a halt or a rollback must be reconciled outside the engine. A store fault (a failed checkpoint, sync or mailbox read) stops the drive without recording a failure
-// or compensating. Cancelling the drive's context leaves unfinished nodes to run again and, for a saga, rolls back
-// once its rollback marker is confirmed.
+// effect that was never recorded under a halt or a rollback must be reconciled outside the engine. A store fault (a
+// failed checkpoint, sync or mailbox read) stops the drive without recording a failure or compensating. Cancelling
+// the context of Execute leaves unfinished nodes to run again and, for a saga, rolls back once its rollback marker is
+// confirmed; under ExecuteResumable the end of the context is a host interruption instead (ErrInterrupted: nothing
+// is compensated and the run resumes forward).
 //
 // Not yet: a bare DAG.Execute (no durable store), dispatch and sub-workflow children refuse a ready graph with
 // ErrValidation before running anything. Dispatch, which builds the graph after claiming the item, leaves the item

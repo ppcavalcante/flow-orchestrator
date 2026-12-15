@@ -236,6 +236,7 @@ var surfaceCensus = map[string]censusEntry{
 
 	// ── Workflow: public API ───────────────────────────────────────────────────────
 	"Workflow.Execute()":                 {sanctioned, "the other graph-level entry point. T6 landed: the executeLocked check refuses an unstamped DAG with ErrDAGNotBuilt"},
+	"Workflow.ExecuteResumable()":        {sanctioned, "M26 R3d: Execute's entry for a DurableReadyNodes graph where the end of ctx is a host interruption (ErrInterrupted); it funnels into the same executeLocked, so the unstamped-DAG refusal holds, and it refuses a level graph before acquiring anything"},
 	"Workflow.DeliverSignal()":           {sanctioned, "M19 public API"},
 	"Workflow.DeliverAndResume()":        {sanctioned, "M19 public API"},
 	"Workflow.DueTimers()":               {sanctioned, "M20 public API"},
