@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"unicode/utf8"
 )
 
 // ExecutionMode selects how a workflow's nodes are scheduled (M26 R3).
@@ -14,10 +15,26 @@ import (
 // are durably committed, commits each node's result on its own, and isolates concurrent nodes' writes through
 // declared write sets (WritesKeys).
 //
-// Status: a DurableReadyNodes graph can be built and carries its mode, typed edges and write sets in its
-// definition identity, but this build cannot execute it yet: every drive entry point refuses it with
-// ErrValidation before touching the store or running anything. Dispatch, which builds the graph after claiming the
-// item, leaves the item claimed for a worker that can run it (DispositionLeftClaimed, nothing executed).
+// A DurableReadyNodes graph runs as a Workflow drive (Execute, Tick, DeliverAndResume) on a store that implements
+// Checkpointer (and SignalStore when it waits for signals); on a multi-process SQLite store the drive needs a claim.
+// Each node runs on its own copy of the committed state; its status, output, declared data keys and wait are
+// committed and synced together before any dependent launches, so a restart never re-runs a node whose completion
+// was confirmed. Values are kept as every store returns them after a reload: strings, bools and finite floats as
+// they are, integers and integral floats as int64, any other value as its JSON text (nil as "null"); a NaN or an
+// infinity fails the node. A failed attempt publishes nothing. The first failure that is not tolerated halts the run
+// in its own checkpoint: no new node launches, every node that will not run is skipped, running siblings are
+// cancelled (one that still completes is committed), and a resumed drive returns the failure without running
+// anything; a saga's rollback marker lands in that same checkpoint, and its rollback compensates only completions
+// that were committed. An action whose completion was not committed (it was running at a crash, its checkpoint
+// failed, or its result was discarded by a store fault) runs again when the run is resumed forward, so actions must
+// be idempotent; a durable halt stops that replay, and a rollback compensates only recorded completions, so an
+// effect that was never recorded under a halt or a rollback must be reconciled outside the engine. A store fault (a failed checkpoint, sync or mailbox read) stops the drive without recording a failure
+// or compensating. Cancelling the drive's context leaves unfinished nodes to run again and, for a saga, rolls back
+// once its rollback marker is confirmed.
+//
+// Not yet: a bare DAG.Execute (no durable store), dispatch and sub-workflow children refuse a ready graph with
+// ErrValidation before running anything. Dispatch, which builds the graph after claiming the item, leaves the item
+// claimed for a worker that can run it (DispositionLeftClaimed, nothing executed).
 type ExecutionMode uint8
 
 const (
@@ -39,8 +56,10 @@ func (m ExecutionMode) String() string {
 	}
 }
 
-// errReadyExecutionUnavailable refuses to drive a DurableReadyNodes graph in a build without the ready executor.
-var errReadyExecutionUnavailable = fmt.Errorf("%w: DurableReadyNodes graphs cannot be executed by this build yet", ErrValidation)
+// errReadyExecutionUnavailable refuses to run a DurableReadyNodes graph where this build has no ready drive: a bare
+// DAG.Execute (no durable store), dispatch, and sub-workflow children. A Workflow drives it (Execute, Tick,
+// DeliverAndResume).
+var errReadyExecutionUnavailable = fmt.Errorf("%w: a DurableReadyNodes graph runs only as a Workflow drive in this build", ErrValidation)
 
 // refuseReadyExecution fails closed on a ready graph, before any store access, migration, seed or action.
 func refuseReadyExecution(d *DAG) error {
@@ -136,6 +155,18 @@ func validateReadyGraph(d *DAG) error {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// Names and keys are persisted: one a JSON store would rewrite (invalid UTF-8) could merge two writers or rename a
+	// node across a restart.
+	for _, name := range names {
+		if !utf8.ValidString(name) {
+			return fmt.Errorf("%w: node name %q is not valid UTF-8", ErrValidation, name)
+		}
+		for _, k := range d.nodes[name].writeKeys {
+			if !utf8.ValidString(k) {
+				return fmt.Errorf("%w: node %q declares write key %q, which is not valid UTF-8", ErrValidation, name, k)
+			}
+		}
+	}
 
 	construct := make(map[string]bool) // choices, choice targets, merges, merge tails
 	signalOwner := make(map[string]string)
@@ -190,13 +221,23 @@ func validateReadyGraph(d *DAG) error {
 		}
 	}
 
-	// Two writers of one key may run concurrently unless one is an ancestor of the other. Writers of a key, in
-	// topological order, are all ordered iff each is reachable from the previous one (reachability is transitive),
-	// so only consecutive writers are checked, and only for keys with more than one writer.
+	return checkWriteOverlap(d, func(n *Node) []string { return n.writeKeys })
+}
+
+// checkWriteOverlap refuses two writers of one key that may run concurrently (neither is an ancestor of the other).
+// Writers of a key, in topological order, are all ordered iff each is reachable from the previous one (reachability
+// is transitive), so only consecutive writers are checked, and only for keys with more than one writer.
+func checkWriteOverlap(d *DAG, keysOf func(*Node) []string) error {
+	names := make([]string, 0, len(d.nodes))
+	for name := range d.nodes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	writers := make(map[string][]string)
 	for _, name := range names {
-		seen := make(map[string]bool, len(d.nodes[name].writeKeys))
-		for _, k := range d.nodes[name].writeKeys {
+		keys := keysOf(d.nodes[name])
+		seen := make(map[string]bool, len(keys))
+		for _, k := range keys {
 			if !seen[k] {
 				seen[k] = true
 				writers[k] = append(writers[k], name)

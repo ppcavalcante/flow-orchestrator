@@ -78,7 +78,7 @@ func (a *waitForSignalOrTimeoutAction) Execute(ctx context.Context, data *Workfl
 	// checkpoint re-runs and re-applies the same idempotent write, D37-04).
 	sigs, err := ss.TakeSignals(data.GetWorkflowID())
 	if err != nil {
-		return err
+		return storeFault(err) // M26 R3: a mailbox read fault is the store's, not the action's
 	}
 	for _, sig := range sigs {
 		if sig.Name != a.signalName {

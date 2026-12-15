@@ -99,7 +99,7 @@ func (a *waitForSignalAction) Execute(ctx context.Context, data *WorkflowData) e
 	}
 	sigs, err := ss.TakeSignals(data.GetWorkflowID())
 	if err != nil {
-		return err
+		return storeFault(err) // M26 R3: a mailbox read fault is the store's, not the action's
 	}
 	for _, sig := range sigs {
 		if sig.Name != a.signalName {
@@ -180,7 +180,7 @@ func (w *Workflow) DeliverSignal(sig Signal) error {
 // on its own, and a crash between them just means the signal is buffered for the
 // next drive (no loss). NO background scheduler is involved.
 func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
-	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before delivering or claiming anything
+	if err := w.preflightReady(); err != nil { // M26 R3: before delivering or claiming anything
 		return err
 	}
 	// Deliver first WITHOUT the drive lease (the mailbox write is independently

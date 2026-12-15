@@ -346,7 +346,7 @@ func (w *Workflow) locker() Locker {
 // It loads any existing state, executes the DAG, and persists the final state.
 // Returns an error if execution fails.
 func (w *Workflow) Execute(ctx context.Context) error {
-	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before the locker can claim anything
+	if err := w.preflightReady(); err != nil { // M26 R3: before the locker can claim anything
 		return err
 	}
 	// Single-writer lease (M10 ph37, D37-07b): serialize concurrent drives of this
@@ -424,6 +424,16 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	ctx, binder, fence, isBound, err := resolveDriveFence(ctx, w)
 	if err != nil {
 		return err
+	}
+	if w.dag.mode == DurableReadyNodes {
+		// M26 R3: each node's checkpoint is fenced to this drive's claim on a multi-process store; and a deferring
+		// store writes out what it still holds before the drive loads it.
+		if sq := backingSQLite(w.Store); sq != nil && sq.dur.mp && (!isBound || fence.token == 0) {
+			return fmt.Errorf("%w: a DurableReadyNodes drive on a multi-process SQLite store needs a claim (use a claim locker)", ErrValidation)
+		}
+		if err := w.flushDeferredForReady(); err != nil {
+			return err
+		}
 	}
 	// The per-drive callbacks below are this drive's own: when a host action drives this workflow with its ctx, the
 	// outer drive's checkpoint, sync and signal plumbing must not reach it (they write under the outer drive's fence).
@@ -631,6 +641,13 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// resume matches the graph the state was just migrated onto.
 			migrated = true
 		}
+		// M26 R3: a ready drive's state (loaded or migrated) is validated and put in its one representation before the
+		// identity is persisted or a rollback reads it: a rejected value leaves the old journal and digest intact.
+		if w.dag.mode == DurableReadyNodes {
+			if err := readyNormalizeBase(data); err != nil {
+				return err
+			}
+		}
 		data.setReserved(defDigestKey, currentDigest)
 		if migrated || (versioned && !hasDigest) {
 			// M26 R8: bind the identity durably BEFORE anything runs — an accepted migration together with its
@@ -742,6 +759,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 
 	if data.IsRollingBack() {
 		return w.finishRollback(data, nil, save)
+	}
+	if w.dag.mode == DurableReadyNodes {
+		return w.executeReadyLocked(ctx, data, binder, fence, isBound, save)
 	}
 
 	// Wire durable mid-run checkpointing when the Store supports it (M9). A Store
@@ -893,40 +913,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// compensated state. The run still FAILED: return the original error
 			// (ph47: finishRollback returns a typed *SagaError if any compensation
 			// failed, else the original err — never a false-clean).
-			data.SetRollingBack(true)
-			// M12 ph49: journal WHY we are rolling back, in the SAME snapshot as the
-			// marker (resolves ph48-F2). err is already classified above; a *ExecutionError
-			// is a node failure, else a ctx Canceled/DeadlineExceeded. On resume,
-			// reconstructCause reads this to return the TRUE cause (a cancel as a cancel),
-			// not a node-failure inferred from an incidental Failed node.
-			switch {
-			case execErr != nil:
-				data.SetTriggerCause(TriggerFailure)
-			case errors.Is(err, context.Canceled):
-				data.SetTriggerCause(TriggerCanceled)
-			case errors.Is(err, context.DeadlineExceeded):
-				data.SetTriggerCause(TriggerDeadlineExceeded)
-			}
-			if w.Store != nil {
-				// A save that committed but could not confirm its durability (errCommittedNotDurable) did persist
-				// the marker: compensate, as for any committed marker; the barrier stays owed and the next save pays it.
-				// Unless the drive could not confirm it still holds its claim: the marker is in the journal, so stop
-				// as a lost claim does mid-rollback (the retry, or the successor, resumes the rollback from it).
-				saveErr := save(data)
-				switch {
-				case saveErr == nil:
-				case errors.Is(saveErr, errCommittedNotDurable) && errors.Is(saveErr, errClaimUnverified):
-					return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", saveErr, err) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
-				case errors.Is(saveErr, errCommittedNotDurable):
-				default:
-					return fmt.Errorf("%w (additionally, failed to persist rollback marker: %w)", err, saveErr)
-				}
-			}
-			// finishRollback drives best-effort compensation, persists the compensated
-			// state, and composes the honest outcome: a *SagaError enumerating the exact
-			// {compensated, failed, skipped} partition when >=1 compensation failed, or
-			// the original err (`cause`) on a fully-clean rollback.
-			return w.finishRollback(data, err, save)
+			return w.rollBackAfter(data, err, triggerCauseOf(err, execErr != nil), save)
 		}
 
 		// Non-triggering failure (e.g. a checkpoint-flush error): save the failed
@@ -954,6 +941,57 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	ackConsumed()
 
 	return nil
+}
+
+// triggerCauseOf names why a run that stopped with err rolls back: a node failure, or the drive's cancellation.
+func triggerCauseOf(err error, failure bool) TriggerCause {
+	switch {
+	case failure:
+		return TriggerFailure
+	case errors.Is(err, context.Canceled):
+		return TriggerCanceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return TriggerDeadlineExceeded
+	}
+	return TriggerNone
+}
+
+// rollBackAfter sets and persists the rolling_back marker of a run that stopped with err, then runs its rollback
+// (level and ready drives).
+func (w *Workflow) rollBackAfter(data *WorkflowData, err error, cause TriggerCause, save func(*WorkflowData) error) error {
+	// Set + PERSIST the rolling_back marker BEFORE compensating, so a crash
+	// between here and the rollback resumes into the rollback drive (ph48),
+	// never re-runs forward. Then run the compensation pass and persist the
+	// compensated state. The run still FAILED: return the original error
+	// (ph47: finishRollback returns a typed *SagaError if any compensation
+	// failed, else the original err — never a false-clean).
+	data.SetRollingBack(true)
+	// M12 ph49: journal WHY we are rolling back, in the SAME snapshot as the
+	// marker (resolves ph48-F2). On resume, reconstructCause reads this to return the TRUE cause (a cancel as a
+	// cancel), not a node-failure inferred from an incidental Failed node.
+	if cause != TriggerNone {
+		data.SetTriggerCause(cause)
+	}
+	if w.Store != nil {
+		// A save that committed but could not confirm its durability (errCommittedNotDurable) did persist
+		// the marker: compensate, as for any committed marker; the barrier stays owed and the next save pays it.
+		// Unless the drive could not confirm it still holds its claim: the marker is in the journal, so stop
+		// as a lost claim does mid-rollback (the retry, or the successor, resumes the rollback from it).
+		saveErr := save(data)
+		switch {
+		case saveErr == nil:
+		case errors.Is(saveErr, errCommittedNotDurable) && errors.Is(saveErr, errClaimUnverified):
+			return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", saveErr, err) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
+		case errors.Is(saveErr, errCommittedNotDurable):
+		default:
+			return fmt.Errorf("%w (additionally, failed to persist rollback marker: %w)", err, saveErr)
+		}
+	}
+	// finishRollback drives best-effort compensation, persists the compensated
+	// state, and composes the honest outcome: a *SagaError enumerating the exact
+	// {compensated, failed, skipped} partition when >=1 compensation failed, or
+	// the original err (`cause`) on a fully-clean rollback.
+	return w.finishRollback(data, err, save)
 }
 
 // checkGraphIdentity verifies that the persisted state being resumed is

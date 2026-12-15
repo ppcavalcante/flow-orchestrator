@@ -30,6 +30,13 @@ pkg/workflow/node.go	(*Node).execute	setnodestatus	completed	#1
 pkg/workflow/node.go	(*Node).execute	setnodestatus	failed	#0
 pkg/workflow/node.go	(*Node).execute	setnodestatus	failed	#1
 pkg/workflow/node.go	(*Node).execute	setnodestatus	failed	#2
+pkg/workflow/ready_exec.go	(*readyDrive).apply	setnodestatus	bypassed	#0
+pkg/workflow/ready_exec.go	(*readyDrive).apply	setnodestatus	completed	#0
+pkg/workflow/ready_exec.go	(*readyDrive).apply	setoutput	n/a	#0
+pkg/workflow/ready_exec.go	(*readyDrive).derive	setnodestatus	indeterminate	#0
+pkg/workflow/ready_exec.go	(*readyDrive).run	setnodestatus	failed	#0
+pkg/workflow/ready_exec.go	(*readyDrive).run	setnodestatus	skipped	#0
+pkg/workflow/ready_exec.go	readyNormalizeBase	setoutput	n/a	#0
 pkg/workflow/saga_rollback.go	compensateLevel	setnodestatus	compensated	#0
 pkg/workflow/saga_rollback.go	compensateLevel	setnodestatus	compensationfailed	#0
 pkg/workflow/signal.go	(*waitForSignalAction).Execute	setoutput	n/a	#0

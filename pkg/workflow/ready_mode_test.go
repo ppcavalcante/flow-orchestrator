@@ -213,41 +213,14 @@ func TestReadyMode_RetainedBuildersCannotChangeTheBuiltGraph(t *testing.T) {
 }
 
 // Every drive entry point refuses a ready graph before touching the store or running anything.
-func TestReadyMode_ExecutionFailsClosed(t *testing.T) {
+func TestReadyMode_BareExecutionFailsClosed(t *testing.T) {
 	ran := 0
-	build := func(t *testing.T, s WorkflowStore) *Workflow {
-		b := readyBuilder()
-		b.AddNode("a").WithAction(ActionFunc(func(context.Context, *WorkflowData) error { ran++; return nil }))
-		d, err := b.Build()
-		require.NoError(t, err)
-		return &Workflow{WorkflowID: "rw", Store: s, dag: d}
-	}
-	ctx := context.Background()
-	s := mkFaultStore(t, WithMultiProcess())
-
-	d := build(t, nil).dag
-	require.ErrorIs(t, d.Execute(ctx, NewWorkflowData("rw")), errReadyExecutionUnavailable)
-
-	w := build(t, s).WithMultiProcessLocker("A")
-	require.ErrorIs(t, w.Execute(ctx), errReadyExecutionUnavailable)
-	_, err := w.Tick(ctx, time.Now())
-	require.ErrorIs(t, err, errReadyExecutionUnavailable)
-	require.ErrorIs(t, w.DeliverAndResume(ctx, Signal{ID: "sig-1", Name: "go"}), errReadyExecutionUnavailable)
-	_, err = s.Load("rw")
-	require.ErrorIs(t, err, ErrNotFound, "nothing written")
-	tok, err := s.Claim(ctx, "rw", "B")
+	b := readyBuilder()
+	b.AddNode("a").WithAction(ActionFunc(func(context.Context, *WorkflowData) error { ran++; return nil }))
+	d, err := b.Build()
 	require.NoError(t, err)
-	assert.Equal(t, int64(1), int64(tok), "no claim was taken before the refusal")
+	require.ErrorIs(t, d.Execute(context.Background(), NewWorkflowData("rw")), errReadyExecutionUnavailable)
 	assert.Zero(t, ran)
-
-	sigs, err := s.TakeSignals("rw")
-	require.NoError(t, err)
-	assert.Empty(t, sigs, "no signal delivered")
-
-	b := NewWorkflowBuilder()
-	b.AddSubWorkflow("child", d)
-	_, err = b.Build()
-	require.ErrorIs(t, err, ErrValidation, "a ready graph cannot be a sub-workflow")
 }
 
 // dispatch refuses a ready graph from its factory before seeding or driving it.

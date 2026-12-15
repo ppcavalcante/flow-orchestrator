@@ -11,6 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Added:**
+- **Ready-node executor — a `DurableReadyNodes` graph now runs as a `Workflow` drive (`Execute`, `Tick`,
+  `DeliverAndResume`); `ErrUndeclaredWrite`** (M26 R3c). Each node launches as soon as its dependencies' results are
+  durable: it runs on its own copy of the committed state (a fresh copy per retry), and its status, output, declared
+  data keys and wait are committed in one checkpoint of its own and synced before any dependent launches or its
+  consumed signals are acknowledged. A restart therefore never re-runs a node whose completion was confirmed, and
+  re-runs one that had not committed (proven with a killed process). Values are frozen at the node's return in the
+  representation every store gives after a reload (strings, bools and finite floats as they are, integers and
+  integral floats as `int64`, other values as JSON text, `nil` as `"null"`; NaN, infinities, invalid UTF-8 and
+  values the encoder cannot represent fail the node, and a ready graph's node names and write keys must be valid
+  UTF-8), so a
+  successor reads the same value with or without a restart and a reference the action kept cannot change it. Only
+  the engine's signal consumers see the mailbox; a choice's predicates run on a sealed copy (any write fails the
+  choice) and the engine bypasses the untaken targets; a rollback marker disarms the run's timers; the keys a
+  signal consumer writes are checked against every other writer before the drive
+  claims anything. A
+  write outside the node's write set (`WritesKeys`), or to another node's state, fails the node with
+  `ErrUndeclaredWrite` and discards its result; a failed attempt, tolerated or not, publishes nothing. A
+  success-only dependency of a tolerated failure is skipped; an ordinary one runs. The first failure that is not
+  tolerated halts the run in its own checkpoint (with a saga's rollback marker): nothing new launches, every node
+  that will not run is skipped, running siblings are cancelled (one that still completes is committed), and a
+  resumed drive returns the failure without running anything; a saga compensates the completions that were committed, and its
+  recovered cause lists only non-tolerated failures. An action whose completion was not committed runs again when
+  the run resumes forward (actions must be idempotent); a durable halt stops that replay and a rollback compensates
+  only recorded completions, so an effect never recorded under a halt or rollback must be reconciled outside the
+  engine. A store fault — a failed checkpoint, sync,
+  signal-mailbox read, or a lost claim at acknowledgement — stops the drive without recording a failure or
+  compensating. Cancelling the drive's context commits what finished, leaves the rest to run again and, for a saga,
+  rolls back once its rollback marker is confirmed (an unconfirmed marker is a store fault, resumed next drive).
+  Writes are checked on every attempt, failed ones included. A deferring store
+  (FlatBuffers group commit, any `Syncer`) is synced before the drive loads. A ready drive needs a `Checkpointer`
+  store (and a `SignalStore` when it waits for signals) and, on a multi-process SQLite store, a claim (the
+  `*SQLiteStore` itself as `Workflow.Store`, with a claim locker); each is refused with `ErrValidation` before a
+  claim is taken. A bare `DAG.Execute`, dispatch and sub-workflow children still refuse a ready graph (dispatch
+  leaves the item claimed, as below).
 - **Ready-node execution mode, construction only — `ExecutionMode` (`LevelExecution`, `DurableReadyNodes`),
   `WorkflowBuilder.WithExecutionMode`, `NodeBuilder.DependsOnSuccess`, `NodeBuilder.WritesKeys`,
   `MergeBuilder.WritesKeys`** (M26 R3b, requested by a downstream consumer). A `DurableReadyNodes` graph declares
@@ -21,14 +55,14 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   graph's choice and merge actions are frozen at Build (a retained builder cannot change them), and its definition
   identity binds the mode, each node's edges by kind (merge tails apart from ordering dependencies), each choice's
   ordered routing and each write set; a ready graph always uses the versioned identity. Level graphs, their
-  identities and their builders are unchanged. **This build cannot execute a ready graph yet:** `DAG.Execute`,
-  `Workflow.Execute`, `Tick` and `DeliverAndResume` refuse it with `ErrValidation` before touching the store, taking
-  a claim, delivering a signal or running anything. Dispatch builds the graph only after claiming the item, so it
+  identities and their builders are unchanged. At R3b, `DAG.Execute`, `Workflow.Execute`, `Tick` and
+  `DeliverAndResume` refused it with `ErrValidation` before touching the store (R3c, above, runs it as a `Workflow`
+  drive; a bare `DAG.Execute` still refuses). Dispatch builds the graph only after claiming the item, so it
   refuses there, before any seed or action, and leaves the item claimed (`DispositionLeftClaimed`, nothing executed,
   no terminal write, no parent wake): a worker that can run it reclaims it when the lease lapses, its journal (an
   unfinished rollback included) intact. A ready graph cannot be an inline or parked sub-workflow child, and a
-  queued child whose type builds a ready graph is not enqueued (an existing child keeps its verdict). The ready
-  executor follows. A ready graph's edge budget counts its final edges, the choice-to-merge edge Build adds included.
+  queued child whose type builds a ready graph is not enqueued (an existing child keeps its verdict). A ready
+  graph's edge budget counts its final edges, the choice-to-merge edge Build adds included.
 - **Durable slot decisions and host-side schedule planning — `ScheduleSpec.Digest`/`InitialState`/`Plan`,
   `ScheduleState`, `SlotPlan`, `SQLiteStore.ScheduleState`/`SlotDecisions`, `SlotDecision`/`SlotReason`,
   `ScheduledSlot`, `WithScheduleErrorHandler`** (M26 R2, requested by a downstream consumer). Every due slot

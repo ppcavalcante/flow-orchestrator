@@ -265,6 +265,9 @@ func reconstructCause(data *WorkflowData, dag *DAG) error {
 	var failures []NodeError
 	for name := range dag.nodes {
 		if status, _ := data.GetNodeStatus(name); status == Failed {
+			if dag.mode == DurableReadyNodes && dag.nodes[name].continueOnError {
+				continue // M26 R3: a tolerated failure did not halt the run
+			}
 			failures = append(failures, NodeError{NodeName: name, Err: errRecoveredForwardFailure})
 		}
 	}

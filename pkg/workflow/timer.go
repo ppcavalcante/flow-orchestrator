@@ -255,7 +255,7 @@ func (w *Workflow) runHasHardFailure(data *WorkflowData) bool {
 // nodeName) idempotency key). A spurious early Tick (now < fireAt for every
 // timer) does nothing.
 func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err error) {
-	if err := refuseReadyExecution(w.dag); err != nil { // M26 R3: before the locker can claim anything
+	if err := w.preflightReady(); err != nil { // M26 R3: before the locker can claim anything
 		return false, err
 	}
 	// Acquire the per-WorkflowID lease at this public drive entry, then delegate to
@@ -268,6 +268,10 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	}
 	defer release()
 
+	// M26 R3: a ready drive reads the checkpoint on disk, not one a deferring store still holds in memory.
+	if err := w.flushDeferredForReady(); err != nil {
+		return false, err
+	}
 	due, err := w.DueTimers(now)
 	if err != nil {
 		return false, err
