@@ -127,7 +127,7 @@ func TestFault_SyncFsyncError_ErrIO(t *testing.T) {
 	require.NoError(t, s.Save(d))
 
 	// Fail the wal_checkpoint PRAGMA (the fsync boundary).
-	disarm := armFault(&faultPlan{kind: "exec", sqlSubstr: "wal_checkpoint", err: errFaultInjected})
+	disarm := armFault(&faultPlan{kind: "query", sqlSubstr: "wal_checkpoint", err: errFaultInjected})
 	defer disarm()
 
 	err := s.Sync("wf")

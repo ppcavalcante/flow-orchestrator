@@ -805,7 +805,7 @@ func (a *fanOutAction) driveBranch(ctx context.Context, store WorkflowStore, par
 
 	branchDAG := a.branch(idx, item)
 	child := &Workflow{dag: branchDAG, WorkflowID: childID, Store: store}
-	if err := child.Execute(withDriveID(ctx, childID)); err != nil {
+	if err := child.Execute(asEngineChild(withDriveID(ctx, childID))); err != nil {
 		return nil, err // includes ctx.Canceled when a sibling fail-fasts this branch mid-run.
 	}
 	final, err := store.Load(childID)

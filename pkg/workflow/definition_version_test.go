@@ -494,12 +494,12 @@ func TestQueuedChildPin_OnlyAnInsertedPinEnablesTheFeature(t *testing.T) {
 	_, ok := childPin(t, s, "child-a")
 	assert.False(t, ok)
 
-	queued, err := s.enqueueSubWorkflow("child-a", "childType", nil, "parent-wf", "sig", 1, "v1")
+	queued, err := s.enqueueSubWorkflow("child-a", "childType", nil, "parent-wf", "sig", 1, "v1", nil)
 	require.NoError(t, err)
 	assert.False(t, queued)
 	assert.False(t, featureEnabled(t, s, featureChildVersion), "a no-op duplicate does not enable the feature")
 
-	queued, err = s.enqueueSubWorkflow("child-b", "childType", nil, "parent-wf", "sig", 1, "v1")
+	queued, err = s.enqueueSubWorkflow("child-b", "childType", nil, "parent-wf", "sig", 1, "v1", nil)
 	require.NoError(t, err)
 	assert.True(t, queued)
 	assert.True(t, featureEnabled(t, s, featureChildVersion))
@@ -509,7 +509,7 @@ func TestQueuedChildPin_OnlyAnInsertedPinEnablesTheFeature(t *testing.T) {
 // still succeeds. An R8 claim of the pinned child succeeds.
 func TestQueuedChildPin_PreM26ClaimOfAPinnedChildIsRefused(t *testing.T) {
 	s := mkQueueStore(t)
-	_, err := s.enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1")
+	_, err := s.enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1", nil)
 	require.NoError(t, err)
 	_, err = s.EnqueueSubWorkflow("unpinned", "childType", nil, "parent-wf", "sig2", 1)
 	require.NoError(t, err)
@@ -536,7 +536,7 @@ func TestQueuedChildPin_PreR8BinaryRefusesTheStore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "q.db")
 	s, err := NewSQLiteStore(path, WithMultiProcess())
 	require.NoError(t, err)
-	_, err = s.enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1")
+	_, err = s.enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1", nil)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 	again, err := NewSQLiteStore(path, WithMultiProcess())
@@ -553,7 +553,7 @@ func TestQueuedChildPin_PreR8BinaryRefusesTheStore(t *testing.T) {
 func TestQueuedChildPin_ReclaimAfterLapse(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
 	h := openSharedLeaseStores(t, 2, clk)
-	_, err := h[0].enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1")
+	_, err := h[0].enqueueSubWorkflow("pinned", "childType", nil, "parent-wf", "sig", 1, "v1", nil)
 	require.NoError(t, err)
 	first, err := h[0].ClaimNext("A", "childType")
 	require.NoError(t, err)

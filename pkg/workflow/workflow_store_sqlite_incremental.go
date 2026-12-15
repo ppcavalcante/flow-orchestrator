@@ -205,7 +205,7 @@ func shadowFromData(data *WorkflowData) (*shadowState, error) {
 // writes only the delta in one crash-atomic transaction, then (post-commit) advances the
 // shadow. With no shadow yet, the target is built from an empty baseline → every row is
 // "new" → a correct full write.
-func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
+func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 	ctx := context.Background()
 	if data == nil {
 		return fmt.Errorf("%w: cannot checkpoint nil workflow data", ErrValidation)
@@ -226,7 +226,7 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	base := s.shadow[id]
+	base, baseRev, cached := s.cachedShadowLocked(id)
 
 	// p67-AF1 fix: an empty shadow does NOT mean an empty DB. If we diffed a checkpoint
 	// against a nil baseline while the durable DB already held rows for this id (a reopen
@@ -235,14 +235,21 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
 	// delete NOTHING, leaking stale prior-process rows and diverging from a full Save
 	// (BITE 1). So when there is no in-memory baseline, hydrate it from the DB's current
 	// committed frontier, so the diff sees (and deletes) the rows the new state dropped.
-	if base == nil {
+	if !cached {
+		rev, rerr := readJournalRev(ctx, s.db, id) // before the rows: a write in between shows as a revision change
+		if rerr != nil {
+			return rerr
+		}
 		hydrated, herr := s.hydrateShadowFromDB(ctx, id)
 		if herr != nil {
 			return herr
 		}
-		base = hydrated // nil when the workflow has no rows yet → true first-write full path
+		base, baseRev = hydrated, rev // nil when the workflow has no rows yet → true first-write full path
 	}
 
+	if err := s.barrierBeforeCommitLocked(ctx, id, f, true); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		// The executor's per-level checkpoint drives this path; BEGIN IMMEDIATE acquires the write
@@ -256,11 +263,16 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
 			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
 		}
 	}()
+	// A write by another handle between the revision read above and this transaction's write lock is caught here,
+	// before this transaction writes anything: it rolls back and the checkpoint starts over from a new baseline.
+	if err := s.foreignWriteInTxLocked(ctx, tx, id, baseRev, true); err != nil {
+		return err
+	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn — reject a stale-token write BEFORE
 	// any row lands (mu is held; the CAS reads tokenState + re-reads leases.fencing_token). No-op
 	// in single-process mode or for a non-claimed drive. renew-on-checkpoint happens inside it.
-	if err := s.checkFencingLocked(ctx, tx, id); err != nil {
+	if err := s.checkFencingLocked(ctx, tx, id, f); err != nil {
 		return err
 	}
 
@@ -269,12 +281,12 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
 	// on whether the row exists — a fragile distinction (base is never nil here after
 	// hydration, and an UPDATE on an absent row would silently no-op the anchor). The
 	// UPSERT is correct on the first write, a reopen-without-Load, and a normal level alike.
-	if _, err := tx.ExecContext(ctx,
+	if err := journalWrite(ctx, tx,
 		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at`,
 		id, boolToInt(target.rollingBack), target.triggerCause, unixNanoNow(),
 	); err != nil {
-		return fmt.Errorf("%w: upsert workflow: %w", ErrIO, err)
+		return fmt.Errorf("upsert workflow: %w", err)
 	}
 
 	if err := diffNodes(ctx, tx, id, baseNodes(base), target.nodes); err != nil {
@@ -287,27 +299,24 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData) error {
 		return err
 	}
 
+	rev, err := readJournalRev(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}
 	committed = true
+	s.noteOwnRevLocked(id, rev)
 	// Advance the shadow ONLY after a durable COMMIT (crash-safety ordering).
-	s.shadow[id] = target
+	s.setShadowLocked(id, target, rev)
 
 	// ph68 durability cadence. In Strict (synchronous=FULL + fullfsync=1) the COMMIT above
 	// is already power-loss-durable per level — nothing more to do. In Batched(K)
 	// (synchronous=NORMAL + WAL) the COMMIT only appended WAL frames; force a durable
 	// wal_checkpoint(TRUNCATE) every Kth checkpoint so a power-loss loses ≤K un-checkpointed
 	// levels. (s.mu is held; caller of saveIncremental holds it for the whole body.)
-	if !s.dur.strict {
-		s.ckptCount[id]++
-		if s.dur.batchK <= 1 || s.ckptCount[id]%s.dur.batchK == 0 {
-			if err := s.walCheckpointFullLocked(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return s.batchBoundaryLocked(ctx, id)
 }
 
 // hydrateShadowFromDB reconstructs the diff baseline from the workflow's CURRENT durable
@@ -386,12 +395,12 @@ func diffNodes(ctx context.Context, tx *sql.Tx, id string, base, target map[stri
 		if prev, ok := base[node]; ok && prev == row {
 			continue // unchanged — skip (the O(Δ) win)
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)
 			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET status=excluded.status, output=excluded.output, has_output=excluded.has_output`,
 			id, node, row.status, row.output, boolToInt(row.hasOutput),
 		); err != nil {
-			return fmt.Errorf("%w: upsert node %q: %w", ErrIO, node, err)
+			return fmt.Errorf("upsert node %q: %w", node, err)
 		}
 	}
 	for node := range base {
@@ -411,12 +420,12 @@ func diffData(ctx context.Context, tx *sql.Tx, id string, base, target map[strin
 		if prev, ok := base[k]; ok && prev.equal(row) {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)
 			 ON CONFLICT(workflow_id, key) DO UPDATE SET kind=excluded.kind, i_val=excluded.i_val, f_val=excluded.f_val, s_val=excluded.s_val`,
 			id, k, row.kind, row.iv, row.fv, row.sv,
 		); err != nil {
-			return fmt.Errorf("%w: upsert data %q: %w", ErrIO, k, err)
+			return fmt.Errorf("upsert data %q: %w", k, err)
 		}
 	}
 	for k := range base {
@@ -436,12 +445,12 @@ func diffWaits(ctx context.Context, tx *sql.Tx, id string, base, target map[stri
 		if prev, ok := base[node]; ok && prev == fireAt {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)
 			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET fire_at=excluded.fire_at`,
 			id, node, fireAt,
 		); err != nil {
-			return fmt.Errorf("%w: upsert wait %q: %w", ErrIO, node, err)
+			return fmt.Errorf("upsert wait %q: %w", node, err)
 		}
 	}
 	for node := range base {

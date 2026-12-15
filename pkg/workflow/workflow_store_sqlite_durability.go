@@ -2,7 +2,11 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -128,14 +132,254 @@ func (d sqliteDurability) pragmas() []string {
 	}
 }
 
-// walCheckpointFullLocked forces a durable WAL checkpoint (TRUNCATE = the strongest
-// wal_checkpoint variant: checkpoints all frames AND truncates the WAL, blocking until the
-// data is fsync'd into the main DB). This is the Batched(K) durability boundary and the
-// Sync() floor. Caller holds s.mu.
+// walCheckpointFullLocked is the Batched(K) boundary and the Sync() floor. It runs wal_checkpoint(TRUNCATE) (copies
+// every frame into the main database, fsyncs it and truncates the WAL) and reads the result row. A reader that pins
+// part of the WAL makes the checkpoint incomplete (busy=1 after busy_timeout), and an incomplete checkpoint does not
+// sync the frames it could not copy. Strict commits were each synced already (synchronous=FULL), so only truncation is
+// delayed; under Batched the frames are then made durable by fullSyncBarrierLocked. A reader can delay the WAL's
+// truncation, never the durability of a commit. Caller holds s.mu.
 func (s *SQLiteStore) walCheckpointFullLocked(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+	var busy, frames, done int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &done); err != nil {
 		return fmt.Errorf("%w: wal_checkpoint: %w", ErrIO, err)
 	}
+	if s.dur.strict || (busy == 0 && (frames < 0 || done >= frames)) {
+		return nil
+	}
+	return s.fullSyncBarrierLocked(ctx)
+}
+
+// durabilityBarrierHook, when set by a test, runs in every fullSyncBarrierLocked on its connection, after it was set
+// to synchronous=FULL and before the write (to count, fail or inspect it).
+var durabilityBarrierHook func(conn *sql.Conn) error
+
+// fullSyncBarrierLocked makes every committed WAL frame durable without a checkpoint: it commits one row write on the
+// writer connection with synchronous=FULL, so SQLite itself syncs its WAL file at that commit (a whole-file sync, so
+// every earlier frame with it), then restores synchronous=NORMAL. Readers cannot block it. Batched only; caller
+// holds s.mu with no transaction open.
+func (s *SQLiteStore) fullSyncBarrierLocked(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return classifyTxErr("durability barrier", err)
+	}
+	defer conn.Close() //nolint:errcheck // returns the single connection to the pool
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
+		return fmt.Errorf("%w: durability barrier: %w", ErrIO, err)
+	}
+	// A failed restore leaves the connection at FULL: every later commit is synced, the safe direction.
+	defer conn.ExecContext(ctx, "PRAGMA synchronous=NORMAL") //nolint:errcheck // see above
+	if h := durabilityBarrierHook; h != nil {
+		if err := h(conn); err != nil {
+			return fmt.Errorf("%w: durability barrier: %w", ErrIO, err)
+		}
+	}
+	res, err := conn.ExecContext(ctx,
+		`INSERT INTO durability_barrier(id, n) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1`)
+	if err != nil {
+		return classifyTxErr("durability barrier", err)
+	}
+	// A transaction that changes nothing commits without writing (or syncing) the WAL: the barrier must change its row.
+	if n, _ := res.RowsAffected(); n != 1 { //nolint:errcheck // modernc always returns it
+		return fmt.Errorf("%w: the durability barrier write changed %d rows, want 1", ErrCorruptData, n)
+	}
+	return nil
+}
+
+// commitGenLocked identifies the claim generation a commit of id under f is made under: for a bound drive, every lease
+// condition it runs under (its own claim or unowned generation, and its in-process ancestors' claims, so a takeover of
+// a parent is a new generation for its children too); unbound, the claim this handle holds.
+func (s *SQLiteStore) commitGenLocked(id string, f driveFence) string {
+	if !f.bound {
+		return "h" + strconv.FormatInt(int64(s.heldTokenLocked(id)), 10)
+	}
+	var b strings.Builder
+	for _, c := range f.conds {
+		fmt.Fprintf(&b, "%d:%s=%d/%t;", len(c.id), c.id, c.token, c.unowned)
+	}
+	return b.String()
+}
+
+// errCommittedNotDurable marks a full Save that committed but whose durability barrier failed: the state is in the
+// journal (a later reader sees it), only its durability is unconfirmed, and the barrier is owed.
+var errCommittedNotDurable = errors.New("the save committed but its durability is not confirmed")
+
+// prepareDrive runs before a drive of id executes anything: it pays an owed barrier and passes the drive's baseline
+// (see barrierBeforeCommitLocked), so the journal the drive resumes is durable first. A bound drive's conditions are
+// checked first, so a drive about to be refused records no baseline.
+func (s *SQLiteStore) prepareDrive(id string, f driveFence) error {
+	if err := validateWorkflowID(id); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx := context.Background()
+	if s.dur.strict {
+		return nil
+	}
+	if f.bound {
+		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
+			return err
+		}
+	}
+	// Every drive start passes a barrier: whether another handle wrote the journal since this handle's last baseline
+	// cannot be told from a claim generation alone (unclaimed drives share generation 0, and same-owner handles in one
+	// process share a live token), so a drive never trusts a cached baseline at its start.
+	delete(s.barrierGen, id)
+	return s.barrierBeforeCommitLocked(ctx, id, f, true)
+}
+
+// barrierBeforeCommitLocked runs before a Batched commit of workflow id under fence f. A barrier that failed is still
+// owed: it is paid before any further progress, and a commit that cannot pay it fails without writing. A checkpoint
+// (baseline) also passes one when this handle has not yet done so under the commit's claim generation, so every
+// ownership transition — a takeover from another handle, or a handle returning after one — confirms the commits it
+// inherits instead of adding its own K on top of them. Caller holds mu.
+func (s *SQLiteStore) barrierBeforeCommitLocked(ctx context.Context, id string, f driveFence, baseline bool) error {
+	if s.dur.strict {
+		return nil
+	}
+	gen := s.commitGenLocked(id, f)
+	var rev int64
+	newGen := false
+	if baseline {
+		r, err := readJournalRev(ctx, s.db, id)
+		if err != nil {
+			return err
+		}
+		rev = r
+		last, seen := s.barrierGen[id]
+		own, known := s.ownRev[id]
+		newGen = !seen || last != gen || !known || own != rev
+	}
+	if !s.barrierOwed && !newGen {
+		return nil
+	}
+	if f.bound {
+		// A superseded drive learns it here, not after paying a barrier that may fail and hide the takeover (a
+		// rollback would then compensate one more level for a workflow it no longer owns).
+		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
+			return err
+		}
+	}
+	s.barrierOwed = true
+	if err := s.fullSyncBarrierLocked(ctx); err != nil {
+		return err
+	}
+	s.barrierOwed = false
+	if newGen {
+		s.barrierGen[id] = gen
+		s.ckptCount[id] = 0
+		s.ownRev[id] = rev
+	}
+	return nil
+}
+
+// foreignWriteInTxLocked checks, inside a write's transaction and before it writes, that no other handle wrote id
+// since this write's baseline: under Batched, that the journal is still at the revision barrierBeforeCommitLocked read
+// (ownRev) — else this commit would add to that handle's unconfirmed commits, up to K of them with their barrier not
+// yet run; and for a checkpoint (shadow), in every mode, that it is still at baseRev, the revision the shadow it diffs
+// against reflects. On a mismatch the shadow is dropped and it returns errForeignWrite: the transaction rolls back
+// unwritten and retryForeignWrite starts the write over (a new baseline first, the shadow rebuilt from the rows).
+// Caller holds mu.
+func (s *SQLiteStore) foreignWriteInTxLocked(ctx context.Context, tx *sql.Tx, id string, baseRev int64, shadow bool) error {
+	if s.dur.strict && !shadow {
+		return nil
+	}
+	pre, err := readJournalRev(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	foreign := shadow && pre != baseRev
+	if !s.dur.strict {
+		if own, known := s.ownRev[id]; !known || pre != own {
+			foreign = true
+		}
+	}
+	if foreign {
+		delete(s.shadow, id)
+		delete(s.shadowRev, id)
+		return errForeignWrite
+	}
+	return nil
+}
+
+// cachedShadowLocked returns id's shadow and the revision it reflects, if both are cached. Caller holds mu.
+func (s *SQLiteStore) cachedShadowLocked(id string) (*shadowState, int64, bool) {
+	sh, ok := s.shadow[id]
+	rev, rok := s.shadowRev[id]
+	if !ok || sh == nil || !rok {
+		return nil, 0, false
+	}
+	return sh, rev, true
+}
+
+// setShadowLocked caches sh as id's shadow at journal revision rev. Caller holds mu.
+func (s *SQLiteStore) setShadowLocked(id string, sh *shadowState, rev int64) {
+	s.shadow[id] = sh
+	s.shadowRev[id] = rev
+}
+
+// fullSaveBaselineLocked is a full Save's counterpart of a checkpoint's baseline (Batched): a Save writing over a
+// journal another handle wrote since this handle's last baseline (or over an existing journal this handle never wrote)
+// confirms those commits first, so it does not land on top of them. A journal still at revision 0 needs none; the
+// transaction checks the revision again under its write lock. Caller holds mu.
+func (s *SQLiteStore) fullSaveBaselineLocked(ctx context.Context, id string, f driveFence) error {
+	if s.dur.strict {
+		return nil
+	}
+	rev, err := readJournalRev(ctx, s.db, id)
+	if err != nil {
+		return err
+	}
+	own, known := s.ownRev[id]
+	if (known && own != rev) || (!known && rev != 0) {
+		delete(s.barrierGen, id) // forces the baseline, which records ownRev
+		return s.barrierBeforeCommitLocked(ctx, id, f, true)
+	}
+	s.ownRev[id] = rev
+	return nil
+}
+
+var errForeignWrite = errors.New("another handle wrote the workflow during this write")
+
+// foreignWriteAttempts bounds retryForeignWrite: a workflow another handle keeps writing returns ErrJournalChanged
+// (an ErrBusy) rather than spin.
+const foreignWriteAttempts = 3
+
+// retryForeignWrite runs a Batched checkpoint, starting it over while another handle's write lands between its
+// baseline and its transaction (see foreignWriteInTxLocked).
+func retryForeignWrite(checkpoint func() error) error {
+	for range foreignWriteAttempts {
+		if err := checkpoint(); !errors.Is(err, errForeignWrite) {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: another handle kept writing it during the checkpoint", ErrJournalChanged)
+}
+
+// noteOwnRevLocked records the revision a committed write of this handle left. Caller holds mu.
+func (s *SQLiteStore) noteOwnRevLocked(id string, rev int64) {
+	if !s.dur.strict {
+		s.ownRev[id] = rev
+	}
+}
+
+// batchBoundaryLocked runs the Batched(K) cadence after a committed checkpoint of workflow id: every Kth commit
+// passes the durability barrier. With barrierBeforeCommitLocked, at most K commits are ever unconfirmed. The commit
+// already landed: a barrier failure (ErrIO/ErrBusy) stops the drive and stays owed. Strict stores are durable per
+// commit. Caller holds mu.
+func (s *SQLiteStore) batchBoundaryLocked(ctx context.Context, id string) error {
+	if s.dur.strict {
+		return nil
+	}
+	s.ckptCount[id]++
+	if s.dur.batchK > 1 && s.ckptCount[id]%s.dur.batchK != 0 {
+		return nil
+	}
+	s.barrierOwed = true
+	if err := s.walCheckpointFullLocked(ctx); err != nil {
+		return err
+	}
+	s.barrierOwed = false
 	return nil
 }
 
@@ -152,5 +396,29 @@ func (s *SQLiteStore) Sync(workflowID string) error {
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.walCheckpointFullLocked(ctx)
+	if s.dur.strict {
+		return s.walCheckpointFullLocked(ctx)
+	}
+	s.barrierOwed = true
+	if err := s.walCheckpointFullLocked(ctx); err != nil {
+		return err
+	}
+	s.barrierOwed = false
+	return nil
+}
+
+// journalWrite executes one journal row write (an INSERT or UPSERT into workflows, nodes, data_kv or waits) inside a
+// checkpoint transaction and requires that it changed exactly one row. An upsert changes one row whether it inserts
+// or updates, so zero means the write did not happen (a trigger's RAISE(IGNORE), a tampered schema): the checkpoint
+// must fail and roll back rather than commit a node's status without its data. The error is classified here (a SQL
+// failure is ErrIO, a skipped write ErrCorruptData, which is not retryable); the caller adds only the operation.
+func journalWrite(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrIO, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 { //nolint:errcheck // modernc always returns it
+		return fmt.Errorf("%w: a journal write changed %d rows, want 1", ErrCorruptData, n)
+	}
+	return nil
 }

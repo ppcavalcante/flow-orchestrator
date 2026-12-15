@@ -115,7 +115,7 @@ func (w *Workflow) hasCompensations() bool {
 // Returns the sagaOutcome — the EXACT partition of the run's Completed nodes across
 // {compensated, failedToCompensate, skipped} — which executeLocked turns into a typed
 // *SagaError when any compensation failed (ph47). Single-shot; crash-resume is ph48.
-func (w *Workflow) driveRollback(data *WorkflowData) *sagaOutcome {
+func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) error) *sagaOutcome {
 	// Fresh context — NOT the (possibly cancelled) caller ctx. Inject the workflow
 	// Clock so a compensation reads "now" through it (no-determinism-tax parity with
 	// executeLocked), defaulting to the system clock.
@@ -163,7 +163,12 @@ func (w *Workflow) driveRollback(data *WorkflowData) *sagaOutcome {
 		// per-level checkpoint. A checkpoint Save error is folded into the outcome
 		// (ph47-F2 pattern) — finishRollback's final Save stays authoritative.
 		if w.Store != nil {
-			if err := w.Store.Save(data); err != nil {
+			if err := save(data); err != nil {
+				// M26 R3: a successor owns the workflow, or may (its claim could not be checked): compensate nothing more.
+				if errors.Is(err, ErrFencedOut) || errors.Is(err, errClaimUnverified) {
+					out.fenced = err
+					return out
+				}
 				out.mu.Lock()
 				out.saveErr = err
 				out.mu.Unlock()
@@ -288,6 +293,7 @@ type sagaOutcome struct {
 	failedToCompensate []NodeError
 	skipped            []string
 	saveErr            error // §1: the last per-reverse-level checkpoint Save error, if any
+	fenced             error // M26 R3: a per-level save was fenced out (or its claim unverifiable); the pass stopped there
 }
 
 func (o *sagaOutcome) markCompensated(name string) {

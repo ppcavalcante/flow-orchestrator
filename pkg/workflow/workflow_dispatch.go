@@ -348,6 +348,9 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// AND the BLOCKER-1 seam's no-op property (a re-claimed COMPLETE journal must NOT be re-run). So we seed
 	// ONLY when Load finds no prior journal (ErrNotFound); on a re-claim we skip the seed and Execute resumes
 	// from the committed frontier. (ph82's reclaim-after-death rides exactly this gate.)
+	// M26 R3: every write of this run — the input seed and the whole drive — is fenced by exactly the claim taken
+	// above; a re-claim of the same handle meanwhile (e.g. while the factory built the graph) fences it out.
+	claimFence := claimedFence(item.WorkflowID, item.Token, nil)
 	if len(item.Input) > 0 {
 		if _, lerr := store.Load(item.WorkflowID); errors.Is(lerr, ErrNotFound) {
 			// FRESH run — no prior journal → safe to seed the input.
@@ -355,7 +358,7 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 			if serr := seedInput(seed, item.Input); serr != nil {
 				return failClaimedItem(store, res, claim, item, fmt.Errorf("%w: seed input for %q: %w", ErrValidation, item.WorkflowID, serr))
 			}
-			if sverr := store.Save(seed); sverr != nil {
+			if sverr := store.saveBound(seed, claimFence); sverr != nil {
 				// A transient seed-Save failure (ErrBusy/ErrIO under MP contention) must TERMINALIZE the row,
 				// not leak it `claimed` (review ph81-F2 — consistent with every other error path; retry is ph82).
 				return failClaimedItem(store, res, claim, item, fmt.Errorf("seed save for %q: %w", item.WorkflowID, sverr))
@@ -402,7 +405,7 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	w := &Workflow{dag: dag, WorkflowID: item.WorkflowID, Store: store, registry: reg}
 	res.Executed = true
 	// M26 R2: the run's scheduled slot (or none — masking a slot inherited from an enclosing scheduled drive).
-	execCtx := withDepthSeed(runCtx, item.Depth)
+	execCtx := offerDriveFence(withDepthSeed(runCtx, item.Depth), w, claimFence)
 	if item.slot != nil { // an unscheduled run passes nothing; executeLocked masks any slot inherited from ctx
 		execCtx = offerScheduledSlot(execCtx, w, item.slot)
 	}
@@ -706,6 +709,9 @@ func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAt
 // infra faults OUTSIDE node logic (the checkpoint store write, the claim txn), which surface as a BARE
 // ErrBusy/ErrIO, not wrapped in an *ExecutionError.
 func isRetryableInfra(err error) bool {
+	if errors.Is(err, ErrCorruptData) {
+		return false // corruption is never retried, whatever else failed with it
+	}
 	var execErr *ExecutionError
 	if errors.As(err, &execErr) {
 		return false // poison — a node's logic failed; do not retry regardless of the node's cause.

@@ -62,6 +62,15 @@ func (e shadowEdit) applyTo(sh *shadowState) {
 // per-level touched keys; d is the current WorkflowData (the store re-reads each key's
 // value). One transaction; shadow advanced post-commit for cross-path coherence.
 func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) error {
+	return s.saveDeltaBound(changed, d, driveFence{})
+}
+
+// saveDeltaBound is SaveDeltaCheckpoint fenced by the claim f a drive is bound to (see driveFence).
+func (s *SQLiteStore) saveDeltaBound(changed ChangeSet, d *WorkflowData, f driveFence) error {
+	return s.recheckFenceAfter(retryForeignWrite(func() error { return s.saveDelta(changed, d, f) }), f)
+}
+
+func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence) error {
 	ctx := context.Background()
 	if d == nil {
 		return fmt.Errorf("%w: cannot checkpoint nil workflow data", ErrValidation)
@@ -77,8 +86,12 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 	// The shadow must reflect the committed frontier for cross-path coherence. If it's cold
 	// (first delta after a reopen without Load), hydrate it from the DB so a later full
 	// SaveCheckpoint diffs correctly (ph67-AF1 parity).
-	base := s.shadow[id]
-	if base == nil {
+	base, baseRev, cached := s.cachedShadowLocked(id)
+	if !cached {
+		rev, rerr := readJournalRev(ctx, s.db, id) // before the rows: a write in between shows as a revision change
+		if rerr != nil {
+			return rerr
+		}
 		hydrated, herr := s.hydrateShadowFromDB(ctx, id)
 		if herr != nil {
 			return herr
@@ -86,7 +99,7 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 		if hydrated == nil {
 			hydrated = emptyShadow()
 		}
-		base = hydrated
+		base, baseRev = hydrated, rev
 	}
 	// ph69-F1: do NOT mutate the live shadow during the txn. A rolled-back (crash) delta must
 	// leave s.shadow[id] at the pre-crash committed frontier (the ph67-F1 post-commit-advance
@@ -95,6 +108,9 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 	// that would reintroduce the O(N²)/level cost this phase exists to kill.)
 	var pending []shadowEdit
 
+	if err := s.barrierBeforeCommitLocked(ctx, id, f, true); err != nil {
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("%w: begin: %w", ErrIO, err)
@@ -105,20 +121,25 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
 		}
 	}()
+	// A write by another handle between the revision read above and this transaction's write lock is caught here,
+	// before this transaction writes anything: it rolls back and the checkpoint starts over from a new baseline.
+	if err := s.foreignWriteInTxLocked(ctx, tx, id, baseRev, true); err != nil {
+		return err
+	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	if err := s.checkFencingLocked(ctx, tx, id); err != nil {
+	if err := s.checkFencingLocked(ctx, tx, id, f); err != nil {
 		return err
 	}
 
 	// workflows row — unconditional idempotent UPSERT (one row, cheap; keeps the anchor
 	// current incl. rolling_back/trigger_cause without a scalar-change gate — ph68 shape).
-	if _, err := tx.ExecContext(ctx,
+	if err := journalWrite(ctx, tx,
 		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at`,
 		id, boolToInt(d.IsRollingBack()), int64(d.TriggerCause()), unixNanoNow(),
 	); err != nil {
-		return fmt.Errorf("%w: upsert workflow: %w", ErrIO, err)
+		return fmt.Errorf("upsert workflow: %w", err)
 	}
 
 	// nodes: for each reported node, re-read its status + output from d. A node with NEITHER
@@ -141,12 +162,12 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 			pending = append(pending, shadowEdit{dom: deltaNode, key: node, del: true})
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)
 			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET status=excluded.status, output=excluded.output, has_output=excluded.has_output`,
 			id, node, row.status, row.output, boolToInt(row.hasOutput),
 		); err != nil {
-			return fmt.Errorf("%w: upsert node %q: %w", ErrIO, node, err)
+			return fmt.Errorf("upsert node %q: %w", node, err)
 		}
 		pending = append(pending, shadowEdit{dom: deltaNode, key: node, node: row})
 	}
@@ -166,12 +187,12 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 		if eerr != nil {
 			return eerr
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)
 			 ON CONFLICT(workflow_id, key) DO UPDATE SET kind=excluded.kind, i_val=excluded.i_val, f_val=excluded.f_val, s_val=excluded.s_val`,
 			id, key, kind, iv, fv, sv,
 		); err != nil {
-			return fmt.Errorf("%w: upsert data %q: %w", ErrIO, key, err)
+			return fmt.Errorf("upsert data %q: %w", key, err)
 		}
 		pending = append(pending, shadowEdit{dom: deltaData, key: key, kv: encKVRow{kind: kind, iv: iv, fv: fv, sv: sv}})
 	}
@@ -187,20 +208,25 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 			pending = append(pending, shadowEdit{dom: deltaWait, key: node, del: true})
 			continue
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)
 			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET fire_at=excluded.fire_at`,
 			id, node, fireAt,
 		); err != nil {
-			return fmt.Errorf("%w: upsert wait %q: %w", ErrIO, node, err)
+			return fmt.Errorf("upsert wait %q: %w", node, err)
 		}
 		pending = append(pending, shadowEdit{dom: deltaWait, key: node, wait: fireAt})
 	}
 
+	rev, err := readJournalRev(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: commit: %w", ErrIO, err)
 	}
 	committed = true
+	s.noteOwnRevLocked(id, rev)
 	// ph69-F1: apply the staged O(Δ) edits to the shadow only NOW, after a durable COMMIT. A
 	// rolled-back txn returns above (never reaching here), so `base` — which for a warm shadow
 	// IS s.shadow[id] — is only ever mutated post-commit → it stays at the last-committed
@@ -210,22 +236,14 @@ func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) er
 	}
 	base.rollingBack = d.IsRollingBack()
 	base.triggerCause = int64(d.TriggerCause())
-	s.shadow[id] = base
+	s.setShadowLocked(id, base, rev)
 
 	// ph69-F2: the Batched(K) durability cadence — same as saveIncremental (incremental.go).
 	// Without it a SQLiteBatched store driving forward through the fast path would NEVER fire
 	// the every-Kth wal_checkpoint(TRUNCATE), breaking the ≤K power-loss bound + growing the
 	// WAL unbounded (the ph68 fsync-relapse class recurring in a sibling path). Strict is
 	// per-commit-durable already (synchronous=FULL), so this is Batched-only.
-	if !s.dur.strict {
-		s.ckptCount[id]++
-		if s.dur.batchK <= 1 || s.ckptCount[id]%s.dur.batchK == 0 {
-			if err := s.walCheckpointFullLocked(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return s.batchBoundaryLocked(ctx, id)
 }
 
 // encNodeFromData re-reads a single node's status+output from d and encodes it EXACTLY as

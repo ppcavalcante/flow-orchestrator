@@ -326,7 +326,7 @@ func (a *subWorkflowAction) Execute(ctx context.Context, parentData *WorkflowDat
 	// ID is pushed on the drive stack so a grandchild that would re-use an ancestor ID is
 	// caught by the guard above. Parent ctx cancellation flows into child.Execute for free.
 	child := &Workflow{dag: a.child, WorkflowID: childID, Store: store}
-	if err := child.Execute(withDriveID(ctx, childID)); err != nil {
+	if err := child.Execute(asEngineChild(withDriveID(ctx, childID))); err != nil {
 		return err // child failure → non-ErrSuspended → parent node Failed (INV-01 terminal-no-op)
 	}
 

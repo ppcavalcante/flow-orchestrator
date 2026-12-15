@@ -93,14 +93,14 @@ func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool
 // the completion target (DEC-P94-PARENT-ADDRESS-COLUMN). parentID/parentSig must be non-empty (a sub-workflow
 // child by definition has a parent).
 func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int) (queued bool, err error) {
-	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "")
+	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "", nil)
 }
 
 // enqueueSubWorkflow is EnqueueSubWorkflow with an optional pinned child definition version (M26 R8). A pinned
 // insert enables featureChildVersion in the same transaction — only when it inserted the row — so an M26
 // binary that cannot check pins refuses to open the store from then on.
 func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int,
-	childVersion string) (queued bool, err error) {
+	childVersion string, conds []fenceCond) (queued bool, err error) {
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueSubWorkflow requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -132,6 +132,10 @@ func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, pare
 		return false, classifyTxErr("enqueue subworkflow begin", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	// M26 R3: a parent drive enqueues its child only while every condition it runs under still holds.
+	if err := checkCondsLocked(ctx, tx, conds); err != nil {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at, parent_id, parent_signal, depth, child_version)
 		 VALUES (?,?,?,?, 'pending', 0, ?, ?, ?, ?, ?)

@@ -188,7 +188,7 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
 	// Then acquire the per-WorkflowID lease at this public drive entry and delegate
 	// to the lease-free executeLocked (single-funnel discipline — does NOT call
 	// public Execute, so the non-reentrant lease is acquired exactly once).
-	release, err := w.locker().Acquire(ctx, w.WorkflowID)
+	ctx, release, err := w.acquireDrive(ctx)
 	if err != nil {
 		return err
 	}

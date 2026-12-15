@@ -181,6 +181,51 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   §15.R1 — requested by a downstream consumer.)
 
 **Fixed:**
+- **Durability primitives (M26 R3 prerequisites).** (1) A drive's writes are now fenced by the claim it STARTED
+  under. The fencing token is held per store handle, so after the same handle re-claimed a workflow (a new token) an
+  older drive's checkpoints, identity write and final save used the new token and passed the fence. A drive is now
+  bound to the claim dispatch took for it (including the input seed, so a reclaim while the factory builds the graph
+  fences the whole run), or the one its multi-process locker acquired, or else the one its handle holds at start;
+  every write of the drive (checkpoints, final and rollback saves, signal acknowledgements) is checked against it, and
+  its checkpoints renew that claim's lease. A multi-process locker whose claims come from another SQLite store than
+  `Workflow.Store` (the field reassigned after `WithMultiProcessLocker`) is refused with `ErrValidation` before the
+  drive runs. A workflow driven from inside another workflow's action spawns its own sub-workflows on its own store
+  (before, on the outer drive's) and no longer inherits the outer drive's checkpoint, sync or signal plumbing (a
+  storeless inner workflow could write its journal through the outer store). A drive that loses its claim during a
+  saga rollback stops compensating at that level (its successor owns the rollback). An
+  inline sub-workflow or fan-out branch also requires its parent's claim, and a queued child is enqueued only while the
+  parent holds its claim, so a superseded parent publishes no child results and creates no child work (only children
+  the engine starts on the same store inherit this). A drive that started without a claim is bound to the lease
+  generation it saw unowned, so it is refused once the workflow is claimed, even if that claim was released again.
+  Binding applies to the concrete
+  `*SQLiteStore` only: a store type that embeds it keeps its own `Save`/checkpoint overrides. The public
+  `Save`/`SaveCheckpoint`/`SaveDeltaCheckpoint` keep using the handle's current claim. (2) `SQLiteStore.Sync` and the
+  Batched(K) boundary checked only that `wal_checkpoint(TRUNCATE)` ran, not its result: with a reader holding the WAL
+  the checkpoint is incomplete and does not sync the frames it could not copy, yet durability was reported. They now
+  read the result. Strict commits were each synced already; under Batched an incomplete checkpoint is followed by a
+  durability barrier, one write SQLite commits with `synchronous=FULL`, which syncs the WAL and every earlier frame,
+  so a reader can delay the WAL's truncation but not durability. A barrier that fails is owed: the next commit pays it
+  before writing, or fails without writing. A handle's first commit of a workflow also passes one, so a takeover on
+  another handle never adds its K unconfirmed commits on top of its predecessor's; this baseline is passed once per
+  claim generation (including the parent claims of an inline child), so a handle that returns after a takeover passes
+  it again. Every drive on a SQLite store (multi-process or not) pays an owed barrier and its baseline before running
+  anything, so the journal it resumes, its definition identity included, is durable before any action (one barrier
+  per drive start under Batched). A failed write of a drive whose claim was lost meanwhile reports `ErrFencedOut`; a saga rollback also stops when that
+  claim cannot be checked. A Batched checkpoint written after another handle wrote the same workflow passes a new
+  baseline first (a write landing just before its transaction makes it roll back unwritten and start over; one that
+  keeps landing returns `ErrJournalChanged`, an `ErrBusy`), so commits of several handles never add up beyond K
+  unconfirmed; a full `Save` over a journal another handle wrote passes the same baseline and transaction check. An
+  incremental or delta checkpoint diffs only against a cached snapshot taken at the journal's current revision
+  (checked under its write lock): after another handle's write it rebuilds the snapshot from the rows, in every
+  durability mode, instead of writing a mix of both handles' states. A full `Save` whose commit landed but whose barrier failed reports the error yet
+  counts as written where that matters: a saga's committed rollback marker still leads to compensation. A barrier write that changes no row
+  (which SQLite commits without syncing) fails with `ErrCorruptData`. Under Batched(K) a full `Save` (a
+  run's final save) now passes the barrier too, so a finished run is durable as ADR 0012 states. New table
+  `durability_barrier` (one row). (3) A journal row write (workflow,
+  node, output, data, wait) that changed no row (e.g. skipped by a trigger) was committed as success, so a node could
+  be Completed without its data; every such write must now change exactly one row, else the checkpoint fails with
+  `ErrCorruptData` and rolls back. Dispatch never retries corruption, even when another error (e.g. I/O) is joined
+  to it.
 - **A dispatch's lease heartbeat no longer renews after the drive returned.** The heartbeat goroutine was not
   joined: a renewal in flight when `RunNext` returned could land afterwards and extend a parked row's lease by a
   full TTL, delaying its reclaim (seen as an intermittent `TestQueueAdversarial_RepeatedlyParkedChild_…` failure,

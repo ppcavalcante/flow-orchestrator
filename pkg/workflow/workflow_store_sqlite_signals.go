@@ -185,6 +185,42 @@ func (s *SQLiteStore) TakeSignals(workflowID string) ([]Signal, error) {
 	return out, nil
 }
 
+// ackSignalsBound acknowledges ids for a drive bound to f, in one transaction that first checks f: a drive whose
+// claim was superseded acknowledges nothing (its successor may have re-delivered the same signal id).
+func (s *SQLiteStore) ackSignalsBound(workflowID string, ids []string, f driveFence) error {
+	if err := validateWorkflowID(workflowID); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	for _, id := range ids {
+		if err := validateSignalID(id); err != nil {
+			return err
+		}
+	}
+	ctx := context.Background()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return classifyTxErr("ack signals begin", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	if err := s.checkFencingLocked(ctx, tx, workflowID, f); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM signals WHERE workflow_id = ? AND sig_id = ?`, workflowID, id); err != nil {
+			return fmt.Errorf("%w: cannot ack signal %q: %w", ErrIO, id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return classifyTxErr("ack signals commit", err)
+	}
+	return nil
+}
+
 // AckSignals removes the named signals (by ID) for workflowID. Best-effort and idempotent: acking
 // an absent ID is a 0-row delete, not an error. Called ONLY after the consuming node's Completed
 // status is durably checkpointed (the take→apply→Completed→checkpoint→ack ordering, D37-04).

@@ -132,7 +132,7 @@ func TestR8_ConcurrentUnpinnedChildInsertIsRefused(t *testing.T) {
 // Blocker 4: a host that claims with ClaimNext and drives the child itself is held to the pin too.
 func TestR8_ManualDriveOfAPinnedChildChecksThePin(t *testing.T) {
 	s := mkQueueStore(t)
-	_, err := s.enqueueSubWorkflow("child-1", "childType", nil, "parent-wf", "sig", 1, "c1")
+	_, err := s.enqueueSubWorkflow("child-1", "childType", nil, "parent-wf", "sig", 1, "c1", nil)
 	require.NoError(t, err)
 	_, err = s.ClaimNext("host", "childType")
 	require.NoError(t, err)
@@ -256,7 +256,7 @@ func TestR8_AcceptedVersionMigrationIsPersistedBeforeAnyNode(t *testing.T) {
 // A pinned child is still pinned when its store is reopened single-process.
 func TestR8_PinHoldsOnASingleProcessReopen(t *testing.T) {
 	s := mkQueueStore(t)
-	_, err := s.enqueueSubWorkflow("dv-run", "childType", nil, "parent", "sig", 1, "c1")
+	_, err := s.enqueueSubWorkflow("dv-run", "childType", nil, "parent", "sig", 1, "c1", nil)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 	single, err := NewSQLiteStore(s.path)
@@ -414,8 +414,14 @@ func TestR8_StaleMigrationAfterSameDigestProgressIsRefused(t *testing.T) {
 	w := a.workflow(t, "v2").WithDefinitionMigration(func(DefinitionMismatch, *WorkflowData) error {
 		return old.Execute(ctx) // B claims, completes both nodes under v1, releases
 	})
-	require.ErrorIs(t, w.Execute(ctx), ErrDefinitionChanged)
+	// M26 R3: B's claim during the hook moved the lease generation this unclaimed drive started under, so its identity
+	// write is fenced out (checked before the identity's own revision condition, which would refuse it too).
+	require.ErrorIs(t, w.Execute(ctx), ErrFencedOut)
 	assert.EqualValues(t, 1, a.aN.Load()+b.aN.Load(), "node a ran once")
+	got, err := h[0].Load("dv-run")
+	require.NoError(t, err)
+	digest, _ := got.Get(defDigestKey)
+	assert.Equal(t, old.dag.DefinitionDigest(), digest, "the stale migration wrote no identity")
 }
 
 // A claim taken by another owner during the migration hook (after the entry check) refuses the identity write.

@@ -259,7 +259,7 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	// the lease-free executeLocked (single-funnel discipline — Tick does NOT call
 	// public Execute, so the non-reentrant lease is acquired exactly once even
 	// though Tick drives the workflow). Held across the DueTimers read + the resume.
-	release, lerr := w.locker().Acquire(ctx, w.WorkflowID)
+	ctx, release, lerr := w.acquireDrive(ctx)
 	if lerr != nil {
 		return false, lerr
 	}

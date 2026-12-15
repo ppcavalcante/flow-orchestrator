@@ -85,6 +85,11 @@ CREATE INDEX IF NOT EXISTS idx_workflows_rolling_back ON workflows(rolling_back)
 -- fencing_token = the monotonic, DB-issued SAFETY arbiter (decides WHOSE write wins). Additive
 -- (new table, no migration); empty + unused in single-process mode. The fencing CAS re-reads
 -- fencing_token inside the checkpoint IMMEDIATE txn and rejects a stale-token write.
+-- M26 R3: one row the Batched durability barrier rewrites with synchronous=FULL (fullSyncBarrierLocked).
+CREATE TABLE IF NOT EXISTS durability_barrier (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    n  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS leases (
     workflow_id   TEXT PRIMARY KEY,
     owner_id      TEXT NOT NULL,
@@ -215,11 +220,25 @@ type SQLiteStore struct {
 	path   string
 	mu     sync.Mutex
 	shadow map[string]*shadowState
+	// shadowRev[id]: the journal revision shadow[id] reflects. A checkpoint diffs against the shadow only while the
+	// journal is still at that revision (checked under its write lock); otherwise another handle wrote, and the shadow
+	// is rebuilt from the rows. Guarded by mu.
+	shadowRev map[string]int64
 	// ph68 durability: dur is the resolved mode; ckptCount tracks per-workflow checkpoint
 	// count so Batched(K) forces a durable wal_checkpoint(TRUNCATE) every Kth SaveCheckpoint
 	// (bounding a power-loss to ≤K un-checkpointed levels). Both guarded by mu.
 	dur       sqliteDurability
 	ckptCount map[string]uint
+	// barrierOwed: a Batched durability barrier was attempted and has not been confirmed since; the next commit on
+	// this handle pays it before writing (barrierBeforeCommitLocked). Guarded by mu.
+	barrierOwed bool
+	// barrierGen[id]: the claim generation under which this handle last passed a takeover baseline barrier for id
+	// (barrierBeforeCommitLocked). Guarded by mu.
+	barrierGen map[string]string
+	// ownRev[id]: id's journal revision as this handle last left it (its own commit, or the revision its baseline
+	// barrier covered). A different revision before a checkpoint means another handle wrote since: the checkpoint
+	// then passes a new baseline, so commits of several handles never add up beyond K unconfirmed. Guarded by mu.
+	ownRev map[string]int64
 	// M16 (ph74): tokenState[workflowID] = the fencing token this PROCESS's claim holds for a
 	// workflow (0 = no claim). Set by Claim, cleared by Release; read inside the checkpoint
 	// IMMEDIATE txn to CAS against leases.fencing_token. Race-free WITHOUT a per-token lock
@@ -427,6 +446,9 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		shadow:     make(map[string]*shadowState),
 		dur:        dur,
 		ckptCount:  make(map[string]uint),
+		barrierGen: make(map[string]string),
+		ownRev:     make(map[string]int64),
+		shadowRev:  make(map[string]int64),
 		tokenState: make(map[string]FencingToken),
 		claimSeqs:  make(map[string]uint64),
 		clock:      clock,
@@ -449,7 +471,12 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 // both the coherence TOCTOU and any lock-inversion deadlock. The single DB conn already
 // serializes the SQL, so mu adds ~zero contention.
 func (s *SQLiteStore) Save(data *WorkflowData) error {
-	return s.save(data, nil)
+	return s.save(data, nil, driveFence{})
+}
+
+// saveBound is Save fenced by the claim f a drive is bound to (see driveFence).
+func (s *SQLiteStore) saveBound(data *WorkflowData, f driveFence) error {
+	return s.recheckFenceAfter(s.save(data, nil, f), f)
 }
 
 // journalRevision returns workflowID's journal revision (0 = never written); see journalRevSchema.
@@ -479,9 +506,14 @@ func readJournalRev(ctx context.Context, q interface {
 // claimed or not) makes it refuse with ErrDefinitionChanged, and a live claim by another owner with ErrFencedOut;
 // nothing is written either way.
 func (s *SQLiteStore) saveIfIdentity(data *WorkflowData, rev int64) error {
+	return s.saveIfIdentityBound(data, rev, driveFence{})
+}
+
+// saveIfIdentityBound is saveIfIdentity fenced by the claim f a drive is bound to (see driveFence).
+func (s *SQLiteStore) saveIfIdentityBound(data *WorkflowData, rev int64, f driveFence) error {
 	id := data.GetWorkflowID()
-	return s.save(data, func(ctx context.Context, tx *sql.Tx) error {
-		if s.dur.mp && s.heldTokenLocked(id) == 0 {
+	return s.recheckFenceAfter(s.save(data, func(ctx context.Context, tx *sql.Tx) error {
+		if s.dur.mp && s.fenceTokenLocked(id, f) == 0 {
 			// checkFencingLocked does not fence a handle holding no claim; an identity write must not go around an owner.
 			var owner string
 			err := tx.QueryRowContext(ctx, `SELECT owner_id FROM leases WHERE workflow_id = ?`, id).Scan(&owner)
@@ -502,11 +534,16 @@ func (s *SQLiteStore) saveIfIdentity(data *WorkflowData, rev int64) error {
 				ErrJournalChanged, ErrDefinitionChanged, id)
 		}
 		return nil
-	})
+	}, f), f)
 }
 
-// save writes data in one transaction; precondition, if set, runs after the fencing check and may refuse it.
-func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context, *sql.Tx) error) error {
+// save writes data in one transaction; precondition, if set, runs after the fencing check and may refuse it. Under
+// Batched it starts over (retryForeignWrite) when another handle wrote between its revision read and its write lock.
+func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context, *sql.Tx) error, f driveFence) error {
+	return retryForeignWrite(func() error { return s.saveOnce(data, precondition, f) })
+}
+
+func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Context, *sql.Tx) error, f driveFence) error {
 	ctx := context.Background()
 	if data == nil {
 		return fmt.Errorf("%w: cannot save nil workflow data", ErrValidation)
@@ -517,6 +554,12 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.fullSaveBaselineLocked(ctx, id, f); err != nil {
+		return err
+	}
+	if err := s.barrierBeforeCommitLocked(ctx, id, f, false); err != nil {
+		return err
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -534,8 +577,11 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 		}
 	}()
 
+	if err := s.foreignWriteInTxLocked(ctx, tx, id, 0, false); err != nil {
+		return err
+	}
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	if err := s.checkFencingLocked(ctx, tx, id); err != nil {
+	if err := s.checkFencingLocked(ctx, tx, id, f); err != nil {
 		return err
 	}
 	if precondition != nil {
@@ -556,11 +602,11 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 	}
 
 	// workflows row (run-level scalars).
-	if _, err := tx.ExecContext(ctx,
+	if err := journalWrite(ctx, tx,
 		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)`,
 		id, boolToInt(data.IsRollingBack()), int64(data.TriggerCause()), unixNanoNow(),
 	); err != nil {
-		return fmt.Errorf("%w: insert workflow: %w", ErrIO, err)
+		return fmt.Errorf("insert workflow: %w", err)
 	}
 
 	// node rows (status + output). Output is encoded the SAME way the FB store does
@@ -581,11 +627,11 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 			}
 			enc = e
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)`,
 			id, node, string(st), enc, boolToInt(has),
 		); err != nil {
-			saveErr = fmt.Errorf("%w: insert node %q: %w", ErrIO, node, err)
+			saveErr = fmt.Errorf("insert node %q: %w", node, err)
 		}
 	})
 	if saveErr != nil {
@@ -607,12 +653,12 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 			saveErr = eerr // (iii-c): captured beside the encode, checked below.
 			return
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,'',?,1)
 			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET output=excluded.output, has_output=1`,
 			id, node, enc,
 		); err != nil {
-			saveErr = fmt.Errorf("%w: insert output %q: %w", ErrIO, node, err)
+			saveErr = fmt.Errorf("insert output %q: %w", node, err)
 		}
 	})
 	if saveErr != nil {
@@ -630,11 +676,11 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 			saveErr = eerr // (iii-c): captured beside the encode, checked below.
 			return
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)`,
 			id, k, kind, iv, fv, sv,
 		); err != nil {
-			saveErr = fmt.Errorf("%w: insert data %q: %w", ErrIO, k, err)
+			saveErr = fmt.Errorf("insert data %q: %w", k, err)
 		}
 	})
 	if saveErr != nil {
@@ -646,21 +692,26 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 		if saveErr != nil {
 			return
 		}
-		if _, err := tx.ExecContext(ctx,
+		if err := journalWrite(ctx, tx,
 			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)`,
 			id, node, fireAt,
 		); err != nil {
-			saveErr = fmt.Errorf("%w: insert wait %q: %w", ErrIO, node, err)
+			saveErr = fmt.Errorf("insert wait %q: %w", node, err)
 		}
 	})
 	if saveErr != nil {
 		return saveErr
+	}
+	rev, err := readJournalRev(ctx, tx, id)
+	if err != nil {
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}
 	committed = true
+	s.noteOwnRevLocked(id, rev)
 	// A full Save is a clean overwrite → the shadow now equals the full written state,
 	// so a subsequent SaveCheckpoint diffs against it correctly. Advanced AFTER commit
 	// (crash-safety ordering); s.mu is held for the whole method (see ph67-F1 note).
@@ -675,7 +726,19 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 	if serr != nil {
 		return serr
 	}
-	s.shadow[id] = sh
+	s.setShadowLocked(id, sh, rev)
+	// A full Save is durable in every mode (ADR 0012: the run's final save is its completion floor). Under Batched the
+	// commit ran with synchronous=NORMAL, so it passes the barrier here, after the shadow already matches the commit.
+	// A failure follows a landed commit: it is owed, and the caller sees the error and re-saves.
+	if !s.dur.strict {
+		s.barrierOwed = true
+		if err := s.fullSyncBarrierLocked(ctx); err != nil {
+			return fmt.Errorf("%w: %w", errCommittedNotDurable, err)
+		}
+		s.barrierOwed = false
+		s.barrierGen[id] = s.commitGenLocked(id, f) // everything up to this full Save is durable: a baseline
+		s.ckptCount[id] = 0
+	}
 	return nil
 }
 
@@ -692,7 +755,12 @@ func (s *SQLiteStore) save(data *WorkflowData, precondition func(context.Context
 // after a reopen before any Load) writes every row (the diff baseline is empty) —
 // degenerating to a correct full write.
 func (s *SQLiteStore) SaveCheckpoint(data *WorkflowData) error {
-	return s.saveIncremental(data)
+	return retryForeignWrite(func() error { return s.saveIncremental(data, driveFence{}) })
+}
+
+// saveCheckpointBound is SaveCheckpoint fenced by the claim f a drive is bound to (see driveFence).
+func (s *SQLiteStore) saveCheckpointBound(data *WorkflowData, f driveFence) error {
+	return s.recheckFenceAfter(retryForeignWrite(func() error { return s.saveIncremental(data, f) }), f)
 }
 
 // Load reassembles the WorkflowData from its decomposed rows. A missing workflow →
@@ -710,6 +778,10 @@ func (s *SQLiteStore) Load(workflowID string) (*WorkflowData, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	rev, err := readJournalRev(ctx, s.db, workflowID) // before the rows: a write in between shows as a revision change
+	if err != nil {
+		return nil, err
+	}
 	data, err := loadSQLiteWorkflow(ctx, s.db, workflowID)
 	if err != nil {
 		return nil, err
@@ -729,7 +801,7 @@ func (s *SQLiteStore) Load(workflowID string) (*WorkflowData, error) {
 	if serr != nil {
 		return nil, serr
 	}
-	s.shadow[workflowID] = sh
+	s.setShadowLocked(workflowID, sh, rev)
 
 	return data, nil
 }
@@ -867,5 +939,8 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 	// carries a stale cadence into a reused id). Both pruned; s.mu held for the whole method.
 	delete(s.shadow, workflowID)
 	delete(s.ckptCount, workflowID)
+	delete(s.barrierGen, workflowID)
+	delete(s.ownRev, workflowID)
+	delete(s.shadowRev, workflowID)
 	return nil
 }

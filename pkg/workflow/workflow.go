@@ -262,8 +262,13 @@ func (w *Workflow) WithRollbackTimeout(d time.Duration) *Workflow {
 // otherwise it returns the (reconstructed) cause — never a false *SagaError, and never
 // nil for a rolled-back run. A re-drive of a fully-rolled-back run is a no-op returning
 // the reconstructed outcome (§3 rollback-complete = no Completed compensable remains).
-func (w *Workflow) finishRollback(data *WorkflowData, cause error) error {
-	fresh := w.driveRollback(data)
+func (w *Workflow) finishRollback(data *WorkflowData, cause error, save func(*WorkflowData) error) error {
+	fresh := w.driveRollback(data, save)
+	if fresh.fenced != nil {
+		// This drive lost its claim mid-rollback (or could not confirm it still holds it): its successor, or a re-drive,
+		// owns the rollback. Write nothing more.
+		return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", fresh.fenced, cause) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
+	}
 
 	// Final authoritative Save (also the ph47-F2 partition-carrying persist). The final
 	// Save persists the whole `data`, so a clean final Save subsumes any per-level
@@ -272,7 +277,7 @@ func (w *Workflow) finishRollback(data *WorkflowData, cause error) error {
 	// ITSELF fails does the persist genuinely fail.
 	var saveErr error
 	if w.Store != nil {
-		saveErr = w.Store.Save(data)
+		saveErr = save(data)
 	}
 
 	// §2 reconstruct the full partition + the forward cause from durable statuses.
@@ -348,7 +353,7 @@ func (w *Workflow) Execute(ctx context.Context) error {
 	// acquisition per drive, with NO reentrancy assumption (no public entry calls
 	// another, so a non-reentrant mutex never double-acquires). Held until the drive
 	// returns. (Discharges OBL-M10-P37-LEASE-F1.)
-	release, err := w.locker().Acquire(ctx, w.WorkflowID)
+	ctx, release, err := w.acquireDrive(ctx)
 	if err != nil {
 		return err
 	}
@@ -411,6 +416,25 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		return fmt.Errorf("%w: Workflow.Store holds a typed-nil store value", ErrValidation)
 	}
 
+	// M26 R3: bind every write of this drive to the claim it starts under (see driveFence): a later claim of the same
+	// store handle then fences this drive out, instead of lending it the new token.
+	ctx, binder, fence, isBound, err := resolveDriveFence(ctx, w)
+	if err != nil {
+		return err
+	}
+	// The per-drive callbacks below are this drive's own: when a host action drives this workflow with its ctx, the
+	// outer drive's checkpoint, sync and signal plumbing must not reach it (they write under the outer drive's fence).
+	ctx = context.WithValue(ctx, checkpointCtxKey{}, (func(*WorkflowData) error)(nil))
+	ctx = context.WithValue(ctx, syncCtxKey{}, (func() error)(nil))
+	ctx = context.WithValue(ctx, signalStoreCtxKey{}, nil)
+	ctx = context.WithValue(ctx, consumedSignalsCtxKey{}, (*consumedSignals)(nil))
+	save := func(d *WorkflowData) error {
+		if isBound {
+			return binder.saveBound(d, fence)
+		}
+		return w.Store.Save(d)
+	}
+
 	// Inject the durable-timer clock so TimerNode actions read "now" through it
 	// (never time.Now() directly — the no-determinism-tax discipline, D36-07). A
 	// clock already present in ctx (Tick pins one to the host-supplied now) is
@@ -427,12 +451,11 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	// Inject the parent Store so a sub-workflow node (M19 ph91) can spawn its child under
 	// the child's own ID + journal through the same store. Threaded on ctx exactly like the
 	// clock — the action is handed only ctx + data, never the Store. A nil store is not
-	// injected (subWorkflowAction then returns ErrSubWorkflowRequiresStore). A store already
-	// in ctx (a nested child drive re-entering executeLocked) is left intact so the child
-	// spawns under the SAME root store, not a re-injected one.
-	if parentStoreFrom(ctx) == nil {
-		ctx = withParentStore(ctx, w.Store)
-	}
+	// injected (subWorkflowAction then returns ErrSubWorkflowRequiresStore). M26 R3: always THIS drive's store, also
+	// when ctx already carries one: an engine-started child is built on the store in ctx, so its own drive re-injects
+	// that same store, while a separate workflow that a host action drives with the action's ctx must spawn its
+	// children on its own store, not on the outer drive's.
+	ctx = context.WithValue(ctx, parentStoreCtxKey{}, w.Store)
 
 	// Inject the type→DAG Registry so a queue-dispatched sub-workflow node (M19 ph94) can resolve +
 	// validate its child type. Threaded on ctx like the parent Store — the DAG carries only the type
@@ -481,6 +504,15 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			return fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr)
 		}
 		journalRev = rev
+	}
+	// M26 R3: under Batched, settle an owed durability barrier and pass this drive's baseline before the journal is
+	// loaded: everything committed up to the revision just read (its definition identity included) is then durable
+	// before any action, and a commit after the barrier moves the revision, which the recheck below refuses. Any
+	// SQLite-backed store, multi-process or not (fence is unbound for the latter).
+	if sq := backingSQLite(w.Store); sq != nil {
+		if err := sq.prepareDrive(w.WorkflowID, fence); err != nil {
+			return err
+		}
 	}
 	if w.Store != nil {
 		existingData, err := w.Store.Load(w.WorkflowID)
@@ -537,7 +569,11 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		// signal acknowledgement or identity write — not at its first checkpoint, after effects. A claim lost
 		// after this point is caught at the next fenced write, as before.
 		if ov, ok := w.Store.(ownershipVerifier); ok {
-			if err := ov.verifyOwnership(w.WorkflowID); err != nil {
+			verify := ov.verifyOwnership
+			if isBound {
+				verify = func(id string) error { return binder.verifyOwnershipBound(id, fence) }
+			}
+			if err := verify(w.WorkflowID); err != nil {
 				return err
 			}
 		}
@@ -602,9 +638,13 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// orders) may have bound or migrated this journal while this one ran the migration hook.
 			var serr error
 			if conditionalIdentity {
-				serr = idSaver.saveIfIdentity(data, journalRev)
+				if isBound {
+					serr = binder.saveIfIdentityBound(data, journalRev, fence)
+				} else {
+					serr = idSaver.saveIfIdentity(data, journalRev)
+				}
 			} else {
-				serr = w.Store.Save(data)
+				serr = save(data)
 			}
 			if serr != nil {
 				return fmt.Errorf("persist definition identity for %q: %w", w.WorkflowID, serr)
@@ -698,7 +738,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	}
 
 	if data.IsRollingBack() {
-		return w.finishRollback(data, nil)
+		return w.finishRollback(data, nil, save)
 	}
 
 	// Wire durable mid-run checkpointing when the Store supports it (M9). A Store
@@ -739,7 +779,13 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		ctx = withCheckpoint(ctx, func(d *WorkflowData) error {
 			changed, active := d.drainDeltaCapture()
 			if active {
+				if isBound {
+					return binder.saveDeltaBound(changed, d, fence)
+				}
 				return inc.SaveDeltaCheckpoint(changed, d)
+			}
+			if isBound {
+				return binder.saveCheckpointBound(d, fence)
 			}
 			if isCp {
 				return cp.SaveCheckpoint(d)
@@ -748,6 +794,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		})
 	} else if cp, ok := w.Store.(Checkpointer); ok {
 		ctx = withCheckpoint(ctx, func(d *WorkflowData) error {
+			if isBound {
+				return binder.saveCheckpointBound(d, fence)
+			}
 			return cp.SaveCheckpoint(d)
 		})
 	}
@@ -793,6 +842,10 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		}
 		ids := consumed.drain()
 		if len(ids) == 0 {
+			return
+		}
+		if isBound { // only while this drive still holds its claim (a successor may have re-delivered the same id)
+			binder.ackSignalsBound(w.WorkflowID, ids, fence) //nolint:errcheck,gosec // best-effort drain (D37-04)
 			return
 		}
 		//nolint:errcheck,gosec // best-effort drain (D37-04): a failed ack leaves a harmless unacked signal
@@ -852,7 +905,17 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 				data.SetTriggerCause(TriggerDeadlineExceeded)
 			}
 			if w.Store != nil {
-				if saveErr := w.Store.Save(data); saveErr != nil {
+				// A save that committed but could not confirm its durability (errCommittedNotDurable) did persist
+				// the marker: compensate, as for any committed marker; the barrier stays owed and the next save pays it.
+				// Unless the drive could not confirm it still holds its claim: the marker is in the journal, so stop
+				// as a lost claim does mid-rollback (the retry, or the successor, resumes the rollback from it).
+				saveErr := save(data)
+				switch {
+				case saveErr == nil:
+				case errors.Is(saveErr, errCommittedNotDurable) && errors.Is(saveErr, errClaimUnverified):
+					return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", saveErr, err) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
+				case errors.Is(saveErr, errCommittedNotDurable):
+				default:
 					return fmt.Errorf("%w (additionally, failed to persist rollback marker: %w)", err, saveErr)
 				}
 			}
@@ -860,7 +923,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// state, and composes the honest outcome: a *SagaError enumerating the exact
 			// {compensated, failed, skipped} partition when >=1 compensation failed, or
 			// the original err (`cause`) on a fully-clean rollback.
-			return w.finishRollback(data, err)
+			return w.finishRollback(data, err, save)
 		}
 
 		// Non-triggering failure (e.g. a checkpoint-flush error): save the failed
@@ -869,7 +932,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		// saved state; a retry skips it — no re-consume, no double-apply). It is
 		// reclaimed by Store.Delete (no background GC; ph37 F2).
 		if w.Store != nil {
-			if saveErr := w.Store.Save(data); saveErr != nil {
+			if saveErr := save(data); saveErr != nil {
 				return fmt.Errorf("%w (additionally, failed to save state: %w)", err, saveErr)
 			}
 		}
@@ -878,7 +941,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 
 	// Save final state
 	if w.Store != nil {
-		if err := w.Store.Save(data); err != nil {
+		if err := save(data); err != nil {
 			return fmt.Errorf("failed to save state: %w", err)
 		}
 	}

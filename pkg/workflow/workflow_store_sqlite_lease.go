@@ -211,9 +211,25 @@ func (s *SQLiteStore) heldTokenLocked(workflowID string) FencingToken {
 //
 // SEED-THE-BREAK anchor: the `held < current` predicate is THE guard. Removing it lets a stale
 // zombie write land → the store-level bite reddens (guard-must-bite; the ph74 hard bar).
-func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string) error {
+func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence) error {
 	if !s.dur.mp {
 		return nil // single-process: no fencing.
+	}
+	if f.bound { // a drive's write: every condition it was bound to must still hold (see driveFence)
+		if n := len(f.conds); n > 0 && f.conds[n-1].id != workflowID {
+			return fmt.Errorf("%w: a write of %q under the fence of the drive of %q", ErrValidation, workflowID, f.conds[n-1].id)
+		}
+		if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
+			return err
+		}
+		if f.token == 0 {
+			return nil // a drive holding no claim has no lease to renew
+		}
+		// Renew-on-checkpoint (DEC-M16-D4) under the drive's own claim; ancestors' leases are their drives' to renew.
+		_, err := tx.ExecContext(ctx,
+			`UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1 WHERE workflow_id = ? AND fencing_token = ?`,
+			s.leaseExpiryNanos(), workflowID, f.token)
+		return err
 	}
 	held := s.heldTokenLocked(workflowID)
 	if held == 0 {
@@ -456,11 +472,19 @@ func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
 // lease (live or lapsed: a lapse is not proof of death — reclaim it instead), since an unclaimed drive would
 // write around that owner. A single-process store is not fenced.
 func (s *SQLiteStore) verifyOwnership(workflowID string) error {
+	return s.verifyOwnershipBound(workflowID, driveFence{})
+}
+
+// verifyOwnershipBound is verifyOwnership for the claim f a drive is bound to (see driveFence).
+func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) error {
 	if !s.dur.mp {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if f.bound {
+		return checkCondsLocked(context.Background(), s.db, f.conds)
+	}
 	held := s.heldTokenLocked(workflowID)
 	if held == 0 {
 		var owner string
