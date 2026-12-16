@@ -336,8 +336,9 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// actions. A worker whose registry builds another version fails the child loudly (its parent then renders
 	// the failure) rather than run a definition its parent did not expect.
 	// M26 R3d-2c: a ready graph runs as a queued ready run, bound to the queue under this claim on its first dispatch.
-	// A queued child stays closed until R3d-2d: refused before any bind, seed or drive, and left claimed (no terminal
-	// write, no parent wake) for a worker that can run it, with its journal intact.
+	// An UNMARKED queued child (the public EnqueueSubWorkflow, or one enqueued before R3d-2d bound ready children at
+	// their enqueue) stays closed: refused before any bind, seed or drive, and left claimed (no terminal write, no
+	// parent wake) for a worker that can run it, with its journal intact.
 	if dag.mode == DurableReadyNodes {
 		if item.ParentID != "" {
 			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
@@ -859,6 +860,10 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 	case dag == nil:
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
 			fmt.Errorf("%w: factory for type %q returned a nil DAG", ErrValidation, item.Type))
+	case item.childVersion != "" && dag.DefinitionVersion() != item.childVersion:
+		// M26 R3d-2d: a pinned child whose registry builds another version runs nothing (whatever its mode).
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts, &ChildVersionMismatchError{ChildID: item.WorkflowID,
+			Type: item.Type, Expected: item.childVersion, Actual: dag.DefinitionVersion()})
 	case dag.mode != DurableReadyNodes || !dag.built:
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
 			fmt.Errorf("%w: factory for type %q did not build a DurableReadyNodes graph for queued ready run %q",
@@ -878,7 +883,7 @@ func settleReadyUnavailable(store *SQLiteStore, res DispatchResult, item WorkIte
 		}
 	}
 	readyDispatchMetrics(store, d)
-	return settled(res, d, err, cause, nil)
+	return settled(res, d, err, cause, notifyReadyParent(store, item, d, err))
 }
 
 // driveReadyDispatch drives a bound queued ready run under its claim with the dispatch context (registry, nesting
@@ -893,7 +898,23 @@ func driveReadyDispatch(ctx context.Context, store *SQLiteStore, reg *Registry, 
 	qres, serr := w.driveQueuedWith(dctx, store, claim, maxAttempts, item.Input)
 	res.Executed = qres.Executed
 	readyDispatchMetrics(store, qres.Disposition)
-	return settled(res, qres.Disposition, serr, qres.Err, nil)
+	return settled(res, qres.Disposition, serr, qres.Err, notifyReadyParent(store, item, qres.Disposition, serr))
+}
+
+// notifyReadyParent is the one wake tail of a queued ready child (M26 R3d-2d): only a settlement this claim
+// confirmed as terminal (Done, Failed, Cancelled) sends the best-effort completion signal to the parent. A hold,
+// park, retry or shutdown is not terminal; an Unknown settlement and a superseded claim (even one whose successor
+// finished) send nothing. The signal is a hint: the parked parent re-reads the child's queue state whenever it is
+// re-driven. Its failure is ErrParentNotification, joined to the result; the disposition stands.
+func notifyReadyParent(store *SQLiteStore, item WorkItem, d Disposition, settleErr error) error {
+	if item.ParentID == "" || settleErr != nil {
+		return nil
+	}
+	switch d {
+	case DispositionDone, DispositionFailed, DispositionCancelled:
+		return deliverSubWorkflowCompletion(store, item)
+	}
+	return nil
 }
 
 // readyDispatchMetrics counts a ready settlement like the level ladder counts its own (nil-safe).

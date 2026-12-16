@@ -43,7 +43,7 @@ const (
 )
 
 // readyDispatchCapability is what this binary's dispatch can drive.
-const readyDispatchCapability = readyCapQueue
+const readyDispatchCapability = readyCapChild
 
 // sqlReadyRunManagedMsg is the RAISE text of every ready-run guard trigger; sqlReadyMarkerMsg is that of the rollback
 // marker guard (a write that would clear or change a managed run's rollback marker — a caller error).
@@ -266,7 +266,7 @@ func markReadyFacts(ctx context.Context, tx *sql.Tx, workflowID string, compensa
 // bindReadyRunClaimed makes workflowID a managed run needing capability, under c — which must be its current open
 // claim — inside tx. The first binding refuses a run that already has journal progress (R3d-2 adopts nothing) and
 // enables featureReadyQueue; both writes are read back. Binding again with the same capability is a no-op that keeps
-// the run's facts and progress. The enqueue-time binding of a queued child is R3d-2d's.
+// the run's facts and progress. The enqueue-time binding of a queued child is bindReadyChildLocked (R3d-2d).
 func bindReadyRunClaimed(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, capability int) error {
 	if capability != readyCapQueue && capability != readyCapChild {
 		return fmt.Errorf("%w: bind %q: unsupported ready capability %d", ErrValidation, workflowID, capability)
@@ -284,6 +284,12 @@ func bindReadyRunClaimed(ctx context.Context, tx *sql.Tx, workflowID string, c c
 	case !errors.Is(err, sql.ErrNoRows):
 		return classifyTxErr("ready bind read", err)
 	}
+	return bindReadyRowLocked(ctx, tx, workflowID, capability)
+}
+
+// bindReadyRowLocked is a first binding inside tx: it refuses a run that already has journal progress, records the
+// marker and enables featureReadyQueue, and reads both back.
+func bindReadyRowLocked(ctx context.Context, tx *sql.Tx, workflowID string, capability int) error {
 	var progress int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = ?)`, workflowID).Scan(&progress); err != nil {
 		return classifyTxErr("ready bind journal", err)
@@ -306,6 +312,27 @@ func bindReadyRunClaimed(ctx context.Context, tx *sql.Tx, workflowID string, c c
 	}
 	if bound != 1 || enabled != 1 {
 		return fmt.Errorf("%w: bind %q: binding not recorded", ErrCorruptData, workflowID)
+	}
+	return nil
+}
+
+// bindReadyChildLocked binds a queued child whose type builds a ready graph at its enqueue (M26 R3d-2d), inside the
+// enqueue transaction and only for the row that transaction inserted: a child id that already has a journal (an
+// earlier direct child, say) is refused, so the enqueue rolls back whole. A pinned child also needs
+// featureChildVersion, which the enqueue enabled; it is read back here.
+func bindReadyChildLocked(ctx context.Context, tx *sql.Tx, childID string, pinned bool) error {
+	if err := bindReadyRowLocked(ctx, tx, childID, readyCapChild); err != nil {
+		return err
+	}
+	if !pinned {
+		return nil
+	}
+	var enabled int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM engine_features WHERE name = ?`, featureChildVersion).Scan(&enabled); err != nil {
+		return classifyTxErr("ready child pin read-back", err)
+	}
+	if enabled != 1 {
+		return fmt.Errorf("%w: bind %q: the child version feature is not recorded", ErrCorruptData, childID)
 	}
 	return nil
 }

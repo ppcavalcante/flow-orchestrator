@@ -95,6 +95,20 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	if !ok {
 		return fmt.Errorf("%w: a queue-dispatched sub-workflow requires a multi-process *SQLiteStore", ErrValidation)
 	}
+	childID := SubWorkflowChildID(parentData.GetWorkflowID(), a.nodeName)
+	// M26 R3d-2d: an existing queued READY child is identified from its durable row alone, then awaited on its queue
+	// verdict — before any registry or factory use, so a parent re-poll does not fail on the outage (an unavailable
+	// factory, a missing registration, a different pin) that may be holding the child.
+	meta, err := sqlStore.readQueueChildMeta(childID)
+	if err != nil {
+		return fmt.Errorf("queue sub-workflow %q: read durable child %q: %w", a.nodeName, childID, err)
+	}
+	if meta.exists && meta.capability != 0 {
+		if err := a.checkReadyChild(meta, childID, parentData.GetWorkflowID()); err != nil {
+			return err
+		}
+		return a.awaitQueued(ctx, parentData, nil)
+	}
 	reg := registryFrom(ctx)
 	if reg == nil {
 		return ErrSubWorkflowRequiresRegistry
@@ -105,8 +119,6 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	if !known {
 		return fmt.Errorf("%w: queue sub-workflow %q: child type %q is not registered", ErrValidation, a.nodeName, a.childType)
 	}
-	childID := SubWorkflowChildID(parentData.GetWorkflowID(), a.nodeName)
-
 	// AUTHORITATIVE TYPE + INPUT (C9): once the queue row exists, its DURABLE type and input are the
 	// authority — a parent re-drive reconstructs from THEM and refuses a conflicting candidate rather than
 	// silently reinterpreting the child (whose durable type/input already decided its worker run). A
@@ -167,13 +179,10 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	if childDAG == nil {
 		return fmt.Errorf("%w: queue sub-workflow %q: child factory for type %q returned a nil DAG", ErrValidation, a.nodeName, a.childType)
 	}
-	// M26 R3: a new child whose type builds a ready graph is refused before it is enqueued (this build cannot run it).
-	// An existing child keeps its durable verdict, whatever its factory builds now.
-	if !childExists {
-		if err := refuseReadyExecution(childDAG); err != nil {
-			return fmt.Errorf("queue sub-workflow %q: child type %q: %w", a.nodeName, a.childType, err)
-		}
-	}
+	// M26 R3d-2d: a new child whose type builds a ready graph is bound as a queued ready run in its own enqueue. An
+	// existing unmarked child keeps its durable verdict, whatever its factory builds now (dispatch refuses to run it
+	// as a ready graph; a level factory can still recover it).
+	readyChild := !childExists && childDAG.mode == DurableReadyNodes
 	// M26 R8: the pinned version must be the one this registry builds, before anything is enqueued.
 	if a.expectedVersion != "" && childDAG.DefinitionVersion() != a.expectedVersion {
 		return &ChildVersionMismatchError{ChildID: childID, Type: a.childType, Expected: a.expectedVersion, Actual: childDAG.DefinitionVersion()}
@@ -189,21 +198,86 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// cannot forge a low depth to bypass the ceiling. RunNext re-seeds this into the child's drive ctx.
 	childDepth := len(driveStackFrom(ctx)) + 1
 	inserted, err := sqlStore.enqueueSubWorkflow(childID, a.childType, authInput,
-		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth, a.expectedVersion, driveCondsFor(ctx, sqlStore))
+		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth, a.expectedVersion, driveCondsFor(ctx, sqlStore), readyChild)
 	if err != nil {
 		return fmt.Errorf("queue sub-workflow %q: enqueue child %q: %w", a.nodeName, childID, err)
 	}
 	if !inserted {
-		// The row was already there — possibly inserted concurrently after the read above. Validate the winner.
+		// The row was already there — possibly inserted concurrently after the read above. Validate the winner, which
+		// must exist (a skipped insert with no winner would park forever), by its own membership.
+		winner, err := sqlStore.readQueueChildMeta(childID)
+		switch {
+		case err != nil:
+			return fmt.Errorf("queue sub-workflow %q: read durable child %q: %w", a.nodeName, childID, err)
+		case !winner.exists:
+			return fmt.Errorf("%w: queue sub-workflow %q: child %q was neither inserted nor found", ErrCorruptData, a.nodeName, childID)
+		case winner.capability != 0:
+			if err := a.checkReadyChild(winner, childID, parentData.GetWorkflowID()); err != nil {
+				return err
+			}
+			return a.awaitQueued(ctx, parentData, nil)
+		}
+		// An unrelated unmarked row is never this node's child; a ready declaration also needs the exact input bytes.
+		// A replay reaches this too (an existing row makes the idempotent INSERT report zero), so a concurrent winner
+		// that a crash turned into an existing row is validated the same way.
+		if err := a.checkChildAddress(winner, childID, parentData.GetWorkflowID()); err != nil {
+			return err
+		}
+		if childDAG.mode == DurableReadyNodes && !bytes.Equal(winner.input, a.input) {
+			return a.inputConflict(childID)
+		}
 		if _, _, err := checkDurable(); err != nil {
 			return err
 		}
 	}
+	return a.awaitQueued(ctx, parentData, childDAG)
+}
 
-	// Now behave exactly like the ph92 parked-await: check the child journal, park while non-terminal,
-	// render the verdict on terminal. Delegate to the parked action (ONE wake path — no third result path).
-	parked := &parkedSubWorkflowAction{nodeName: a.nodeName, child: childDAG, resultKey: a.resultKey, resultFrom: a.resultFrom}
+// awaitQueued behaves exactly like the ph92 parked-await: park while the child is not terminal, render the verdict on
+// terminal — the queue state first (ONE wake path, no third result path). child is the verdict DAG of a level child;
+// a queued ready child needs none (its queue row is the only authority).
+func (a *queueSubWorkflowAction) awaitQueued(ctx context.Context, parentData *WorkflowData, child *DAG) error {
+	parked := &parkedSubWorkflowAction{nodeName: a.nodeName, child: child, resultKey: a.resultKey, resultFrom: a.resultFrom}
 	return parked.Execute(ctx, parentData)
+}
+
+// checkReadyChild validates an existing queued ready child against this node from its durable row alone (M26
+// R3d-2d): it must be this parent's child at this node's completion signal, of this type, pinned as declared, and
+// carry exactly the declared input (byte equality for every ready child: no factory is consulted). A conflict is
+// refused rather than silently reinterpreting a child that may already have run.
+func (a *queueSubWorkflowAction) checkReadyChild(m queueChildMeta, childID, parentID string) error {
+	if m.capability != readyCapChild {
+		return fmt.Errorf("%w: queue sub-workflow %q: child %q is a queued ready run of capability %d, not a child", ErrCorruptData, a.nodeName, childID, m.capability)
+	}
+	if err := a.checkChildAddress(m, childID, parentID); err != nil {
+		return err
+	}
+	switch {
+	case m.typ != a.childType:
+		return fmt.Errorf("%w: queue sub-workflow %q: child %q already exists as type %q, not %q — the durable queued type is authoritative; refuse silent redefinition",
+			ErrValidation, a.nodeName, childID, m.typ, a.childType)
+	case m.childVersion != a.expectedVersion:
+		return fmt.Errorf("%w: queue sub-workflow %q: child %q already exists pinned to definition version %q, not %q — the durable pin is authoritative; refuse silent redefinition",
+			ErrDefinitionChanged, a.nodeName, childID, m.childVersion, a.expectedVersion)
+	case !bytes.Equal(m.input, a.input):
+		return a.inputConflict(childID)
+	}
+	return nil
+}
+
+// checkChildAddress refuses a durable queue row that is not this parent's child at this node's completion signal (a
+// top-level run or another parent's child under the same id): its result is never this node's.
+func (a *queueSubWorkflowAction) checkChildAddress(m queueChildMeta, childID, parentID string) error {
+	if m.parentID != parentID || m.parentSig != completionSignalName(a.nodeName) {
+		return fmt.Errorf("%w: queue sub-workflow %q: child %q belongs to parent %q at %q, not this node", ErrValidation,
+			a.nodeName, childID, m.parentID, m.parentSig)
+	}
+	return nil
+}
+
+func (a *queueSubWorkflowAction) inputConflict(childID string) error {
+	return fmt.Errorf("%w: queue sub-workflow %q: child %q already exists with different input — the durable queued input is authoritative; refuse silent redefinition",
+		ErrValidation, a.nodeName, childID)
 }
 
 // ErrSubWorkflowTypeCycle is returned by ValidateNoTypeCycles when the registered types form a

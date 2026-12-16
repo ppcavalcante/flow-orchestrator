@@ -93,7 +93,10 @@ func (d *DAG) DefinitionVersion() string {
 //
 // On AddSubWorkflowQueued the pin is checked against the child the parent's registry builds before the child is
 // enqueued, persisted on the child's queue row, and checked again by the worker against the definition its own
-// registry builds, before any child action runs: a mismatch fails the child with *ChildVersionMismatchError.
+// registry builds, before any child action runs: a mismatch fails the child with *ChildVersionMismatchError. (A
+// queued READY child (M26 R3d-2d) treats the mismatch as an unavailable definition: it fails when nothing is owed,
+// is cancelled when a cancellation came before any journal, and is held when it owes a rollback, compensation or a
+// cancellation with progress — the error is reported either way.)
 // Every worker must therefore run a registry that provides the pinned version. Only engines that perform this
 // check can claim a pinned child: the store refuses a claim by an older binary, and an M26 binary without
 // R8 refuses to open the store once a pinned child exists.

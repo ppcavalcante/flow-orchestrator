@@ -298,8 +298,9 @@ func TestReadyMode_DispatchLeavesAnUnsupportedRunForACapableWorker(t *testing.T)
 	assert.Equal(t, 1, compensated, "the capable worker finished the rollback")
 }
 
-// A level parent does not enqueue a new queued child whose type builds a ready graph.
-func TestReadyMode_QueuedReadyChildIsNotEnqueued(t *testing.T) {
+// A level parent enqueues a new queued child whose type builds a ready graph as a queued ready child (M26 R3d-2d:
+// bound in its enqueue, capability 2), then parks on it.
+func TestReadyMode_QueuedReadyChildIsBoundAtEnqueue(t *testing.T) {
 	s := openSharedLeaseStores(t, 1, NewFakeClock(time.Unix(1000, 0)))[0]
 	reg := NewRegistry()
 	require.NoError(t, reg.Register("ready", func() (*DAG, error) {
@@ -312,10 +313,11 @@ func TestReadyMode_QueuedReadyChildIsNotEnqueued(t *testing.T) {
 	dag, err := b.Build()
 	require.NoError(t, err)
 	w := &Workflow{WorkflowID: "parent", Store: s, dag: dag, registry: reg}
-	require.ErrorIs(t, w.Execute(context.Background()), errReadyExecutionUnavailable)
-	_, _, _, exists, err := s.queueChildTypeInput(SubWorkflowChildID("parent", "sub"))
+	require.ErrorIs(t, w.Execute(context.Background()), ErrSuspended)
+	m, err := s.readQueueChildMeta(SubWorkflowChildID("parent", "sub"))
 	require.NoError(t, err)
-	assert.False(t, exists, "no queue row")
+	require.True(t, m.exists)
+	assert.Equal(t, readyCapChild, m.capability)
 }
 
 // Keys are encoded one by one: a key containing NUL is not two keys, and a duplicate key is the same set.

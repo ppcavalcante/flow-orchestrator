@@ -50,9 +50,22 @@ import (
 // renews its lease while it runs; cancellation is polled during forward execution and decided at settlement, so a
 // node can launch before the drive observes a request.
 //
-// Not yet: a bare DAG.Execute (no durable store) and sub-workflow children refuse a ready graph with ErrValidation
-// before running anything; a queued child is left claimed for a worker that can run it (DispositionLeftClaimed,
-// nothing executed).
+// A level parent's AddSubWorkflowQueued child whose type builds a ready graph is a queued ready child: it is bound in
+// its own enqueue (a child id that already has a journal is refused, and the enqueue rolls back), runs like a queued
+// ready run, and its parent's verdict is its queue state — the parent parks while the child is pending or claimed (a
+// held child included), fails when it fails or is cancelled, and reads its result only once it is done. A parent
+// re-poll identifies an existing ready child from its durable row (type, pin, input bytes, parent address) without
+// its factory, and refuses a row with another parent address (or, for a ready declaration, other input bytes). The
+// completion signal sent after a confirmed terminal settlement is only a hint: a QUEUED parked parent becomes
+// eligible again when its own lease lapses (actual progress is subject to registration, host, caps and polling); a
+// directly executed parent needs its host to re-drive it. A Done child's journal must
+// be kept while its parent waits. Parent workers must run this version before ready children are relied on: an older
+// worker that claims the parent rebuilds the child from its factory.
+//
+// Not yet: a bare DAG.Execute (no durable store), inline and parked (direct) children refuse a ready graph with
+// ErrValidation before running anything; a ready PARENT cannot declare AddSubWorkflowQueued; a queued child
+// enqueued without the ready bind (the public EnqueueSubWorkflow, or before this version) whose factory builds a ready
+// graph is left claimed for a worker that can run it (DispositionLeftClaimed, nothing executed).
 type ExecutionMode uint8
 
 const (
@@ -75,8 +88,8 @@ func (m ExecutionMode) String() string {
 }
 
 // errReadyExecutionUnavailable refuses to run a DurableReadyNodes graph where this build has no ready drive: a bare
-// DAG.Execute (no durable store) and sub-workflow children (queued or inline). A Workflow drives it (Execute, Tick,
-// DeliverAndResume).
+// DAG.Execute (no durable store), inline and parked children, and an unmarked queued child. A Workflow drives it
+// (Execute, Tick, DeliverAndResume); queue dispatch drives a queued ready run or a queued ready child.
 var errReadyExecutionUnavailable = fmt.Errorf("%w: a DurableReadyNodes graph runs only as a Workflow drive in this build", ErrValidation)
 
 // refuseReadyExecution fails closed on a ready graph, before any store access, migration, seed or action.

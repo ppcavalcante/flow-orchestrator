@@ -96,14 +96,14 @@ func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool
 // the completion target (DEC-P94-PARENT-ADDRESS-COLUMN). parentID/parentSig must be non-empty (a sub-workflow
 // child by definition has a parent).
 func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int) (queued bool, err error) {
-	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "", nil)
+	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "", nil, false)
 }
 
 // enqueueSubWorkflow is EnqueueSubWorkflow with an optional pinned child definition version (M26 R8). A pinned
 // insert enables featureChildVersion in the same transaction — only when it inserted the row — so an M26
 // binary that cannot check pins refuses to open the store from then on.
 func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int,
-	childVersion string, conds []fenceCond) (queued bool, err error) {
+	childVersion string, conds []fenceCond, ready bool) (queued bool, err error) {
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueSubWorkflow requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -154,6 +154,11 @@ func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, pare
 	if n == 1 && childVersion != "" {
 		if ferr := enableEngineFeature(ctx, tx, featureChildVersion); ferr != nil {
 			return false, ferr
+		}
+	}
+	if n == 1 && ready { // M26 R3d-2d: a ready child is bound in its own enqueue — never an ON CONFLICT winner
+		if berr := bindReadyChildLocked(ctx, tx, childID, childVersion != ""); berr != nil {
+			return false, berr
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -253,6 +258,39 @@ func (s *SQLiteStore) queueChildTypeInput(childID string) (typ string, input []b
 		return "", nil, "", false, classifyTxErr("queuechildtypeinput", err)
 	}
 	return typ, input, pin.String, true, nil
+}
+
+// queueChildMeta is the durable identity of a queued child (M26 R3d-2d): its type, input, pin, parent address and
+// ready capability (0 = not a queued ready run). exists=false when there is no row.
+type queueChildMeta struct {
+	typ, childVersion   string
+	input               []byte
+	parentID, parentSig string
+	capability          int
+	exists              bool
+}
+
+func (s *SQLiteStore) readQueueChildMeta(childID string) (queueChildMeta, error) {
+	if verr := validateWorkflowID(childID); verr != nil {
+		return queueChildMeta{}, verr
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var m queueChildMeta
+	var pin, pid, psig sql.NullString
+	var capability sql.NullInt64
+	err := s.db.QueryRowContext(context.Background(),
+		`SELECT q.type, q.input, q.child_version, q.parent_id, q.parent_signal, r.capability
+		 FROM work_queue q LEFT JOIN ready_runs r ON r.workflow_id = q.workflow_id WHERE q.workflow_id=?`, childID).
+		Scan(&m.typ, &m.input, &pin, &pid, &psig, &capability)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return queueChildMeta{}, nil
+	case err != nil:
+		return queueChildMeta{}, classifyTxErr("queuechildmeta", err)
+	}
+	m.childVersion, m.parentID, m.parentSig, m.capability, m.exists = pin.String, pid.String, psig.String, int(capability.Int64), true
+	return m, nil
 }
 
 // buildTypeFilter renders the optional `AND type IN (?,?,…)` clause + its args for a ClaimNext scan.

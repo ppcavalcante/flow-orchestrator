@@ -66,43 +66,16 @@ func (a *parkedSubWorkflowAction) Execute(ctx context.Context, parentData *Workf
 	}
 	childID := SubWorkflowChildID(parentData.GetWorkflowID(), a.nodeName)
 
-	child, err := store.Load(childID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			// BUG-2 / C15: a QUEUE child can terminalize WITHOUT ever writing a journal — a constructor
-			// or seed failure at the worker leaves a terminal `failed`/`cancelled` work_queue row and no
-			// journal (nothing ran). Consult the queue authority BEFORE treating a missing journal as
-			// unfinished work — otherwise the parent would re-park on every wake and never converge on a
-			// child that is already terminal. A MANUAL/non-queue child has no work_queue row
-			// (exists=false) → falls through to the journal-based park below, byte-unchanged.
-			if sq, ok := store.(*SQLiteStore); ok {
-				if wqState, exists, qerr := sq.queueTerminalState(childID); qerr == nil && exists {
-					switch wqState {
-					case wqFailed, wqCancelled:
-						// Terminal non-success with no journal → fail the parent node (INV-01). The
-						// wqState IS the disposition — a construction failure never wrote a journal to
-						// re-derive a verdict from.
-						return fmt.Errorf("parked sub-workflow %q: child terminal %s (queue authority, no journal)", a.nodeName, wqState)
-					case wqDone:
-						// A `done` row REQUIRES its journal (+ any declared result). A done-without-journal
-						// is an integrity error — never a silent success and never an indefinite park.
-						return fmt.Errorf("%w: parked sub-workflow %q: child %q is queue-done but has no journal", ErrCorruptData, a.nodeName, childID)
-					}
-					// pending|claimed → the queue child is not terminal yet → fall through to the park.
-				}
-			}
-			return ErrSuspended // child not spawned yet / still running → park, re-check on the next wake
-		}
-		return fmt.Errorf("parked sub-workflow %q: load child %q: %w", a.nodeName, childID, err)
-	}
-
-	// TERMINAL AUTHORITY by dispatch mode (DEC-P94-QUEUE-TERMINAL-AUTHORITY). A QUEUE-dispatched child's
-	// `work_queue` row IS its lifecycle record (M17 design) — so consult it FIRST. This closes the F-P94-05
-	// deadlock: an operator-cancelled parked queue child terminalizes the row (`cancelled`) but NOT the
-	// child's DATA journal, so a journal-only gate would re-park the woken parent forever. The queue row is
-	// the authority for a queue child; the journal stays the RESULT-DATA source (read on `done`). For a
-	// MANUAL-signal ph92 child there is NO row (queueTerminalState → exists=false) → fall through to the
-	// journal-gate exactly as ph92 sealed it (byte-unchanged — the OR-clause is simply false).
+	// TERMINAL AUTHORITY by dispatch mode (DEC-P94-QUEUE-TERMINAL-AUTHORITY). A QUEUE-dispatched child's `work_queue`
+	// row IS its lifecycle record (M17 design), and the journal is only its RESULT-DATA source. M26 R3d-2d: the
+	// queue state is read FIRST and the journal only after a `done` state — a journal loaded before the state
+	// could be an intermediate one, published as the result of a child that finished in between (or a missing
+	// first journal read as corruption). pending|claimed (a park or a hold included) → suspend without reading the
+	// journal; failed|cancelled → fail the parent node without interpreting it (a cancelled child's journal is
+	// incomplete; the state IS the disposition); done → its journal, which must exist (a done-without-journal is an
+	// integrity error — never a silent success, never an indefinite park). A Done child's journal must therefore be
+	// retained while its parent waits. A queue read fault propagates. A MANUAL child has no row → the journal-gate
+	// below, byte-unchanged.
 	if sq, ok := store.(*SQLiteStore); ok {
 		wqState, exists, qerr := sq.queueTerminalState(childID)
 		if qerr != nil {
@@ -111,19 +84,32 @@ func (a *parkedSubWorkflowAction) Execute(ctx context.Context, parentData *Workf
 		if exists {
 			switch wqState {
 			case wqDone:
-				// Queue-terminal success → the journal carries the result (RunNext populated it before
-				// MarkDone). Read the result data key + ack via the uniform ph91 path below.
+				child, err := store.Load(childID)
+				switch {
+				case errors.Is(err, ErrNotFound):
+					return fmt.Errorf("%w: parked sub-workflow %q: child %q is queue-done but has no journal", ErrCorruptData, a.nodeName, childID)
+				case err != nil:
+					return fmt.Errorf("parked sub-workflow %q: load child %q: %w", a.nodeName, childID, err)
+				}
 				return a.completeSuccess(ctx, ss, parentData, child)
 			case wqFailed, wqCancelled:
-				// Queue-terminal non-success → fail the parent node (INV-01). Do NOT re-derive from the
-				// journal — a cancelled child's journal is incomplete; the wqState IS the disposition.
 				return fmt.Errorf("parked sub-workflow %q: child terminal %s (queue authority)", a.nodeName, wqState)
 			default:
-				// pending|claimed → the queue child is NOT terminal yet (a park is `claimed`, not terminal).
-				return ErrSuspended
+				return ErrSuspended // pending|claimed: not terminal yet (a park or a hold is `claimed`)
 			}
 		}
-		// exists=false → not a queue-dispatched child → fall through to the journal-gate.
+	}
+
+	if a.child == nil {
+		// A queued ready child is awaited on its queue row alone; with no row there is nothing to await.
+		return fmt.Errorf("%w: parked sub-workflow %q: queued child %q has no queue row", ErrCorruptData, a.nodeName, childID)
+	}
+	child, err := store.Load(childID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return ErrSuspended // a manual child not written yet → park, re-check on the next wake
+		}
+		return fmt.Errorf("parked sub-workflow %q: load child %q: %w", a.nodeName, childID, err)
 	}
 
 	if !childTerminal(child) {

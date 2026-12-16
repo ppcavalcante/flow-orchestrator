@@ -10,7 +10,7 @@ import (
 )
 
 // M26 R3d-2b: the queue drive of a queued ready run — entry, validation, admission, the drive's tagged result and its
-// settlement. Dispatch reaches it since R3d-2c (readyDispatchCapability is readyCapQueue): driveQueuedWith adds the
+// settlement. Dispatch reaches it since R3d-2c (and, for queued ready children, R3d-2d): driveQueuedWith adds the
 // seed, the start renewal, the heartbeat and the cancel watcher.
 //
 // The rules (design .planning/M26-R3D2-DESIGN.md, drafts 2 and 3):
@@ -175,7 +175,7 @@ func checkReadyJournal(d *DAG, saga bool, data *WorkflowData, f readyFacts) erro
 }
 
 // readQueuedFacts reads, under c, the facts of the managed run the queue drive is about to enter, and refuses what
-// the drive cannot serve: not managed, a capability this binary does not drive (children until R3d-2d), facts no
+// the drive cannot serve: not managed, a capability this binary does not drive (above readyDispatchCapability), facts no
 // drive can have committed.
 // The claim check failing (lost, or unreadable) latches the authority's loss.
 func (s *SQLiteStore) readQueuedFacts(workflowID string, a *queueAuthority) (readyFacts, error) {
@@ -198,7 +198,7 @@ func (s *SQLiteStore) readQueuedFacts(workflowID string, a *queueAuthority) (rea
 		return readyFacts{}, err
 	case !ok:
 		return readyFacts{}, fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
-	case f.capability != readyCapQueue:
+	case f.capability != readyCapQueue && f.capability != readyCapChild, f.capability > readyDispatchCapability:
 		return readyFacts{}, fmt.Errorf("%w: %q needs ready capability %d, which this binary does not drive", ErrValidation, workflowID, f.capability)
 	}
 	if err := checkReadyConsistent(f); err != nil {

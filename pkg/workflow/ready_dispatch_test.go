@@ -220,8 +220,9 @@ func TestReadyDispatch_FirstBindRefusesExistingJournal(t *testing.T) {
 	assert.Zero(t, q.ran.Load())
 }
 
-// A queued child stays closed until R3d-2d: refused before any bind, seed or drive.
-func TestReadyDispatch_ChildStillRefused(t *testing.T) {
+// An UNMARKED child (the public EnqueueSubWorkflow, or one enqueued before R3d-2d) whose factory builds a ready graph
+// stays refused before any bind, seed or drive: only an enqueue-time bind makes a ready child.
+func TestReadyDispatch_UnmarkedChildStillRefused(t *testing.T) {
 	q := newRDFix(t)
 	_, err := q.a.EnqueueSubWorkflow("child", "job", []byte(`{"k":1}`), "parent", "done", 1)
 	require.NoError(t, err)
@@ -235,17 +236,19 @@ func TestReadyDispatch_ChildStillRefused(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound, "no seed")
 }
 
-// A capability-2 row (a ready child) is skipped by this dispatch.
-func TestReadyDispatch_SkipsCapabilityTwo(t *testing.T) {
+// A capability-2 row (a ready child) is skipped by a capability-1 (R3d-2c) worker and claimed by this one.
+func TestReadyDispatch_SkipsCapabilityTwoBelowItsCapability(t *testing.T) {
 	q := newRDFix(t)
 	_, err := q.a.Enqueue("rw", "job", nil)
 	require.NoError(t, err)
 	_, err = q.a.ClaimSpecific("A", "rw")
 	require.NoError(t, err)
 	require.NoError(t, bindReady(q.a, "rw", q.a.handleClaim("rw"), readyCapChild))
-	res, err := q.reclaim()
-	require.NoError(t, err)
-	assert.Equal(t, DispositionNoWork, res.Disposition)
+	q.clk.Advance(10 * time.Second)
+	_, err = q.b.claimNext("B", "", "", []string{"job"}, readyCapQueue)
+	require.ErrorIs(t, err, ErrNoWork, "a capability-1 worker skips it")
+	_, err = q.b.claimNext("B", "", "", []string{"job"}, readyDispatchCapability)
+	require.NoError(t, err, "a capability-2 worker claims it")
 }
 
 // Input carrying a reserved engine key is refused before the seed: poison, nothing executed, no journal.
