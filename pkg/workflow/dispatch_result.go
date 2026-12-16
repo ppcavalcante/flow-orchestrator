@@ -281,6 +281,12 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 		return DispositionSuperseded, nil
 	}
 
+	if rs != nil && rs.probe {
+		// M26 R3d-2b: a drive that lost (or could not verify) its claim only learns whether it was superseded; a claim
+		// still current here keeps its open receipt and lease — nothing is written (the deferred rollback).
+		return DispositionUnknown, errClaimStillCurrent
+	}
+
 	// A claim settles once: one whose receipt is already closed (e.g. parked) settles nothing more.
 	var open int
 	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&open); err != nil {

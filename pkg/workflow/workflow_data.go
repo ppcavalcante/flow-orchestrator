@@ -1463,6 +1463,9 @@ func cloneMap(m map[string]interface{}) map[string]interface{} {
 	// ensureMap registers `dst` as the clone of a nested `src` map and queues it for
 	// filling. Returns the clone to link, creating it only if this src has not been seen.
 	ensureMap := func(src map[string]interface{}) map[string]interface{} {
+		if src == nil {
+			return nil
+		}
 		if seenMap == nil {
 			seenMap = make(map[uintptr]map[string]interface{}, 4)
 			seenMap[mapIdentity(m)] = root
@@ -1488,6 +1491,9 @@ func cloneMap(m map[string]interface{}) map[string]interface{} {
 	// alias and, worse, every empty non-nil slice shares one backing pointer
 	// (runtime.zerobase), so keying them by identity would wrongly collapse unrelated empties.
 	cloneSlice := func(src []interface{}) []interface{} {
+		if src == nil {
+			return nil
+		}
 		if len(src) == 0 {
 			return make([]interface{}, len(src))
 		}

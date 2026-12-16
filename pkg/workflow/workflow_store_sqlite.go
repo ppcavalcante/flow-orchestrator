@@ -594,7 +594,7 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		return err
 	}
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f)
+	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f, data)
 	if err != nil {
 		return err
 	}
@@ -739,6 +739,7 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		return classifyTxErr("commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}
 	committed = true
+	noteQueueRev(f, preRev)
 	s.noteOwnRevLocked(id, rev)
 	// A full Save is a clean overwrite → the shadow now equals the full written state,
 	// so a subsequent SaveCheckpoint diffs against it correctly. Advanced AFTER commit

@@ -10,7 +10,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 **M24 — deliberate pre-1.0 surface work (NOT a 1.0 commitment).** Landing the breaking decisions that
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
+**Changed:**
+- **`DurableReadyNodes` compensations are isolated** (M26 R3d-2b). Each compensation attempt — each retry too — runs
+  on its own copy of the workflow state, and what it writes there (data keys, outputs, waits, any node's status) is
+  discarded; only the engine records the node as `Compensated` or `CompensationFailed`, as ready mode already did for
+  actions. Before, a ready-mode compensation could change another node's status and so skip that node's undo.
+  Likewise, a definition migration's output is copied once the hook returns: a hook that keeps the `*WorkflowData`
+  it was given can no longer reach the state the drive runs. `LevelExecution` is unchanged.
+
+**Fixed:**
+- **`WorkflowData.Clone` keeps a nested nil map or slice nil** (M26 R3d-2b). It used to copy one as an empty
+  collection, so a value holding a JSON null came back from a copy (and from an `InMemoryStore` snapshot) as `{}` or
+  `[]`. Empty collections are still copied as empty.
+
 **Added:**
+- **The queue drive of a ready run, end to end except dispatch** (M26 R3d-2b, internal). A managed run's drive enters
+  in one of two validated modes — forward, or cancellation-only (which never launches a node and confirms its
+  cancellation marker before any compensation) — after checking the journal against the run's sticky facts. Every
+  attempt of user code, forward or compensation, is admitted under the exact open claim immediately before it runs;
+  a lost or unverifiable claim latches, and nothing more runs or is written. A rollback settles only with proof: the
+  claim's own final save, committed, synced and followed by a confirmed admission; a compensation the rollback deadline
+  overtook before its admission records nothing, and the run stays recoverable. A stopped pass saves nothing of its
+  level, so an undo that already succeeded there runs again on recovery (compensations must be idempotent), and a
+  sibling that keeps outliving the deadline makes the run recover repeatedly: once dispatch is enabled, monitor runs
+  that are left claimed again and again. The drive's result is tagged where
+  the engine produces it and settled through the R3d-2a table, with one redirected cancellation pass at most.
+  Dispatch still refuses ready graphs; R3d-2c turns it on.
 - **Storage guards for queued ready runs, and `ErrReadyRunManaged`** (M26 R3d-2a). A `DurableReadyNodes` run driven
   by the work queue will be *managed*: its queue row, lease and journal change only through the queue drive holding
   its exact current claim, and its terminal disposition is decided inside the settlement transaction from its durable

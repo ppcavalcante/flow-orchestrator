@@ -619,7 +619,7 @@ func TestReadyRuns_JournalUnderQueueAuthority(t *testing.T) {
 
 	d2 := NewWorkflowData("rw")
 	d2.Set("k1", "v2")
-	f.queue.facts = func() (bool, bool) { return true, false }
+	f.queue.factsOf = func(*WorkflowData) (bool, bool) { return true, false }
 	require.NoError(t, a.saveBound(d2, f), "a full replacement")
 	assert.Equal(t, rev1+1, journalRevOf(t, a, "rw"), "the anchor is kept: one revision per write")
 	post := snapshotQueue(t, a, "rw")

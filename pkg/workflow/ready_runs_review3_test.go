@@ -48,7 +48,7 @@ func TestReadyRunsReview3_BadCheckpointRevision(t *testing.T) {
 		require.NoError(t, a.saveBound(d, f))
 		require.NoError(t, rawExec(a, "DELETE FROM journal_revs WHERE workflow_id='rw'"))
 		pre := snapshotQueue(t, a, "rw")
-		f.queue.facts = func() (bool, bool) { return true, false }
+		f.queue.factsOf = func(*WorkflowData) (bool, bool) { return true, false }
 		if delta {
 			require.ErrorIs(t, a.saveDeltaBound(ChangeSet{}, d, f), ErrCorruptData)
 		} else {

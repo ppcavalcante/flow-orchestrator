@@ -115,7 +115,7 @@ func (w *Workflow) hasCompensations() bool {
 // Returns the sagaOutcome — the EXACT partition of the run's Completed nodes across
 // {compensated, failedToCompensate, skipped} — which executeLocked turns into a typed
 // *SagaError when any compensation failed (ph47). Single-shot; crash-resume is ph48.
-func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) error) *sagaOutcome {
+func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) error, opts rollbackOpts) *sagaOutcome {
 	// Fresh context — NOT the (possibly cancelled) caller ctx. Inject the workflow
 	// Clock so a compensation reads "now" through it (no-determinism-tax parity with
 	// executeLocked), defaulting to the system clock.
@@ -142,7 +142,7 @@ func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) er
 		maxConc = DefaultMaxConcurrency
 	}
 
-	out := &sagaOutcome{}
+	out := &sagaOutcome{opts: opts}
 	// §3 / review ph48-F4: a fully-rolled-back run (no Completed compensable node
 	// remains — "rollback complete") needs no drive. Skip the reverse loop and its
 	// redundant per-level Saves; reconstructOutcome rebuilds the honest outcome from
@@ -153,6 +153,9 @@ func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) er
 	levels := w.dag.GetLevels()
 	for i := len(levels) - 1; i >= 0; i-- {
 		compensateLevel(ctx, levels[i], data, maxConc, out)
+		if err := out.stoppedErr(); err != nil {
+			return out // M26 R3d-2b: an admission failed — no level save, nothing more runs
+		}
 		// §1 per-reverse-level checkpoint (DEC-M12-P48-CHECKPOINT): persist progress
 		// after each level so a crash mid-rollback leaves the completed-so-far
 		// compensations durably Compensated/CompensationFailed. On resume, the switch
@@ -172,6 +175,9 @@ func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) er
 				out.mu.Lock()
 				out.saveErr = err
 				out.mu.Unlock()
+				if opts.strict {
+					return out // M26 R3d-2b: a queue drive never compensates past state that is not durable
+				}
 			}
 		}
 	}
@@ -297,6 +303,42 @@ type sagaOutcome struct {
 	skipped            []string
 	saveErr            error // §1: the last per-reverse-level checkpoint Save error, if any
 	fenced             error // M26 R3: a per-level save was fenced out (or its claim unverifiable); the pass stopped there
+
+	// M26 R3d-2b. opts is set before the pass starts and only read during it. stopped is the first failed admission
+	// of a compensation attempt: a control stop, never a compensation failure.
+	opts    rollbackOpts
+	stopped error
+}
+
+// rollbackOpts adjusts the reverse pass (M26 R3d-2b). The zero value is level mode's pass, unchanged.
+type rollbackOpts struct {
+	// isolate gives each compensation attempt (each retry too) a fresh clone of the state: what a compensation writes
+	// — data, outputs, waits, node statuses — is discarded, and only the engine records the node's outcome. Ready
+	// mode's rule, as for its forward actions.
+	isolate bool
+	// admit, when set, must succeed immediately before each compensation attempt runs user code (after the slot is
+	// acquired and after each retry delay). A failure stops the whole pass: nothing more is admitted, the node keeps
+	// its status, and no level or final save follows.
+	admit func(context.Context) error
+	// strict stops the pass on ANY failed level save (a queue drive must not compensate past state that is not
+	// durable) and replaces finishRollback's final save with finalSave.
+	strict    bool
+	finalSave func(*WorkflowData) error
+}
+
+// stop records the pass's control stop (the first one wins).
+func (o *sagaOutcome) stop(err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.stopped == nil {
+		o.stopped = err
+	}
+}
+
+func (o *sagaOutcome) stoppedErr() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stopped
 }
 
 func (o *sagaOutcome) markCompensated(name string) {
@@ -332,6 +374,9 @@ func compensateLevel(ctx context.Context, level []*Node, data *WorkflowData, max
 	}
 	sem := make(chan struct{}, maxConc)
 	var wg sync.WaitGroup
+	// A failed admission cancels the level: siblings waiting for a slot or in a retry delay start nothing more.
+	ctx, cancelLevel := context.WithCancel(ctx)
+	defer cancelLevel()
 	for _, node := range level {
 		status, _ := data.GetNodeStatus(node.name)
 		if status != Completed {
@@ -351,7 +396,12 @@ func compensateLevel(ctx context.Context, level []*Node, data *WorkflowData, max
 			// is derived from WorkflowID+nodeName, so it is identical across an
 			// at-least-once re-invocation on resume (ph48).
 			compCtx := withCompensationKey(ctx, IdempotencyKey(data, n.name))
-			if err := runCompensationWithRetry(compCtx, n, data); err != nil {
+			err := runCompensationWithRetry(compCtx, n, data, out)
+			if out.stoppedErr() != nil {
+				cancelLevel()
+				return // a control stop: this node's outcome is not this pass's to record
+			}
+			if err != nil {
 				// BEST-EFFORT: record the failure, mark the node, and RETURN (do not
 				// abort the wave). The node's effect is NOT undone — the *SagaError
 				// surfaces it to the caller.
@@ -383,19 +433,61 @@ const compensationRetryBackoff = time.Second
 // and the rollback proceeds. The abandoned goroutine LEAKS (a ctx-ignoring compensation
 // is a user bug); such a compensation MUST NOT mutate shared state after ctx is done.
 // Compensations do not park (DEC-M12-SUSPEND); an ErrSuspended is a plain error.
-func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData) error {
+func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, out *sagaOutcome) error {
 	var lastErr error
 	for attempt := 0; attempt <= n.retryCount; attempt++ {
 		if ctx.Err() != nil {
+			if out.opts.admit != nil {
+				// Strict (queue) pass: an attempt the deadline overtook before its admission publishes nothing.
+				err := fmt.Errorf("compensation of %s not admitted before the rollback ended: %w", n.name, ctx.Err())
+				out.stop(err)
+				return err
+			}
 			return ctx.Err()
+		}
+		view := data
+		if out.opts.isolate {
+			view = data.Clone() // ready mode: this attempt's writes are its own and are discarded
 		}
 		// Bound Execute itself against ctx: context.WithTimeout cannot preempt a
 		// goroutine, so a ctx-ignoring blocking Execute would otherwise hang wg.Wait()
 		// forever. Run it in a child goroutine and race it against ctx.Done().
 		errCh := make(chan error, 1)
-		go func() { errCh <- n.compensation.Execute(ctx, data) }()
+		admitted := make(chan error, 1)
+		go func() {
+			// M26 R3d-2b: admitted at the invocation itself — after the slot, any retry delay and the copy — in the
+			// goroutine that runs it. The latch and ctx are rechecked after the (possibly blocking) ownership read: no
+			// attempt starts once the pass stopped or its context ended. Every refusal is recorded (out.stop) before the
+			// coordinator learns the admission's result.
+			if admit := out.opts.admit; admit != nil {
+				err := admit(ctx)
+				if err == nil {
+					err = out.stoppedErr()
+				}
+				if err == nil && ctx.Err() != nil {
+					// The rollback deadline (or a stop) overtook the admission: nothing ran, and nothing may be
+					// published for this node — the pass stops and the run stays recoverable.
+					err = fmt.Errorf("compensation of %s not admitted before the rollback ended: %w", n.name, ctx.Err())
+				}
+				if err != nil {
+					out.stop(err)
+					admitted <- err
+					return
+				}
+			}
+			admitted <- nil
+			errCh <- n.compensation.Execute(ctx, view)
+		}()
+		// The admission handshake is awaited whatever the deadline does: a deadline reached while it is pending must
+		// not publish a status for this node. Only an admitted attempt is bounded by the deadline below.
+		if err := <-admitted; err != nil {
+			return err
+		}
 		select {
 		case err := <-errCh:
+			if serr := out.stoppedErr(); serr != nil {
+				return serr // a control stop, whatever this attempt returned
+			}
 			if err == nil {
 				return nil
 			}

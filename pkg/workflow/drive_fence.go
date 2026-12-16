@@ -291,6 +291,9 @@ func (s *SQLiteStore) recheckFenceAfter(err error, f driveFence) error {
 	}
 	s.mu.Lock()
 	cerr := checkCondsLocked(context.Background(), s.db, f.conds)
+	if cerr != nil && f.queue != nil {
+		f.queue.lost.Store(true) // M26 R3d-2b: published before the store is released, as on every verification path
+	}
 	s.mu.Unlock()
 	switch {
 	case errors.Is(cerr, ErrFencedOut):

@@ -97,7 +97,7 @@ func TestReadyRunsReview1_InvalidTrigger(t *testing.T) {
 func TestReadyRunsReview1_FactOnAck(t *testing.T) {
 	a, _, c := review1Stores(t)
 	f := claimedFence("rw", c.token, nil)
-	f.queue = &queueAuthority{claim: c, facts: func() (bool, bool) { return true, false }}
+	f.queue = &queueAuthority{claim: c, factsOf: func(*WorkflowData) (bool, bool) { return true, false }}
 	require.NoError(t, a.DeliverSignal("rw", Signal{ID: "go", Name: "start"}))
 	require.NoError(t, a.ackSignalsBound("rw", []string{"go"}, f))
 	sub, err := a.InspectSubmission("rw")
@@ -237,7 +237,7 @@ func TestReadyRunsReview1_BindRaceAndSkippedWrites(t *testing.T) {
 	require.EqualValues(t, 1, before.ReadyRuns)
 	require.NoError(t, rawExec(a, "CREATE TRIGGER skip BEFORE UPDATE ON ready_runs BEGIN SELECT RAISE(IGNORE); END"))
 	f := claimedFence("rw", c.token, nil)
-	f.queue = &queueAuthority{claim: c, facts: func() (bool, bool) { return true, false }}
+	f.queue = &queueAuthority{claim: c, factsOf: func(*WorkflowData) (bool, bool) { return true, false }}
 	require.ErrorIs(t, a.saveBound(NewWorkflowData("rw"), f), ErrCorruptData)
 	require.Equal(t, before, snapshotQueue(t, a, "rw"))
 	requireManaged(t, b.SaveDeltaCheckpoint(ChangeSet{}, NewWorkflowData("rw")))
@@ -251,7 +251,7 @@ func TestReadyRunsReview1_SpecificClassification(t *testing.T) {
 func TestReadyRunsReview1_RollbackMarker(t *testing.T) {
 	a, _, c := review1Stores(t)
 	f := claimedFence("rw", c.token, nil)
-	f.queue = &queueAuthority{claim: c, facts: func() (bool, bool) { return false, true }}
+	f.queue = &queueAuthority{claim: c, factsOf: func(*WorkflowData) (bool, bool) { return false, true }}
 	d := NewWorkflowData("rw")
 	d.SetRollingBack(true)
 	d.SetTriggerCause(TriggerFailure)

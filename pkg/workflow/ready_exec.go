@@ -43,11 +43,34 @@ type storeFaultError struct{ err error }
 func (e *storeFaultError) Error() string { return e.err.Error() }
 func (e *storeFaultError) Unwrap() error { return e.err }
 
-func storeFault(err error) error {
+// storeFaultIn marks err as the store fault of the engine's mailbox action running under ctx, and records it on that
+// attempt's collector: a ready attempt treats as the store's only the fault its own action recorded (M26 R3d-2b).
+func storeFaultIn(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &storeFaultError{err: err}
+	sf := &storeFaultError{err: err}
+	if c := consumedSignalsFrom(ctx); c != nil {
+		c.mu.Lock()
+		if c.fault == nil {
+			c.fault = sf
+		}
+		c.mu.Unlock()
+	}
+	return sf
+}
+
+// ownStoreFault reports whether err carries the store fault this attempt's own mailbox action recorded on c — never
+// one an action returned from another drive (a nested workflow's mailbox fault is that action's error).
+func ownStoreFault(c *consumedSignals, err error) bool {
+	if c == nil || err == nil {
+		return false
+	}
+	c.mu.Lock()
+	own := c.fault
+	c.mu.Unlock()
+	var sf *storeFaultError
+	return own != nil && errors.As(err, &sf) && sf == own
 }
 
 type readyKind uint8
@@ -81,6 +104,7 @@ type readyResult struct {
 	waitSet   bool
 	waitClear bool
 	consumed  []string
+	gated     bool // ended at its admission (M26 R3d-2b): user code never ran
 }
 
 // readyDrive is one drive of a ready graph. Only the coordinator goroutine (run) touches base.
@@ -98,6 +122,38 @@ type readyDrive struct {
 	// resumable is the ExecuteResumable call this drive serves (nil for Execute, Tick, DeliverAndResume): the end of
 	// the host context is an interruption.
 	resumable *resumableInvocation
+	// qr is the queue drive this drive serves (M26 R3d-2b; nil otherwise): every attempt is admitted under its claim,
+	// and each return site tags its result.
+	qr *queueRun
+}
+
+// admitFn returns the queue drive's admission, or nil.
+func (x *readyDrive) admitFn() func(context.Context) error {
+	if x.qr == nil {
+		return nil
+	}
+	return x.qr.admit
+}
+
+// tag tags the queue drive's result at a return site (no-op for any other drive).
+func (x *readyDrive) tag(end queueEnd, o readyOutcome, diag error) {
+	if x.qr != nil {
+		x.qr.tag(end, o, diag)
+	}
+}
+
+// tagFault tags a drive stopped by a fault of the engine's own (a checkpoint, an acknowledgement, its own mailbox
+// read, an admission): lost when the claim is, corrupt durable data, or a transient fault to retry.
+func (x *readyDrive) tagFault(err error) {
+	switch {
+	case x.qr == nil:
+	case !x.qr.a.usable():
+		x.qr.tag(queueEndLost, readyFallback, err)
+	case errors.Is(err, ErrCorruptData):
+		x.qr.tag(queueEndCorrupt, readyFallback, err)
+	default:
+		x.qr.tag(queueEndTransient, readyRetry, err)
+	}
 }
 
 // readyConsumesSignals reports whether the graph has a node that reads the signal mailbox.
@@ -322,13 +378,13 @@ func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, b
 		}
 		return nil
 	}
-	return w.executeReady(ctx, data, commit, ack, save, signals, resumable)
+	return w.executeReady(ctx, data, commit, ack, save, signals, resumable, queueRunOf(fence))
 }
 
 // executeReady drives a ready graph from its loaded, identity-checked state. save is the drive's full save (fenced
 // when the drive is bound); commit checkpoints the base's captured changes and syncs them.
 func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit func() error, ack func([]string) error,
-	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation) error {
+	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation, qr *queueRun) error {
 	d := w.dag
 	// What an earlier drive committed but could not confirm was confirmed before this drive loaded it (the deferred
 	// flush; SQLite's drive-start barrier), so a halt reported or a node launched here builds on durable state.
@@ -360,12 +416,13 @@ func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit 
 		allowed[name] = readyAllowedKeys(d.nodes[name], w.WorkflowID)
 	}
 	x := &readyDrive{w: w, base: data, names: names, allowed: allowed, maxConc: maxConc, saga: w.hasCompensations(),
-		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable}
+		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr}
 	if d.hasBoundaries { // the read model's boundary metadata, as a level drive projects it
 		if err := d.projectBoundaries(data); err != nil {
 			return err
 		}
 		if err := commit(); err != nil {
+			x.tagFault(err)
 			return fmt.Errorf("ready drive of %q stopped: %w", w.WorkflowID, err)
 		}
 	}
@@ -453,6 +510,9 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		}
 		r := <-results
 		running--
+		if fault == nil && x.qr != nil && !x.qr.a.usable() {
+			stop(fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, x.w.WorkflowID)) // result acceptance
+		}
 		if fault != nil {
 			continue // a fault discards everything still draining
 		}
@@ -504,17 +564,23 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 	}
 
 	if fault != nil {
+		x.tagFault(fault)
 		return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, fault)
 	}
 	if halted {
 		x.derive(launched)
 		if err := x.commit(); err != nil {
+			x.tagFault(err)
 			return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, err)
 		}
 		execErr := newExecutionError(hard)
 		if x.saga {
+			if x.qr != nil {
+				return x.w.queueRollback(x.qr, x.base, execErr, x.save)
+			}
 			return x.w.finishRollback(x.base, execErr, x.save)
 		}
+		x.tag(queueEndOutcome, readyHalted, execErr)
 		return execErr
 	}
 	if err := hostCtx.Err(); err != nil && x.resumable != nil {
@@ -526,13 +592,17 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		// outcome below.
 		x.derive(launched)
 		if err := x.commit(); err != nil {
+			x.tagFault(err)
 			return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, err)
 		}
 		if x.prevented(launched, interrupted) {
-			return interruptedError(hostCtx, x.resumable)
+			ierr := interruptedError(hostCtx, x.resumable)
+			x.tag(queueEndOutcome, readyShutdown, ierr)
+			return ierr
 		}
 	} else if err != nil {
 		cause := fmt.Errorf("workflow cancelled: %w", err)
+		x.tag(queueEndOutcome, readyFallback, cause) // a queue drive is always resumable: not reached by it
 		if x.saga {
 			// Compensate only once the rollback marker is confirmed: a marker that may be lost would let a later drive
 			// run forward over compensated steps. An unconfirmed marker is a store fault; the next drive resumes it.
@@ -551,6 +621,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 	for _, name := range x.names {
 		st, _ := x.base.GetNodeStatus(name)
 		if st == Waiting {
+			x.tag(queueEndOutcome, readyParked, nil)
 			return ErrSuspended
 		}
 		if !isTerminalStatus(st) && stalled == "" {
@@ -558,8 +629,11 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		}
 	}
 	if stalled != "" {
-		return fmt.Errorf("%w: ready drive of %q ended with node %q unsettled and nothing waiting", ErrCorruptData, x.w.WorkflowID, stalled)
+		err := fmt.Errorf("%w: ready drive of %q ended with node %q unsettled and nothing waiting", ErrCorruptData, x.w.WorkflowID, stalled)
+		x.tag(queueEndCorrupt, readyFallback, err)
+		return err
 	}
+	x.tag(queueEndOutcome, readySucceeded, nil)
 	return nil
 }
 
@@ -627,7 +701,7 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 	ss SignalStore, tracer trace.Tracer) readyResult {
 	spanCtx, span := tracer.Start(runCtx, n.name)
 	defer span.End()
-	res := readyAttempts(spanCtx, n, snapshot, allowed, ss, x.resumable != nil)
+	res := readyAttempts(spanCtx, n, snapshot, allowed, ss, x.resumable != nil, x.admitFn())
 	if res.kind == readyFailed {
 		span.RecordError(res.err)
 		span.SetStatus(codes.Error, "node execution failed")
@@ -636,17 +710,40 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 }
 
 func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
-	resumable bool) readyResult {
+	resumable bool, admit func(context.Context) error) readyResult {
 	interrupted := func() readyResult { return readyResult{node: n, kind: readyInterrupted, err: context.Cause(ctx)} }
+	// own is this node's timeout, a value of its own: a timeout inherited from an enclosing scope (an outer node
+	// driving this workflow) carries another cause, and is the drive's interruption, not this node's failure.
+	var own error
+	// M26 R3d-2b: a queue drive admits each attempt under its claim at the invocation itself — after any retry delay
+	// and once the attempt's isolated copy is prepared (gate). A refusal is the engine's own fault, never this node's
+	// failure; one caused by the drive's end is an interruption. Past the admission the attempt's own context decides:
+	// the node's own timeout already expired is this node's failure, an inherited stop an interruption.
+	var gate func(nctx context.Context) (readyResult, bool)
+	if admit != nil {
+		gate = func(nctx context.Context) (readyResult, bool) {
+			err := admit(ctx)
+			switch {
+			case err != nil && ctx.Err() == nil: // a genuine loss or an unverifiable claim
+				return readyResult{node: n, kind: readyFault, err: fmt.Errorf("node %s: %w", n.name, err)}, true
+			case own != nil && context.Cause(nctx) == own: //nolint:errorlint // identity of this scope's marker
+				// The node's own timeout ended first (nctx keeps its first cause): its failure, even if the drive's
+				// context ended during the read.
+				return readyResult{node: n, kind: readyFailed, err: fmt.Errorf("node %s execution failed: %w", n.name, own)}, true
+			case err != nil || nctx.Err() != nil:
+				return interrupted(), true
+			default:
+				return readyResult{}, false
+			}
+		}
+	}
 	if n.suspendable { // a suspension node has no retry and no timeout (as in level mode)
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		return readyAttempt(ctx, n, snapshot, allowed, ss, nil, resumable)
+		return readyAttempt(ctx, n, snapshot, allowed, ss, nil, resumable, gate)
 	}
-	// own is this node's timeout, a value of its own: a timeout inherited from an enclosing scope (an outer node
-	// driving this workflow) carries another cause, and is the drive's interruption, not this node's failure.
-	nodeCtx, own := ctx, error(nil)
+	nodeCtx := ctx
 	if n.timeout > 0 {
 		var cancel context.CancelFunc
 		own = fmt.Errorf("%w: node %s after %v", errNodeTimeout, n.name, n.timeout)
@@ -666,7 +763,10 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 		case attempt > 0 && nodeCtx.Err() != nil: // the node's own timeout ended its retries: the last failure stands
 			return res
 		}
-		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss, own, resumable)
+		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss, own, resumable, gate)
+		if res.gated {
+			return res // refused, interrupted or timed out at its admission: nothing ran
+		}
 		if res.kind != readyFailed || res.terminal || attempt >= n.retryCount {
 			return res
 		}
@@ -680,8 +780,17 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 
 // readyAttempt runs the action once on a fresh copy of the snapshot and freezes what it wrote. Only the engine's
 // signal consumers see the mailbox (ss) and a consumed-signal collector.
+// gate, when set, admits the attempt right before user code runs; a stop it returns is the attempt's result (gated).
 func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
-	own error, resumable bool) readyResult {
+	own error, resumable bool, gate func(context.Context) (readyResult, bool)) readyResult {
+	admitted := func() (readyResult, bool) {
+		if gate == nil {
+			return readyResult{}, false
+		}
+		r, stop := gate(ctx)
+		r.gated = stop
+		return r, stop
+	}
 	d := snapshot.Clone()
 	d.beginDeltaCapture()
 	var consumed *consumedSignals
@@ -693,6 +802,9 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		return readyResult{node: n, kind: readyFailed, terminal: terminal, err: fmt.Errorf("node %s execution failed: %w", n.name, err)}
 	}
 	if c, ok := n.action.(*choiceAction); ok {
+		if r, stop := admitted(); stop {
+			return r
+		}
 		return readyChoose(n, c, d, failed)
 	}
 	view := d
@@ -700,12 +812,15 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		view = acquireSealedView(d, n.name)
 		defer releaseSealedView(view)
 	}
+	if r, stop := admitted(); stop {
+		return r
+	}
 	err := n.action.Execute(actx, view)
 	cause := context.Cause(ctx) // captured at the action's return, inside the node's timeout scope
 	if v := view.sealFault(); v != nil {
 		return failed(true, v)
 	}
-	if err != nil && isStoreFault(err) { // the store's origin wins over any sentinel it carries
+	if ownStoreFault(consumed, err) { // the store's origin wins over any sentinel it carries
 		return readyResult{node: n, kind: readyFault, err: fmt.Errorf("node %s: %w", n.name, err)}
 	}
 	// What the attempt wrote is checked whatever it returned: a violation is terminal, never retried or deferred.
@@ -796,11 +911,6 @@ func readyChoose(n *Node, c *choiceAction, d *WorkflowData, failed func(bool, er
 		}
 	}
 	return res
-}
-
-func isStoreFault(err error) bool {
-	var sf *storeFaultError
-	return errors.As(err, &sf)
 }
 
 // readyEncode is a ready drive's one encoder for a non-scalar value: it bounds the value's depth, encodes it exactly

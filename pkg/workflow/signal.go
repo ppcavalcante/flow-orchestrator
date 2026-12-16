@@ -41,6 +41,9 @@ func signalStoreFrom(ctx context.Context) SignalStore {
 type consumedSignals struct {
 	mu  sync.Mutex
 	ids []string
+	// fault is the store fault the engine's own mailbox action raised in this attempt (M26 R3d-2b): only that exact
+	// error is the store's; the same type returned by an action from elsewhere (a nested drive) is the action's.
+	fault *storeFaultError
 }
 
 func (c *consumedSignals) add(id string) {
@@ -99,7 +102,7 @@ func (a *waitForSignalAction) Execute(ctx context.Context, data *WorkflowData) e
 	}
 	sigs, err := ss.TakeSignals(data.GetWorkflowID())
 	if err != nil {
-		return storeFault(err) // M26 R3: a mailbox read fault is the store's, not the action's
+		return storeFaultIn(ctx, err) // M26 R3: a mailbox read fault is the store's, not the action's
 	}
 	for _, sig := range sigs {
 		if sig.Name != a.signalName {

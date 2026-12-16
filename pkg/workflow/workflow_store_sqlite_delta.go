@@ -128,7 +128,7 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
-	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f)
+	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f, d)
 	if err != nil {
 		return err
 	}
@@ -230,6 +230,7 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 		return fmt.Errorf("%w: commit: %w", ErrIO, err)
 	}
 	committed = true
+	noteQueueRev(f, preRev)
 	s.noteOwnRevLocked(id, rev)
 	// ph69-F1: apply the staged O(Δ) edits to the shadow only NOW, after a durable COMMIT. A
 	// rolled-back txn returns above (never reaching here), so `base` — which for a warm shadow

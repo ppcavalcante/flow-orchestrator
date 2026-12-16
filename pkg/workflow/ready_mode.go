@@ -34,6 +34,10 @@ import (
 // confirmed; under ExecuteResumable the end of the context is a host interruption instead (ErrInterrupted: nothing
 // is compensated and the run resumes forward).
 //
+// Compensations are isolated like actions: each compensation attempt (each retry too) runs on its own copy of the
+// state, and what it writes there — data keys, outputs, waits, any node's status — is discarded; the engine alone
+// records the node as Compensated or CompensationFailed. (LevelExecution keeps its compensations' shared view.)
+//
 // Not yet: a bare DAG.Execute (no durable store), dispatch and sub-workflow children refuse a ready graph with
 // ErrValidation before running anything. Dispatch, which builds the graph after claiming the item, leaves the item
 // claimed for a worker that can run it (DispositionLeftClaimed, nothing executed).

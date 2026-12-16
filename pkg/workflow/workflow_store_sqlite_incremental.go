@@ -272,7 +272,7 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn — reject a stale-token write BEFORE
 	// any row lands (mu is held; the CAS reads tokenState + re-reads leases.fencing_token). No-op
 	// in single-process mode or for a non-claimed drive. renew-on-checkpoint happens inside it.
-	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f)
+	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f, data)
 	if err != nil {
 		return err
 	}
@@ -311,6 +311,7 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 		return classifyTxErr("commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}
 	committed = true
+	noteQueueRev(f, preRev)
 	s.noteOwnRevLocked(id, rev)
 	// Advance the shadow ONLY after a durable COMMIT (crash-safety ordering).
 	s.setShadowLocked(id, target, rev)

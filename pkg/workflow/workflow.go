@@ -263,7 +263,21 @@ func (w *Workflow) WithRollbackTimeout(d time.Duration) *Workflow {
 // nil for a rolled-back run. A re-drive of a fully-rolled-back run is a no-op returning
 // the reconstructed outcome (§3 rollback-complete = no Completed compensable remains).
 func (w *Workflow) finishRollback(data *WorkflowData, cause error, save func(*WorkflowData) error) error {
-	fresh := w.driveRollback(data, save)
+	return w.finishRollbackWith(data, cause, save, rollbackOpts{isolate: w.dag.mode == DurableReadyNodes})
+}
+
+// finishRollbackWith is finishRollback with the pass's options (M26 R3d-2b). Under strict options a stopped pass, an
+// incomplete partition or a failed level save returns before any final save (errRollbackUnproven), and the final save
+// is opts.finalSave.
+func (w *Workflow) finishRollbackWith(data *WorkflowData, cause error, save func(*WorkflowData) error, opts rollbackOpts) error {
+	fresh := w.driveRollback(data, save, opts)
+	if stopped := fresh.stoppedErr(); stopped != nil {
+		return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", stopped, cause) //nolint:errorlint // diagnostic text only
+	}
+	if opts.strict && fresh.fenced == nil && (fresh.saveErr != nil || w.hasPendingCompensation(data)) {
+		why := errors.Join(fresh.saveErr, errors.New("a compensation owed is unsettled"))
+		return fmt.Errorf("%w: %w (rolling back after: %v)", errRollbackUnproven, why, cause) //nolint:errorlint // diagnostic text only
+	}
 	if fresh.fenced != nil {
 		// This drive lost its claim mid-rollback (or could not confirm it still holds it): its successor, or a re-drive,
 		// owns the rollback. Write nothing more.
@@ -276,7 +290,10 @@ func (w *Workflow) finishRollback(data *WorkflowData, cause error, save func(*Wo
 	// fully-persisted run is NOT surfaced (review ph48-F3). Only when the final Save
 	// ITSELF fails does the persist genuinely fail.
 	var saveErr error
-	if w.Store != nil {
+	switch {
+	case opts.strict:
+		saveErr = opts.finalSave(data)
+	case w.Store != nil:
 		saveErr = save(data)
 	}
 
@@ -515,7 +532,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	if conditionalIdentity {
 		rev, rerr := idSaver.journalRevision(w.WorkflowID)
 		if rerr != nil {
-			return fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr)
+			return tagQueue(fence, queueEndTransient, readyRetry, fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr))
 		}
 		journalRev = rev
 	}
@@ -525,7 +542,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	// SQLite-backed store, multi-process or not (fence is unbound for the latter).
 	if sq := backingSQLite(w.Store); sq != nil {
 		if err := sq.prepareDrive(w.WorkflowID, fence); err != nil {
-			return err
+			return tagQueue(fence, queueEndTransient, readyRetry, err) // a lost claim latched: the drive probes instead
 		}
 	}
 	if w.Store != nil {
@@ -537,8 +554,8 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// overwrite the real persisted state on the next Save. Reject it as a typed
 			// store-contract violation rather than silently guessing it means "fresh".
 			if existingData == nil {
-				return fmt.Errorf("%w: store returned (nil, nil) loading workflow %q — a store must return "+
-					"ErrNotFound to signal fresh state, never a nil payload with a nil error", ErrCorruptData, w.WorkflowID)
+				return tagQueue(fence, queueEndCorrupt, readyFallback, fmt.Errorf("%w: store returned (nil, nil) loading workflow %q — a store must return "+
+					"ErrNotFound to signal fresh state, never a nil payload with a nil error", ErrCorruptData, w.WorkflowID))
 			}
 			data = existingData
 			// Graph-identity guard (M9 crash-resume): the persisted state was
@@ -551,12 +568,19 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// Temporal's workflow-versioning problem (we check graph identity,
 			// not code shape). (DEC-M9, chunk 2.)
 			if err := w.checkGraphIdentity(data); err != nil {
+				if qr := queueRunOf(fence); qr != nil {
+					qr.tag(queueEndRejected, readyPoison, err)
+				}
 				return err
 			}
 		case errors.Is(err, ErrNotFound):
 			// No prior state — start fresh with the new data.
 		default:
-			return fmt.Errorf("failed to load workflow state: %w", err)
+			err = fmt.Errorf("failed to load workflow state: %w", err)
+			if errors.Is(err, ErrCorruptData) { // M26 R3d-2b: a journal no drive can resume is never retried or failed
+				return tagQueue(fence, queueEndCorrupt, readyFallback, err)
+			}
+			return tagQueue(fence, queueEndTransient, readyRetry, err)
 		}
 
 		// AUD-010 / C-07: definition-digest guard. The node-name check above rejects
@@ -575,7 +599,8 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 				return fmt.Errorf("read the definition pin of %q: %w", w.WorkflowID, err)
 			}
 			if pinned && w.dag.DefinitionVersion() != pin {
-				return &ChildVersionMismatchError{ChildID: w.WorkflowID, Expected: pin, Actual: w.dag.DefinitionVersion()}
+				return tagQueue(fence, queueEndRejected, readyPoison,
+					&ChildVersionMismatchError{ChildID: w.WorkflowID, Expected: pin, Actual: w.dag.DefinitionVersion()})
 			}
 		}
 		// M26 R8: validate under the CURRENT owner. A handle whose claim was superseded (a reclaim while it was
@@ -599,10 +624,39 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		if conditionalIdentity {
 			cur, rerr := idSaver.journalRevision(w.WorkflowID)
 			if rerr != nil {
-				return fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr)
+				return tagQueue(fence, queueEndTransient, readyRetry, fmt.Errorf("read the journal revision of %q: %w", w.WorkflowID, rerr))
 			}
 			if cur != journalRev {
-				return fmt.Errorf("%w: workflow %q; nothing ran — re-drive it", ErrJournalChanged, w.WorkflowID)
+				return tagQueue(fence, queueEndTransient, readyRetry,
+					fmt.Errorf("%w: workflow %q; nothing ran — re-drive it", ErrJournalChanged, w.WorkflowID))
+			}
+		}
+		// M26 R3d-2b: a queue drive reads the run's facts under its claim at this revision; they are checked against the
+		// loaded snapshot before anything is written or run.
+		qr := queueRunOf(fence)
+		var qfacts readyFacts
+		if qr != nil {
+			f, err := qr.s.readQueuedFacts(w.WorkflowID, qr.a)
+			if err != nil {
+				if errors.Is(err, ErrCorruptData) {
+					qr.tag(queueEndCorrupt, readyFallback, err)
+				}
+				return err // a failed claim check latched: the drive probes
+			}
+			if f.journalRev != journalRev {
+				return tagQueue(fence, queueEndTransient, readyRetry,
+					fmt.Errorf("%w: workflow %q; nothing ran — re-drive it", ErrJournalChanged, w.WorkflowID))
+			}
+			qfacts = f
+			// The mode follows the facts read here, under the drive lock: a cancellation committed since the entry read
+			// is honoured before anything runs (a later one is the settlement's). A redirected pass is already
+			// cancellation-only; a halt or a rollback keeps its own precedence.
+			if f.cancelRequested && !f.halted && !f.rollingBack {
+				qr.cancelOnly = true
+			}
+			if qr.cancelOnly && !f.hasJournal {
+				qr.tag(queueEndOutcome, readyCancelled, nil) // nothing ran, nothing is owed: no identity write
+				return nil
 			}
 		}
 
@@ -632,21 +686,57 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			mm := DefinitionMismatch{WorkflowID: w.WorkflowID, PersistedDigest: persistedDigest, CurrentDigest: currentDigest,
 				CurrentVersion: w.dag.DefinitionVersion()}
 			if w.migration == nil {
-				return &DefinitionMismatchError{WorkflowID: w.WorkflowID, PersistedDigest: persistedDigest, CurrentDigest: currentDigest,
-					CurrentVersion: w.dag.DefinitionVersion()}
+				return tagQueue(fence, queueEndRejected, readyPoison, &DefinitionMismatchError{WorkflowID: w.WorkflowID,
+					PersistedDigest: persistedDigest, CurrentDigest: currentDigest, CurrentVersion: w.dag.DefinitionVersion()})
+			}
+			// M26 R3d-2b: a migration that would run on a queued ready run with obligations is refused.
+			if qr != nil && (qfacts.compensable || qfacts.halted || qfacts.rollingBack) {
+				qr.tag(queueEndRejected, readyPoison, errQueueMigrationRefused)
+				return errQueueMigrationRefused
 			}
 			if merr := w.migration(mm, data); merr != nil {
+				if qr != nil {
+					qr.tag(queueEndRejected, readyPoison, merr) // the host's refusal or its failed transform
+				}
 				return merr // host rejected, or the transform failed
+			}
+			// M26 R3d-2b (round 2, F1): a ready drive detaches the migrated state from the hook before checking or
+			// using it. The hook may have kept its *WorkflowData, or stored a value whose encoding calls back into it:
+			// the copy is taken as soon as the hook returns, before any user encoder runs, and only the copy — which no
+			// callback can hold — is validated, normalized, persisted, run and rolled back. (Normalizing the copy runs
+			// such an encoder, which can reach only the discarded original.) Clone keeps a nested nil map or slice nil,
+			// so a JSON null survives the copy (round 3).
+			if w.dag.mode == DurableReadyNodes {
+				data = data.Clone()
+			}
+			// ... and the migrated state must be one a queue drive could have written, with no obligation: nodes of this
+			// graph, known statuses, no hard halt, no compensable completion, no marker, no compensated node (round 1,
+			// F4). Invalid hook output is the host's error (ErrValidation), refused before the identity write.
+			if qr != nil {
+				if err := checkMigratedQueued(w, data); err != nil {
+					qr.tag(queueEndRejected, readyPoison, err)
+					return err
+				}
 			}
 			// accepted: fall through and re-stamp currentDigest below so the NEXT
 			// resume matches the graph the state was just migrated onto.
 			migrated = true
 		}
+		// M26 R3d-2b: with the graph identity confirmed, the queue drive's journal must agree with its facts.
+		if qr != nil && !migrated {
+			if err := checkReadyJournal(w.dag, w.hasCompensations(), data, qfacts); err != nil {
+				qr.tag(queueEndCorrupt, readyFallback, err)
+				return err
+			}
+		}
 		// M26 R3: a ready drive's state (loaded or migrated) is validated and put in its one representation before the
 		// identity is persisted or a rollback reads it: a rejected value leaves the old journal and digest intact.
 		if w.dag.mode == DurableReadyNodes {
 			if err := readyNormalizeBase(data); err != nil {
-				return err
+				if migrated {
+					return tagQueue(fence, queueEndRejected, readyPoison, err) // the hook's output
+				}
+				return tagQueue(fence, queueEndCorrupt, readyFallback, err) // a value no ready drive can have committed
 			}
 		}
 		data.setReserved(defDigestKey, currentDigest)
@@ -668,7 +758,17 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 				serr = save(data)
 			}
 			if serr != nil {
-				return fmt.Errorf("persist definition identity for %q: %w", w.WorkflowID, serr)
+				serr = fmt.Errorf("persist definition identity for %q: %w", w.WorkflowID, serr)
+				// M26 R3d-2b: the store's own refusal, classified at its call site (a lost claim latched and wins).
+				switch {
+				case errors.Is(serr, ErrCorruptData):
+					return tagQueue(fence, queueEndCorrupt, readyFallback, serr)
+				case errors.Is(serr, ErrValidation) && migrated:
+					return tagQueue(fence, queueEndRejected, readyPoison, serr) // the hook's output
+				case errors.Is(serr, ErrValidation):
+					return tagQueue(fence, queueEndCorrupt, readyFallback, serr) // a loaded value no store keeps
+				}
+				return tagQueue(fence, queueEndTransient, readyRetry, serr) // busy, I/O, a concurrent journal write
 			}
 		}
 	}
@@ -765,6 +865,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		if err := binder.verifyOwnershipBound(w.WorkflowID, fence); err != nil {
 			return err
 		}
+	}
+	if qr := queueRunOf(fence); qr != nil {
+		return w.enterQueuedLocked(ctx, qr, data, binder, fence, isBound, save, resumable)
 	}
 	if data.IsRollingBack() {
 		return w.finishRollback(data, nil, save)

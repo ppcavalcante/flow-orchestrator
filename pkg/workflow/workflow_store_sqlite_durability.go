@@ -218,7 +218,7 @@ func (s *SQLiteStore) prepareDrive(id string, f driveFence) error {
 	}
 	if f.bound {
 		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
-			return err
+			return f.latchOnFail(err)
 		}
 	}
 	// Every drive start passes a barrier: whether another handle wrote the journal since this handle's last baseline
@@ -257,7 +257,7 @@ func (s *SQLiteStore) barrierBeforeCommitLocked(ctx context.Context, id string, 
 		// A superseded drive learns it here, not after paying a barrier that may fail and hide the takeover (a
 		// rollback would then compensate one more level for a workflow it no longer owns).
 		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
-			return err
+			return f.latchOnFail(err)
 		}
 	}
 	s.barrierOwed = true

@@ -218,7 +218,7 @@ func (s *SQLiteStore) heldTokenLocked(workflowID string) FencingToken {
 // SEED-THE-BREAK anchor: the `held < current` predicate is THE guard. Removing it lets a stale
 // zombie write land → the store-level bite reddens (guard-must-bite; the ph74 hard bar).
 func (s *SQLiteStore) checkFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence) error {
-	return s.checkFencing(ctx, tx, workflowID, f, false)
+	return s.checkFencing(ctx, tx, workflowID, f, nil)
 }
 
 // anchorRev is the journal revision a queued ready run's journal write starts from (managed=false: not such a write).
@@ -233,8 +233,8 @@ type anchorRev struct {
 //
 // An existing journal of a managed run must carry a positive revision: one that was lost would otherwise be recreated
 // by this write at a value an earlier rollback proof already names. Only a run with no journal yet starts from zero.
-func (s *SQLiteStore) checkJournalFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence) (anchorRev, error) {
-	if err := s.checkFencing(ctx, tx, workflowID, f, true); err != nil {
+func (s *SQLiteStore) checkJournalFencingLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, d *WorkflowData) (anchorRev, error) {
+	if err := s.checkFencing(ctx, tx, workflowID, f, d); err != nil {
 		return anchorRev{}, err
 	}
 	if f.queue == nil {
@@ -273,8 +273,8 @@ func checkAnchorRevLocked(ctx context.Context, tx *sql.Tx, workflowID string, ar
 	return nil
 }
 
-// checkFencing is checkFencingLocked; journal says the write is a journal write (see checkQueueAuthorityLocked).
-func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, journal bool) error {
+// checkFencing is checkFencingLocked; d is the snapshot of a journal write, nil otherwise (see checkQueueAuthorityLocked).
+func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, d *WorkflowData) error {
 	// M26 R3d-2a: a queued ready run's journal is written only by its queue drive, under its exact claim — checked here,
 	// in the write's own transaction, on every handle (a single-process handle included).
 	managed, err := isReadyManaged(ctx, tx, workflowID)
@@ -282,7 +282,7 @@ func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID s
 		return err
 	}
 	if managed || f.queue != nil {
-		return s.checkQueueAuthorityLocked(ctx, tx, workflowID, f, managed, journal)
+		return s.checkQueueAuthorityLocked(ctx, tx, workflowID, f, managed, d)
 	}
 	if !s.dur.mp {
 		return nil // single-process: no fencing.
@@ -585,7 +585,7 @@ func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) erro
 	defer s.mu.Unlock()
 	if f.bound {
 		if err := checkCondsLocked(context.Background(), s.db, f.conds); err != nil {
-			return err
+			return f.latchOnFail(err)
 		}
 		if f.queue == nil {
 			return nil
@@ -593,13 +593,16 @@ func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) erro
 		// M26 R3d-2a: a queue drive of a ready run may act only while its claim is the run's current OPEN claim — a
 		// claim its drive already settled (its receipt closed, its lease perhaps still held) authorizes nothing.
 		managed, err := isReadyManaged(context.Background(), s.db, workflowID)
+		if err == nil && !managed {
+			err = fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
+		}
+		if err == nil {
+			err = checkExactClaimLocked(context.Background(), s.db, workflowID, f.queue.claim)
+		}
 		if err != nil {
-			return err
+			f.queue.lost.Store(true) // R3d-2b: unverifiable ownership latches the loss
 		}
-		if !managed {
-			return fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
-		}
-		return checkExactClaimLocked(context.Background(), s.db, workflowID, f.queue.claim)
+		return err
 	}
 	held := s.heldTokenLocked(workflowID)
 	if held == 0 {

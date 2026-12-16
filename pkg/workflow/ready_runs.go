@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 )
 
 // M26 R3d-2a: storage and guards for ready-mode runs driven by the work queue.
@@ -150,10 +152,29 @@ func (s *SQLiteStore) refuseReadyManagedNow(op, workflowID string) error {
 // write the run's journal; every write re-checks it in its own transaction (checkQueueAuthorityLocked).
 type queueAuthority struct {
 	claim claimRef
-	// facts, when set, returns the sticky facts this drive has committed so far; each journal write records them in
-	// the same transaction (R3d-2b).
-	facts func() (compensable, halted bool)
+	// factsOf, when set, derives the sticky facts from the snapshot a journal write is writing; that write records
+	// them in its own transaction (R3d-2b). It runs under the store lock and must not take mu.
+	factsOf func(*WorkflowData) (compensable, halted bool)
+
+	// lost latches the loss of the claim, or the inability to verify it (R3d-2b): once set, nothing is admitted and no
+	// authorized write is made. It never clears.
+	lost atomic.Bool
+	// lastRev is the journal revision the latest committed journal write of this authority produced (set only after
+	// its COMMIT). A caller proving a final save clears it first and reads it after that save.
+	lastRev atomic.Int64
+
+	// mu serializes settlement with renewal (the 2c heartbeat); closed is set when the drive's settlement is final.
+	// Lock order: mu before the store's lock.
+	mu     sync.Mutex
+	closed bool
+
+	// run is the queue drive this authority serves (nil for an authority made only to write, as tests do).
+	run *queueRun
 }
+
+// usable reports whether a write under a may still be made: the claim is not known lost and settlement is not final.
+// Only the lost latch is read without mu; closed is read under it by the writers that take mu.
+func (a *queueAuthority) usable() bool { return !a.lost.Load() }
 
 // checkExactClaimLocked refuses (ErrFencedOut) unless c is workflowID's current claim: the latest receipt, still
 // open, under a lease at exactly c's token with an owner, on a claimed row. An expired lease that nobody has taken
@@ -191,9 +212,8 @@ func checkExactClaimLocked(ctx context.Context, q rowQuerier, workflowID string,
 // carries an authority): the drive's own claim must be the current open claim, the inherited conditions must hold, and
 // the lease is renewed under the discriminator in the same transaction.
 //
-// journal says the write is a journal write: only those record the drive's sticky facts (a mailbox acknowledgement
-// renews and is authorized, but publishes nothing).
-func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, managed, journal bool) error {
+// d is the snapshot a journal write is writing (nil otherwise); the facts recorded are derived from it.
+func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, managed bool, d *WorkflowData) error {
 	switch {
 	case !managed:
 		return fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
@@ -201,14 +221,20 @@ func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx,
 		return readyManagedError("journal write", workflowID)
 	case !f.bound || f.token != f.queue.claim.token:
 		return fmt.Errorf("%w: %q: the drive is not bound to its queue claim", ErrValidation, workflowID)
+	case !f.queue.usable():
+		return fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, workflowID)
 	}
 	if n := len(f.conds); n > 0 && f.conds[n-1].id != workflowID {
 		return fmt.Errorf("%w: a write of %q under the fence of the drive of %q", ErrValidation, workflowID, f.conds[n-1].id)
 	}
+	// R3d-2b: a write that cannot confirm the claim latches its loss — a drive learns it from its own write, never
+	// from an error an action returned.
 	if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
+		f.queue.lost.Store(true)
 		return err
 	}
 	if err := checkExactClaimLocked(ctx, tx, workflowID, f.queue.claim); err != nil {
+		f.queue.lost.Store(true)
 		return err
 	}
 	if err := execOneRow(ctx, tx, "ready lease renewal", `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
@@ -216,11 +242,18 @@ func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx,
 		s.leaseExpiryNanos(), workflowID, int64(f.token)); err != nil {
 		return err
 	}
-	if journal && f.queue.facts != nil {
-		compensable, halted := f.queue.facts()
+	if d != nil && f.queue.factsOf != nil {
+		compensable, halted := f.queue.factsOf(d)
 		return markReadyFacts(ctx, tx, workflowID, compensable, halted)
 	}
 	return nil
+}
+
+// noteQueueRev records, after a journal write's COMMIT, the revision it produced on the drive's authority.
+func noteQueueRev(f driveFence, ar anchorRev) {
+	if ar.managed && f.queue != nil {
+		f.queue.lastRev.Store(ar.pre + 1)
+	}
 }
 
 // markReadyFacts records a run's sticky facts in the transaction of the journal write that committed them. Exactly
@@ -288,6 +321,31 @@ type readyFacts struct {
 	journalRev      int64
 	cancelRequested bool
 	attempts        int
+}
+
+// checkReadyConsistent refuses facts no drive can have committed (ErrCorruptData). It needs no graph, so settlement,
+// the queue drive's entry and its redirect share it (R3d-2b); the graph-aware checks run at load (checkReadyJournal).
+func checkReadyConsistent(f readyFacts) error {
+	var why string
+	switch {
+	case f.rollingBack && f.trigger != TriggerFailure && f.trigger != TriggerCanceled:
+		why = "rollback with no ready trigger"
+	case !f.rollingBack && f.trigger != TriggerNone:
+		why = "a trigger without a rollback"
+	case f.rollingBack && f.trigger == TriggerFailure && !f.halted:
+		why = "a failure rollback without a committed halt"
+	case f.rollingBack && f.trigger == TriggerCanceled && f.halted:
+		why = "a cancellation rollback after a committed halt"
+	case f.rollingBack && f.trigger == TriggerCanceled && !f.cancelRequested:
+		why = "a cancellation rollback without a committed cancellation request"
+	case f.halted && f.compensable && !f.rollingBack:
+		why = "a halted run with compensable work and no rollback"
+	case (f.rollingBack || f.halted || f.compensable) && !f.hasJournal:
+		why = "run facts with no journal"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%w: ready settlement: %s", ErrCorruptData, why)
 }
 
 // readReadyFacts reads the facts of a managed run (ok=false: not managed).
@@ -362,6 +420,9 @@ type readySettle struct {
 	outcome     readyOutcome
 	proof       *rollbackProof
 	maxAttempts int
+	// probe asks only whether the claim was superseded (R3d-2b): a superseded claim's own receipt gets at most its
+	// executed mark; a current claim gets errClaimStillCurrent and nothing is written.
+	probe bool
 }
 
 var (
@@ -381,21 +442,8 @@ func decideReady(f readyFacts, o readyOutcome, proven bool, maxAttempts int) (Di
 	corrupt := func(why string) (Disposition, error) {
 		return DispositionUnknown, fmt.Errorf("%w: ready settlement: %s", ErrCorruptData, why)
 	}
-	switch {
-	case f.rollingBack && f.trigger != TriggerFailure && f.trigger != TriggerCanceled:
-		return corrupt("rollback with no ready trigger")
-	case !f.rollingBack && f.trigger != TriggerNone:
-		return corrupt("a trigger without a rollback")
-	case f.rollingBack && f.trigger == TriggerFailure && !f.halted:
-		return corrupt("a failure rollback without a committed halt")
-	case f.rollingBack && f.trigger == TriggerCanceled && f.halted:
-		return corrupt("a cancellation rollback after a committed halt")
-	case f.rollingBack && f.trigger == TriggerCanceled && !f.cancelRequested:
-		return corrupt("a cancellation rollback without a committed cancellation request")
-	case f.halted && f.compensable && !f.rollingBack:
-		return corrupt("a halted run with compensable work and no rollback")
-	case (f.rollingBack || f.halted || f.compensable) && !f.hasJournal:
-		return corrupt("run facts with no journal")
+	if err := checkReadyConsistent(f); err != nil {
+		return DispositionUnknown, err
 	}
 	if o == readyFallback {
 		return DispositionLeftClaimed, nil

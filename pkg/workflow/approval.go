@@ -90,7 +90,7 @@ func (a *approvalAction) Execute(ctx context.Context, data *WorkflowData) error 
 	}
 	sigs, err := ss.TakeSignals(data.GetWorkflowID())
 	if err != nil {
-		return storeFault(err) // M26 R3: a mailbox read fault is the store's, not the action's
+		return storeFaultIn(ctx, err) // M26 R3: a mailbox read fault is the store's, not the action's
 	}
 	// AUD-025: the correlation nonce this park expects. A delivered decision must
 	// carry it or it is not this park's decision. Computed once (stable for the drive).
