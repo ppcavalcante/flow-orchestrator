@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // M26 R3d-2b: the queue drive of a queued ready run — entry, validation, admission, the drive's tagged result and its
-// settlement. Unreachable from dispatch until R3d-2c (readyDispatchCapability is still readyCapNone).
+// settlement. Dispatch reaches it since R3d-2c (readyDispatchCapability is readyCapQueue): driveQueuedWith adds the
+// seed, the start renewal, the heartbeat and the cancel watcher.
 //
 // The rules (design .planning/M26-R3D2-DESIGN.md, drafts 2 and 3):
 //   - A drive enters in one of two validated modes. Forward runs the graph with resumable stop semantics (a host
@@ -28,6 +30,11 @@ var (
 	errRollbackUnproven = errors.New("rollback not proven")
 	// errClaimStillCurrent: a supersession probe found the claim still current; nothing was written.
 	errClaimStillCurrent = errors.New("the claim is still current")
+	// errQueueCancelObserved: the cancel watcher saw a requested cancellation and interrupted the forward drive; the
+	// settlement (not the watcher) decides it (R3d-2c).
+	errQueueCancelObserved = errors.New("queue drive: cancellation observed")
+	// errQueueLeaseLost: the drive's heartbeat could not renew its claim's lease; the loss is latched.
+	errQueueLeaseLost = errors.New("queue drive: lease renewal failed")
 )
 
 // queueEnd is how a queue drive ended, as the engine saw it.
@@ -200,7 +207,7 @@ func (s *SQLiteStore) readQueuedFacts(workflowID string, a *queueAuthority) (rea
 	return f, nil
 }
 
-// renewQueued renews the lease of a queue drive's claim (the 2c heartbeat's write; a synthetic renew in 2b). It is
+// renewQueued renews the lease of a queue drive's claim (the drive's start renewal and its heartbeat). It is
 // refused once the authority is closed or its claim lost; a renewal that cannot verify the claim latches the loss
 // before it releases the authority.
 func (s *SQLiteStore) renewQueued(a *queueAuthority, f driveFence) error {
@@ -247,6 +254,18 @@ type queueDriveResult struct {
 // driveQueued drives the managed run w.WorkflowID under c — its exact open claim on s — and settles it
 // (M26 R3d-2b). maxAttempts is the run's attempt budget (≥1).
 func (w *Workflow) driveQueued(ctx context.Context, s *SQLiteStore, c claimRef, maxAttempts int) (queueDriveResult, error) {
+	return w.driveQueuedWith(ctx, s, c, maxAttempts, nil)
+}
+
+// driveQueuedWith is driveQueued with the run's queued input (R3d-2c): a run with no journal that is not
+// cancellation-only is seeded with it under the queue fence before its first drive.
+//
+// The drive owns its lease for its whole life (R3d-2c): it verifies and renews the claim at once (a slow build may
+// have used most of the lease), then a heartbeat renews it under the authority until the final settlement; a renewal
+// that fails latches the loss and interrupts the forward drive. A watcher interrupts the forward drive when a
+// cancellation is requested — prompt diversion only: the settlement, run with the host's ctx, decides it (a live
+// drive can launch nodes until it sees the interruption). Both stop, and are joined, once the authority is closed.
+func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimRef, maxAttempts int, input []byte) (queueDriveResult, error) {
 	switch {
 	case maxAttempts < 1:
 		return queueDriveResult{}, fmt.Errorf("%w: a queue drive needs an attempt budget of at least 1", ErrValidation)
@@ -267,11 +286,41 @@ func (w *Workflow) driveQueued(ctx context.Context, s *SQLiteStore, c claimRef, 
 	f.queue = a
 	run := &queueRun{s: s, id: id, a: a, fence: f}
 	a.run = run
-	defer func() { // every exit is final: closed, whatever happened
+	runCtx, interrupt := context.WithCancelCause(ctx) // the forward drive's context only
+	stop := make(chan struct{})
+	var helpers sync.WaitGroup
+	defer func() { // every exit is final: closed (under the authority's mutex), then the helpers stopped and joined
 		a.mu.Lock()
 		a.closed = true
 		a.mu.Unlock()
+		close(stop)
+		helpers.Wait()
+		interrupt(nil)
 	}()
+	if err := s.renewQueued(a, f); err != nil {
+		if !a.usable() {
+			return w.probeQueued(run, err)
+		}
+		return queueDriveResult{Err: err}, err
+	}
+	hbEvery, pollEvery := leaseHeartbeatIntervalForTest, cancelPollIntervalForTest // read on this goroutine
+	if hbEvery <= 0 {
+		hbEvery = s.leaseTTL / 3
+	}
+	if hbEvery > 0 { // a lease too short to divide has no heartbeat; every fenced write still renews it
+		helpers.Add(1)
+		go func() {
+			defer helpers.Done()
+			queueHeartbeat(s, a, f, stop, hbEvery, interrupt)
+		}()
+	}
+	if pollEvery > 0 {
+		helpers.Add(1)
+		go func() {
+			defer helpers.Done()
+			queueCancelWatcher(s, id, stop, pollEvery, interrupt)
+		}()
+	}
 
 	facts, err := s.readQueuedFacts(id, a)
 	if err != nil {
@@ -289,14 +338,100 @@ func (w *Workflow) driveQueued(ctx context.Context, s *SQLiteStore, c claimRef, 
 	case run.cancelOnly && !facts.hasJournal:
 		// Nothing ran and nothing is owed: settle the cancellation without a drive (and without an identity write).
 		run.tag(queueEndOutcome, readyCancelled, nil)
+	case !facts.hasJournal && len(input) > 0 && !w.seedQueued(run, input):
+		// the seed failed; its result is tagged
 	default:
-		w.runQueuedDrive(ctx, run)
+		w.runQueuedDrive(runCtx, run)
 	}
 	return w.settleQueued(ctx, run, maxAttempts)
 }
 
+// queueHeartbeat renews a queue drive's lease every interval until stop closes. A renewal that fails while the
+// authority is open has latched the loss (renewQueued): it interrupts the forward drive and ends.
+func queueHeartbeat(s *SQLiteStore, a *queueAuthority, f driveFence, stop <-chan struct{}, every time.Duration,
+	interrupt context.CancelCauseFunc) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if err := s.renewQueued(a, f); err != nil {
+			a.mu.Lock()
+			closed := a.closed
+			a.mu.Unlock()
+			if !closed {
+				interrupt(fmt.Errorf("%w: %w", errQueueLeaseLost, err))
+			}
+			return
+		}
+	}
+}
+
+// queueCancelWatcher interrupts the forward drive once a cancellation is requested. A failed read never grants one.
+func queueCancelWatcher(s *SQLiteStore, id string, stop <-chan struct{}, every time.Duration, interrupt context.CancelCauseFunc) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if cancelled, err := s.isCancelRequested(context.Background(), id); err == nil && cancelled {
+			interrupt(errQueueCancelObserved)
+			return
+		}
+	}
+}
+
+// seedQueued writes the run's queued input as its first, data-only journal under the queue fence (R3d-2c). It runs
+// only after the entry facts showed no journal and no cancellation-only entry, and after the preflight; the drive's
+// locked re-read and revision-checked load follow it, so a cancellation during the seed is still honoured. Reserved
+// engine keys are refused: input data must not pose as engine state (a definition identity). Reports whether the
+// seed landed; otherwise the result is tagged — a lost claim, corrupt state (no settlement), invalid input (poison)
+// or a trusted store fault (a budgeted retry).
+func (w *Workflow) seedQueued(run *queueRun, input []byte) bool {
+	kv, err := decodeInputObject(input)
+	if err == nil && kv == nil {
+		err = fmt.Errorf("%w: input is JSON null, not an object", ErrValidation)
+	}
+	if err != nil {
+		run.tag(queueEndRejected, readyPoison, err)
+		return false
+	}
+	d := NewWorkflowData(run.id)
+	for k, v := range kv {
+		if isReservedKey(k) {
+			run.tag(queueEndRejected, readyPoison, fmt.Errorf("%w: input key %q is reserved for the engine", ErrValidation, k))
+			return false
+		}
+		d.Set(k, v)
+	}
+	err = run.s.saveBound(d, run.fence)
+	switch {
+	case err == nil:
+		return true
+	case !run.a.usable():
+		run.forceLost(err)
+	case errors.Is(err, ErrCorruptData):
+		run.tag(queueEndCorrupt, readyFallback, err)
+	case errors.Is(err, ErrValidation):
+		run.tag(queueEndRejected, readyPoison, err)
+	default:
+		run.tag(queueEndTransient, readyRetry, err)
+	}
+	return false
+}
+
 // runQueuedDrive runs one drive of the run in its mode, through the ordinary drive path with the queue fence offered.
 func (w *Workflow) runQueuedDrive(ctx context.Context, run *queueRun) {
+	if perr := w.preflightReady(); perr != nil {
+		run.tag(queueEndRejected, readyPoison, perr) // before any lock or claim: the definition cannot run here
+		return
+	}
 	err := w.ExecuteResumable(offerDriveFence(ctx, w, run.fence))
 	// The loss is learned only from the engine's own checks (the latch), never from an error an action returned; it
 	// overrides any tag — a drive that cannot vouch for its claim settles nothing.
@@ -342,7 +477,8 @@ func (w *Workflow) probeQueued(run *queueRun, diag error) (queueDriveResult, err
 }
 
 // settleQueued settles the drive's tagged result under the claim (I3/I4): a redirect to cancellation runs one
-// cancellation pass and settles that; a blocked settlement settles a fallback; anything else unsettled is Unknown.
+// cancellation pass and settles that; anything else unsettled is Unknown. (A run that owes work its outcome cannot
+// discharge is held by the store in the settlement's own transaction — R3d-2c — and reported as LeftClaimed.)
 func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts int) (queueDriveResult, error) {
 	redirected := false
 	for {
@@ -355,6 +491,11 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 		case queueEndNone:
 			outcome = readyFallback
 		}
+		if run.cancelOnly && outcome == readyPoison {
+			// A cancellation pass whose definition was rejected cannot validate the cancellation: the definition is
+			// unavailable to it, which the table decides from the durable facts (R3d-2c).
+			outcome = readyUnavailable
+		}
 		d, err := w.settleUnder(run, readySettle{outcome: outcome, proof: proof, maxAttempts: maxAttempts})
 		switch {
 		case err == nil:
@@ -362,11 +503,6 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 		case errors.Is(err, ErrFencedOut):
 			run.a.lost.Store(true)
 			return w.probeQueued(run, orErr(diag, err))
-		case errors.Is(err, errSettleBlocked):
-			if outcome == readyFallback {
-				return queueDriveResult{Executed: run.executed.Load(), Err: diag}, err
-			}
-			run.retag(readyFallback, diag)
 		case errors.Is(err, errSettleRedirectCancel):
 			if redirected {
 				run.retag(readyFallback, diag) // a second redirect: keep the claim, recoverable
@@ -382,8 +518,8 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 	}
 }
 
-// settleUnder settles under the authority's mutex: a lost claim is rechecked first; a redirect or a blocked result
-// leaves the authority open (the cancellation still needs renewals).
+// settleUnder settles under the authority's mutex: a lost claim is rechecked first; a redirect leaves the authority
+// open (the cancellation still needs renewals).
 // Every other result is final, so the authority is closed before the mutex is released: a heartbeat waiting on it
 // cannot renew after a settlement attempt (one that failed to commit included).
 func (w *Workflow) settleUnder(run *queueRun, rs readySettle) (Disposition, error) {
@@ -394,8 +530,7 @@ func (w *Workflow) settleUnder(run *queueRun, rs readySettle) (Disposition, erro
 		return DispositionUnknown, errLostClaim(run)
 	}
 	d, err := run.s.settleReadyClaim(run.id, run.a.claim, rs, run.executed.Load())
-	staysOpen := errors.Is(err, errSettleRedirectCancel) || (errors.Is(err, errSettleBlocked) && rs.outcome != readyFallback)
-	if !staysOpen {
+	if !errors.Is(err, errSettleRedirectCancel) { // a redirect keeps it open: the cancellation still needs renewals
 		run.a.closed = true
 	}
 	return d, err

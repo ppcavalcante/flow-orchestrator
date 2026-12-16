@@ -223,8 +223,9 @@ func TestReadyMode_BareExecutionFailsClosed(t *testing.T) {
 	assert.Zero(t, ran)
 }
 
-// dispatch refuses a ready graph from its factory before seeding or driving it.
-func TestReadyMode_DispatchRefusesAReadyGraph(t *testing.T) {
+// dispatch runs a ready graph from its factory as a queued ready run (M26 R3d-2c): bound on its first dispatch, its
+// input seeded under the queue fence, settled through the ready table.
+func TestReadyMode_DispatchRunsAReadyGraph(t *testing.T) {
 	s := openSharedLeaseStores(t, 1, NewFakeClock(time.Unix(1000, 0)))[0]
 	reg := NewRegistry()
 	ran := 0
@@ -236,16 +237,21 @@ func TestReadyMode_DispatchRefusesAReadyGraph(t *testing.T) {
 	_, err := s.Enqueue("rw", "job", []byte(`{"k":1}`))
 	require.NoError(t, err)
 	res, err := dispatch(context.Background(), s, reg, "A", "", "", 3)
-	require.ErrorIs(t, err, errReadyExecutionUnavailable)
-	assert.Equal(t, DispositionLeftClaimed, res.Disposition)
-	assert.False(t, res.Executed)
+	require.NoError(t, err)
+	assert.Equal(t, DispositionDone, res.Disposition)
+	assert.True(t, res.Executed)
 	stored, err := s.DispatchOutcome(context.Background(), res.WorkflowID, res.ClaimSequence)
 	require.NoError(t, err)
-	assert.Equal(t, DispositionLeftClaimed, stored.Disposition)
-	assert.False(t, stored.Executed, "the stored receipt records that nothing executed")
-	assert.Zero(t, ran)
-	_, err = s.Load("rw")
-	require.ErrorIs(t, err, ErrNotFound, "no seed written")
+	assert.Equal(t, DispositionDone, stored.Disposition)
+	assert.True(t, stored.Executed)
+	assert.Equal(t, 1, ran)
+	d, err := s.Load("rw")
+	require.NoError(t, err)
+	v, _ := d.Get("k")
+	assert.EqualValues(t, 1, v, "the input was seeded")
+	managed, err := isReadyManaged(context.Background(), s.db, "rw")
+	require.NoError(t, err)
+	assert.True(t, managed)
 }
 
 // A reclaimed child with an unfinished rollback, met by a worker whose registry now builds a ready graph, stays

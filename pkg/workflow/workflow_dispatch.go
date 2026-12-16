@@ -286,6 +286,11 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	}
 	res := DispatchResult{WorkflowID: item.WorkflowID, Type: item.Type, Claimed: true, ClaimSequence: item.claimSeq}
 	claim := claimRef{token: item.Token, seq: item.claimSeq} // every settlement is THIS claim's, never the handle's latest
+	// M26 R3d-2c: a queued ready run is its queue drive's from here on — never the level ladder below (its
+	// cancellation, construction failures and every settlement are decided by the ready table).
+	if item.managed {
+		return dispatchReady(ctx, store, reg, res, item, claim, maxAttempts)
+	}
 
 	// POST-RECLAIM CANCEL RE-READ (M18 ph87, BLOCKER-2 defense-in-depth): ClaimNext's in-txn cancel-gate
 	// terminalizes a LAPSED cancel-set row before offering it, but a cancel can land on a FRESH-pending
@@ -330,12 +335,15 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// M26 R8: a queued child pinned to a definition version runs only on that version, checked before any of its
 	// actions. A worker whose registry builds another version fails the child loudly (its parent then renders
 	// the failure) rather than run a definition its parent did not expect.
-	// M26 R3: this build has no ready executor. Refuse before any seed or drive, and leave the item claimed (no
-	// terminal write, no parent wake): a worker that can run it reclaims it when the lease lapses, with its journal
-	// (an unfinished rollback included) intact.
-	if err := refuseReadyExecution(dag); err != nil {
-		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
-		return settled(res, d, serr, err, nil)
+	// M26 R3d-2c: a ready graph runs as a queued ready run, bound to the queue under this claim on its first dispatch.
+	// A queued child stays closed until R3d-2d: refused before any bind, seed or drive, and left claimed (no terminal
+	// write, no parent wake) for a worker that can run it, with its journal intact.
+	if dag.mode == DurableReadyNodes {
+		if item.ParentID != "" {
+			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
+			return settled(res, d, serr, refuseReadyExecution(dag), nil)
+		}
+		return dispatchFirstReady(ctx, store, reg, res, item, claim, maxAttempts, dag)
 	}
 	if item.childVersion != "" && dag.DefinitionVersion() != item.childVersion {
 		return failClaimedItem(store, res, claim, item, &ChildVersionMismatchError{ChildID: item.WorkflowID, Type: item.Type,
@@ -586,6 +594,10 @@ func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAt
 		d, err := store.settleClaim(workflowID, claim, DispositionLeftClaimed, 0, true)
 		return d, err, nil
 	}
+	abortSuperseded := func() (Disposition, error, error) { // counted here, once (never again by a probe)
+		d, _, err := store.settleClaimProbed(workflowID, claim, DispositionLeftClaimed, 0, true)
+		return d, err, nil
+	}
 	deadLetter := func() (Disposition, error, error) {
 		d, err := settleAndRelease(store, workflowID, claim, DispositionFailed, 0, true)
 		if err == nil && d == DispositionFailed {
@@ -604,7 +616,7 @@ func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAt
 	// suspenders: even a mis-routed terminal write can't clobber a higher-token owner's row.)
 	if isSupersededError(execErr) {
 		store.metrics.incSupersededAborts() // OBS-MET-02 (nil-safe: no-op when metrics unset)
-		return leaveClaimed()               // lost the workflow to a re-claim → abort, leave the queue row to the live owner.
+		return abortSuperseded()            // lost the workflow to a re-claim → abort, leave the queue row to the live owner.
 	}
 	// GRACEFUL SHUTDOWN / DEADLINE is NOT a failure (review ph82-AF1, HIGH — data loss on the normal drain
 	// path). Pool.Run's drain cancels the ctx handed to the in-flight runNext → when the PARENT ctx is
@@ -735,14 +747,24 @@ func isRetryableInfra(err error) bool {
 // fallback), and JSON null → the string "null". A caller passing structured input should expect the
 // node to Get a JSON string / a float64, not a map/slice/int — flatten to scalars or decode the string.
 func seedInput(data *WorkflowData, input []byte) error {
-	var kv map[string]interface{}
-	if err := json.Unmarshal(input, &kv); err != nil {
-		return fmt.Errorf("%w: input is not a JSON object: %w", ErrValidation, err)
+	kv, err := decodeInputObject(input)
+	if err != nil {
+		return err
 	}
 	for k, v := range kv {
 		data.Set(k, v)
 	}
 	return nil
+}
+
+// decodeInputObject decodes queued input as a JSON object. A top-level JSON null decodes to a nil map without error
+// (the level path's long-standing behaviour: empty input); the ready seed refuses it (seedQueued).
+func decodeInputObject(input []byte) (map[string]interface{}, error) {
+	var kv map[string]interface{}
+	if err := json.Unmarshal(input, &kv); err != nil {
+		return nil, fmt.Errorf("%w: input is not a JSON object: %w", ErrValidation, err)
+	}
+	return kv, nil
 }
 
 // leaseHeartbeatIntervalForTest overrides the lease heartbeat period (0 = leaseTTL/3). Tests only. Read only by
@@ -789,4 +811,99 @@ func leaseHeartbeat(cancel context.CancelFunc, done <-chan struct{}, store *SQLi
 func (s *SQLiteStore) mustFinishRollback(ctx context.Context, workflowID string) bool {
 	rb, err := rollingBack(ctx, s.db, workflowID)
 	return err != nil || rb
+}
+
+// dispatchFirstReady binds an unmanaged run whose definition is a ready graph to the queue under its claim (its first
+// ready dispatch, M26 R3d-2c), then drives it. A run that already has journal progress is not adopted: it is left
+// claimed (ErrValidation), recoverable by a worker running its old definition — an unfinished level rollback
+// included. A claim lost meanwhile learns only whether it was superseded (a successor may have bound the run since);
+// a bind whose outcome is unknown seeds and drives nothing and reports the settlement as unknown.
+func dispatchFirstReady(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
+	claim claimRef, maxAttempts int, dag *DAG) (DispatchResult, error) {
+	err := store.bindReadyForDispatch(item.WorkflowID, claim)
+	switch {
+	case err == nil:
+		return driveReadyDispatch(ctx, store, reg, res, item, claim, maxAttempts, dag)
+	case errors.Is(err, ErrValidation):
+		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false)
+		return settled(res, d, serr, fmt.Errorf("run %q cannot become a queued ready run: %w", item.WorkflowID, err), nil)
+	case errors.Is(err, ErrFencedOut):
+		d, perr := store.settleReadyClaim(item.WorkflowID, claim, readySettle{probe: true}, false)
+		if errors.Is(perr, errClaimStillCurrent) {
+			perr = fmt.Errorf("%w: %q: the bind could not confirm its claim", errQueueUnsettled, item.WorkflowID)
+		}
+		if perr == nil {
+			readyDispatchMetrics(store, d)
+		}
+		return settled(res, d, perr, fmt.Errorf("bind %q: %w", item.WorkflowID, err), nil)
+	default:
+		return settled(res, DispositionUnknown, fmt.Errorf("%w: bind %q: %w", errQueueUnsettled, item.WorkflowID, err), nil, nil)
+	}
+}
+
+// dispatchReady dispatches a claimed queued ready run (M26 R3d-2c): it builds the run's definition and drives it. A
+// definition that cannot be built — an unregistered type, a failed factory, a nil graph, a graph that is not a ready
+// graph — runs nothing: the ready table decides from the durable facts (readyUnavailable).
+func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
+	claim claimRef, maxAttempts int) (DispatchResult, error) {
+	entry, ok := reg.lookup(item.Type)
+	if !ok {
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("%w: claimed type %q is not registered", ErrValidation, item.Type))
+	}
+	dag, ferr := entry.build(item.Input)
+	switch {
+	case ferr != nil:
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("%w: factory for type %q failed: %w", ErrValidation, item.Type, ferr))
+	case dag == nil:
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("%w: factory for type %q returned a nil DAG", ErrValidation, item.Type))
+	case dag.mode != DurableReadyNodes || !dag.built:
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("%w: factory for type %q did not build a DurableReadyNodes graph for queued ready run %q",
+				ErrValidation, item.Type, item.WorkflowID))
+	}
+	return driveReadyDispatch(ctx, store, reg, res, item, claim, maxAttempts, dag)
+}
+
+// settleReadyUnavailable settles a queued ready run that has no runnable definition, without running anything.
+func settleReadyUnavailable(store *SQLiteStore, res DispatchResult, item WorkItem, claim claimRef, maxAttempts int,
+	cause error) (DispatchResult, error) {
+	d, err := store.settleReadyClaim(item.WorkflowID, claim, readySettle{outcome: readyUnavailable, maxAttempts: maxAttempts}, false)
+	if errors.Is(err, ErrFencedOut) {
+		d, err = store.settleReadyClaim(item.WorkflowID, claim, readySettle{probe: true}, false)
+		if errors.Is(err, errClaimStillCurrent) {
+			err = fmt.Errorf("%w: %q: the claim could not be confirmed", errQueueUnsettled, item.WorkflowID)
+		}
+	}
+	readyDispatchMetrics(store, d)
+	return settled(res, d, err, cause, nil)
+}
+
+// driveReadyDispatch drives a bound queued ready run under its claim with the dispatch context (registry, nesting
+// depth, the run's scheduled slot) and maps the drive's settlement onto the dispatch result.
+func driveReadyDispatch(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
+	claim claimRef, maxAttempts int, dag *DAG) (DispatchResult, error) {
+	w := &Workflow{dag: dag, WorkflowID: item.WorkflowID, Store: store, registry: reg}
+	dctx := withDepthSeed(ctx, item.Depth)
+	if item.slot != nil {
+		dctx = offerScheduledSlot(dctx, w, item.slot)
+	}
+	qres, serr := w.driveQueuedWith(dctx, store, claim, maxAttempts, item.Input)
+	res.Executed = qres.Executed
+	readyDispatchMetrics(store, qres.Disposition)
+	return settled(res, qres.Disposition, serr, qres.Err, nil)
+}
+
+// readyDispatchMetrics counts a ready settlement like the level ladder counts its own (nil-safe).
+func readyDispatchMetrics(store *SQLiteStore, d Disposition) {
+	switch d {
+	case DispositionRequeued:
+		store.metrics.incRetriesAttempted()
+	case DispositionFailed:
+		store.metrics.incDeadLetters()
+	case DispositionSuperseded:
+		store.metrics.incSupersededAborts()
+	}
 }

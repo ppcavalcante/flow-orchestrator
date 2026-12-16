@@ -48,6 +48,9 @@ type WorkItem struct {
 	// slot (M26 R2) is the Created decision of the schedule slot that enqueued this run (nil for a run no schedule
 	// fired), resolved inside the claim transaction; RunNext hands it to the drive (ScheduledSlot).
 	slot *SlotDecision
+	// managed (M26 R3d-2c) is set when the claimed row was a queued ready run at the claim: dispatch routes it to the
+	// queue drive, never the level ladder.
+	managed bool
 }
 
 // Enqueue durably submits workflowID for dispatch as a `pending` work_queue row of the given type.
@@ -661,7 +664,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			s.metrics.incReclaimAfterDeath()
 		}
 		return WorkItem{WorkflowID: wf, Type: typ, Input: input, Token: token, ParentID: parentID.String, ParentSignal: parentSignal.String, Depth: depth,
-			childVersion: childVersionCol.String, claimSeq: claimSeq, slot: slot}, nil
+			childVersion: childVersionCol.String, claimSeq: claimSeq, slot: slot, managed: managed}, nil
 	}
 }
 

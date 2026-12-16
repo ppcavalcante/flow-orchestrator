@@ -37,13 +37,13 @@ const featureReadyQueue = "ready_queue.v1"
 // Ready dispatch capabilities: the work a worker can drive. A managed row records the capability it needs; a claim
 // path passes the capability of its caller, and skips (or, for a specific request, refuses) a row that needs more.
 const (
-	readyCapNone  = 0 // raw public claims, and this binary's dispatch until R3d-2c
+	readyCapNone  = 0 // raw public claims
 	readyCapQueue = 1 // an ordinary or scheduled ready run (R3d-2c)
 	readyCapChild = 2 // a queued ready child (R3d-2d)
 )
 
 // readyDispatchCapability is what this binary's dispatch can drive.
-const readyDispatchCapability = readyCapNone
+const readyDispatchCapability = readyCapQueue
 
 // sqlReadyRunManagedMsg is the RAISE text of every ready-run guard trigger; sqlReadyMarkerMsg is that of the rollback
 // marker guard (a write that would clear or change a managed run's rollback marker — a caller error).
@@ -310,6 +310,27 @@ func bindReadyRunClaimed(ctx context.Context, tx *sql.Tx, workflowID string, c c
 	return nil
 }
 
+// bindReadyForDispatch binds workflowID, claimed under c, as a queued ready run on its first dispatch (R3d-2c), in its
+// own transaction. ErrValidation: the run already has journal progress (nothing adopted) or another capability;
+// ErrFencedOut: c is not the current open claim; any other error leaves the bind's outcome unknown.
+func (s *SQLiteStore) bindReadyForDispatch(workflowID string, c claimRef) error {
+	ctx := context.Background()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return classifyTxErr("ready dispatch bind begin", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	if err := bindReadyRunClaimed(ctx, tx, workflowID, c, readyCapQueue); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return classifyTxErr("ready dispatch bind commit", err)
+	}
+	return nil
+}
+
 // readyFacts is the durable state a managed run's settlement decides from, read in the settlement transaction.
 type readyFacts struct {
 	capability      int
@@ -404,6 +425,9 @@ const (
 	readyHalted                             // a hard halt this drive committed
 	readyCancelled                          // a validated cancellation with nothing to compensate
 	readyRolledBack                         // a finished rollback; needs the drive's proof
+	// readyUnavailable: no runnable definition for this run (its factory failed, built nothing or not a ready graph,
+	// or the definition was rejected during a cancellation pass) — M26 R3d-2c. Decided without running anything.
+	readyUnavailable
 )
 
 // rollbackProof is the evidence that a rollback finished: built only by the drive that confirmed the final save of
@@ -430,7 +454,8 @@ var (
 	// runs the cancellation under the same claim and settles again.
 	errSettleRedirectCancel = errors.New("ready settlement: cancellation requested; run the cancellation first")
 	// errSettleBlocked: the run owes work that this outcome cannot discharge (an unproven rollback, compensable work
-	// that may not be abandoned); nothing was written. The drive leaves its claim open (readyFallback) for recovery.
+	// that may not be abandoned). decideReady returns it; settlement turns it into a HOLD in the same transaction
+	// (R3d-2c): the receipt closes LeftClaimed, the row parks off the running slot and its lease gets a fresh expiry.
 	errSettleBlocked = errors.New("ready settlement: the run owes a rollback or compensation; left for recovery")
 )
 
@@ -447,6 +472,20 @@ func decideReady(f readyFacts, o readyOutcome, proven bool, maxAttempts int) (Di
 	}
 	if o == readyFallback {
 		return DispositionLeftClaimed, nil
+	}
+	if o == readyUnavailable { // R3d-2c: nothing can run; decide from the durable facts alone
+		switch {
+		case f.rollingBack:
+			return DispositionUnknown, errSettleBlocked // a capable definition must prove the rollback
+		case f.halted:
+			return DispositionFailed, nil
+		case f.cancelRequested && !f.hasJournal:
+			return DispositionCancelled, nil
+		case f.cancelRequested, f.compensable:
+			return DispositionUnknown, errSettleBlocked // the cancellation (or the debt) needs a validated definition
+		default:
+			return DispositionFailed, nil
+		}
 	}
 	needsJournal := o == readySucceeded || o == readyParked || o == readyHalted || o == readyRolledBack
 	if needsJournal && !f.hasJournal {

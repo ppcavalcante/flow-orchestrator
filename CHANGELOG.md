@@ -24,7 +24,21 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
-- **The queue drive of a ready run, end to end except dispatch** (M26 R3d-2b, internal). A managed run's drive enters
+- **Queue dispatch runs `DurableReadyNodes` graphs** (M26 R3d-2c). `RunNext`, `RunNextResult`, the pool and the
+  runs scheduled fires enqueue now bind an ordinary or scheduled ready run to the queue under its first eligible
+  claim, seed its input and drive it. A run that already has journal progress is not adopted: it is left claimed,
+  with an error, for a worker running its old definition. Ready input must be a JSON object: a top-level `null` and
+  top-level keys starting with `__` (reserved for the engine) are refused. Once bound, the run requires a compatible
+  ready definition; a missing registration leaves it for a registered worker. If construction fails, a committed halt
+  or rollback keeps precedence, and a pending cancellation can settle without a definition when no journal exists. A
+  cancellation with a journal, an outstanding rollback, or compensable work that prevents abandonment can require a
+  **hold**: the run keeps its business key, frees its running slot, and permits a cap-checked reclaim after its lease
+  expires. Shutdown and an unconfirmed rollback can also leave a run claimed while it keeps a running slot. The drive
+  renews its lease while it runs; cancellation is polled during forward execution and decided at settlement, so a node
+  can launch before the drive observes a request. Queued ready **children** are still refused (left claimed), until
+  R3d-2d. Retries, dead letters and superseded aborts are counted as for level runs — including a claim whose run a
+  successor bound to the queue meanwhile, which now reports `DispositionSuperseded` instead of an unknown settlement.
+- **The queue drive of a ready run** (M26 R3d-2b, internal; dispatch reaches it since R3d-2c). A managed run's drive enters
   in one of two validated modes — forward, or cancellation-only (which never launches a node and confirms its
   cancellation marker before any compensation) — after checking the journal against the run's sticky facts. Every
   attempt of user code, forward or compensation, is admitted under the exact open claim immediately before it runs;
@@ -35,14 +49,14 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   sibling that keeps outliving the deadline makes the run recover repeatedly: once dispatch is enabled, monitor runs
   that are left claimed again and again. The drive's result is tagged where
   the engine produces it and settled through the R3d-2a table, with one redirected cancellation pass at most.
-  Dispatch still refuses ready graphs; R3d-2c turns it on.
+  Dispatch reaches it since R3d-2c (above).
 - **Storage guards for queued ready runs, and `ErrReadyRunManaged`** (M26 R3d-2a). A `DurableReadyNodes` run driven
   by the work queue will be *managed*: its queue row, lease and journal change only through the queue drive holding
   its exact current claim, and its terminal disposition is decided inside the settlement transaction from its durable
   state — a committed hard halt beats a later cancel, a cancel committed before a success or park redirects that
   drive to the cancellation, a rollback in progress settles only with proof that its final save is durable, and work
   with a committed compensable completion is never abandoned (dead-lettered) while it still owes compensation. This
-  release lands the guards only: nothing becomes managed yet (dispatch still refuses ready graphs).
+  step landed the guards only; R3d-2c (above) makes dispatched ready runs managed.
   - Every public writer of a managed run — `MarkDone`, `MarkFailed`, `MarkForRetry`, `CancelPending`, `Claim`,
     `Renew`, `Release`, `AckSignals`, `Delete` (while the run is pending or claimed; a finished run may be deleted),
     `Save`/`SaveCheckpoint`/`SaveDeltaCheckpoint`, and `Execute`/`ExecuteResumable`/`Tick`/`DeliverAndResume` of its
@@ -112,8 +126,8 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   (FlatBuffers group commit, any `Syncer`) is synced before the drive loads. A ready drive needs a `Checkpointer`
   store (and a `SignalStore` when it waits for signals) and, on a multi-process SQLite store, a claim (the
   `*SQLiteStore` itself as `Workflow.Store`, with a claim locker); each is refused with `ErrValidation` before a
-  claim is taken. A bare `DAG.Execute`, dispatch and sub-workflow children still refuse a ready graph (dispatch
-  leaves the item claimed, as below).
+  claim is taken. A bare `DAG.Execute` and sub-workflow children still refuse a ready graph (a queued child is
+  left claimed); queue dispatch runs one since R3d-2c (above).
 - **Ready-node execution mode, construction only — `ExecutionMode` (`LevelExecution`, `DurableReadyNodes`),
   `WorkflowBuilder.WithExecutionMode`, `NodeBuilder.DependsOnSuccess`, `NodeBuilder.WritesKeys`,
   `MergeBuilder.WritesKeys`** (M26 R3b, requested by a downstream consumer). A `DurableReadyNodes` graph declares
@@ -127,7 +141,8 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   identities and their builders are unchanged. At R3b, `DAG.Execute`, `Workflow.Execute`, `Tick` and
   `DeliverAndResume` refused it with `ErrValidation` before touching the store (R3c, above, runs it as a `Workflow`
   drive; a bare `DAG.Execute` still refuses). Dispatch builds the graph only after claiming the item, so it
-  refuses there, before any seed or action, and leaves the item claimed (`DispositionLeftClaimed`, nothing executed,
+  refused there (R3d-2c, above, runs it; a queued child is still refused this way), before any seed or action, and
+  leaves the item claimed (`DispositionLeftClaimed`, nothing executed,
   no terminal write, no parent wake): a worker that can run it reclaims it when the lease lapses, its journal (an
   unfinished rollback included) intact. A ready graph cannot be an inline or parked sub-workflow child, and a
   queued child whose type builds a ready graph is not enqueued (an existing child keeps its verdict). A ready

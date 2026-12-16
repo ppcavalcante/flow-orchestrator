@@ -38,9 +38,21 @@ import (
 // state, and what it writes there — data keys, outputs, waits, any node's status — is discarded; the engine alone
 // records the node as Compensated or CompensationFailed. (LevelExecution keeps its compensations' shared view.)
 //
-// Not yet: a bare DAG.Execute (no durable store), dispatch and sub-workflow children refuse a ready graph with
-// ErrValidation before running anything. Dispatch, which builds the graph after claiming the item, leaves the item
-// claimed for a worker that can run it (DispositionLeftClaimed, nothing executed).
+// Queue dispatch (RunNext, RunNextResult, Pool and the runs scheduled fires enqueue; SQLite) binds an ordinary or
+// scheduled ready run to the queue under its first eligible claim — never a run that already has journal progress,
+// which is left claimed with ErrValidation — and seeds its input, which must be a JSON object (null is refused, and so
+// are top-level keys starting with "__", reserved for the engine). Once bound, the run requires a compatible ready
+// definition. A missing registration leaves it for a registered worker. If construction fails, a committed halt or
+// rollback keeps precedence; a pending cancellation can settle without a definition when no journal exists. A
+// cancellation with a journal, an outstanding rollback, or compensable work that prevents abandonment can require a
+// hold: the run keeps its business key, frees its running slot, and permits a cap-checked reclaim after its lease
+// expires. Shutdown and an unconfirmed rollback can also leave a run claimed while it keeps a running slot. The drive
+// renews its lease while it runs; cancellation is polled during forward execution and decided at settlement, so a
+// node can launch before the drive observes a request.
+//
+// Not yet: a bare DAG.Execute (no durable store) and sub-workflow children refuse a ready graph with ErrValidation
+// before running anything; a queued child is left claimed for a worker that can run it (DispositionLeftClaimed,
+// nothing executed).
 type ExecutionMode uint8
 
 const (
@@ -63,7 +75,7 @@ func (m ExecutionMode) String() string {
 }
 
 // errReadyExecutionUnavailable refuses to run a DurableReadyNodes graph where this build has no ready drive: a bare
-// DAG.Execute (no durable store), dispatch, and sub-workflow children. A Workflow drives it (Execute, Tick,
+// DAG.Execute (no durable store) and sub-workflow children (queued or inline). A Workflow drives it (Execute, Tick,
 // DeliverAndResume).
 var errReadyExecutionUnavailable = fmt.Errorf("%w: a DurableReadyNodes graph runs only as a Workflow drive in this build", ErrValidation)
 

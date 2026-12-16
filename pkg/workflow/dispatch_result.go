@@ -176,14 +176,41 @@ func (s *SQLiteStore) handleClaim(workflowID string) claimRef {
 //
 // A queued ready run is refused here (ErrReadyRunManaged): only settleReadyClaim settles one.
 func (s *SQLiteStore) settleClaim(workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool) (Disposition, error) {
-	return s.settle(workflowID, c, want, maxAttempts, executed, nil)
+	d, probed, err := s.settleClaimProbed(workflowID, c, want, maxAttempts, executed)
+	if probed && err == nil && d == DispositionSuperseded {
+		s.metrics.incSupersededAborts() // a confirmed abort; nil-safe
+	}
+	return d, err
+}
+
+// settleClaimProbed is settleClaim without the metric, reporting whether the outcome came from a supersession probe.
+// M26 R3d-2c: an item claimed while it was not a queued ready run can be bound to the queue meanwhile by a successor's
+// first ready dispatch (this claim's lease lapsed). Its settlement is then refused as managed; this claim may learn
+// only whether it was superseded — proven by its receipt, never assumed. A confirmed supersession can mark only this
+// claim's own receipt as executed. A still-current claim keeps the original refusal (Unknown) and writes nothing.
+func (s *SQLiteStore) settleClaimProbed(workflowID string, c claimRef, want Disposition, maxAttempts int, executed bool) (Disposition, bool, error) {
+	d, err := s.settle(workflowID, c, want, maxAttempts, executed, nil)
+	if !errors.Is(err, ErrReadyRunManaged) {
+		return d, false, err
+	}
+	pd, perr := s.settle(workflowID, c, DispositionUnknown, 0, executed, &readySettle{probe: true})
+	switch {
+	case perr == nil:
+		return pd, true, nil
+	case errors.Is(perr, errClaimStillCurrent):
+		return DispositionUnknown, false, err
+	default:
+		return DispositionUnknown, false, perr
+	}
 }
 
 // settleReadyClaim settles a queued ready run (M26 R3d-2a) from its queue drive's typed outcome: the disposition is
 // decided inside the settlement transaction (decideReady), from the run's durable facts and the cancel intent read
 // there, so a cancellation committed before it always wins over success, park, retry or shutdown. c must be the run's
-// exact current open claim. errSettleRedirectCancel and errSettleBlocked report that nothing was written; the drive
-// acts on them under the same claim and settles again. A confirmed supersession is reported as for settleClaim.
+// exact current open claim. errSettleRedirectCancel reports that nothing was written; the drive runs the cancellation
+// under the same claim and settles again. A run that owes work the outcome cannot discharge (decideReady's
+// errSettleBlocked) is held in this transaction (R3d-2c) and reported as DispositionLeftClaimed. A confirmed
+// supersession is reported as for settleClaim.
 func (s *SQLiteStore) settleReadyClaim(workflowID string, c claimRef, rs readySettle, executed bool) (Disposition, error) {
 	return s.settle(workflowID, c, DispositionUnknown, rs.maxAttempts, executed, &rs)
 }
@@ -224,7 +251,7 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	switch {
 	case managed && rs == nil:
 		return DispositionUnknown, readyManagedError("settle", workflowID)
-	case !managed && rs != nil:
+	case !managed && rs != nil && !rs.probe: // a probe asks about supersession only (R3d-2c: a first bind's takeover)
 		return DispositionUnknown, fmt.Errorf("%w: a ready settlement of %q, which is not a queued ready run", ErrValidation, workflowID)
 	}
 	readyBump := boolToInt(managed) // every authorized change of a managed row bumps its discriminator by one
@@ -295,9 +322,16 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	if open != int(DispositionUnknown) {
 		return DispositionUnknown, errNotSettled
 	}
+	hold := false
 	if rs != nil {
-		if want, err = decideReadyLocked(ctx, tx, workflowID, c, rs); err != nil {
-			return DispositionUnknown, err // nothing written: a redirect, a block, a lost claim or inconsistent state
+		want, err = decideReadyLocked(ctx, tx, workflowID, c, rs)
+		if errors.Is(err, errSettleBlocked) {
+			// M26 R3d-2c: a run that owes work no outcome here can discharge is HELD: left claimed, parked off the
+			// running slot, its lease given a fresh expiry (written below, receipt first).
+			want, hold, err = DispositionLeftClaimed, true, nil
+		}
+		if err != nil {
+			return DispositionUnknown, err // nothing written: a redirect, a lost claim or inconsistent state
 		}
 	}
 	const fence = ` AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token = ?)`
@@ -326,6 +360,20 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	}
 	if n, _ := res.RowsAffected(); n == 0 { //nolint:errcheck // modernc always returns it
 		return DispositionUnknown, errNotSettled
+	}
+	if hold {
+		// The receipt is already closed LeftClaimed, so the park trigger finds no open receipt to close as Parked.
+		// The row stops holding a running slot (a reclaim of a claimed∧parked row is cap-gated, like a re-driving
+		// parked child); attempts, state, key and lease owner are kept; the lease expiry restarts from now, so the
+		// held run is not immediately reclaimable ahead of other work. Each write changes exactly this claim's row.
+		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1
+			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
+			return DispositionUnknown, err
+		}
+		if err := execOneRow(ctx, tx, "settle hold lease", `UPDATE leases SET expiry=?, lease_rev=lease_rev+1, ready_rev=ready_rev+1
+			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, s.leaseExpiryNanos(), workflowID, int64(c.token)); err != nil {
+			return DispositionUnknown, err
+		}
 	}
 	// A released lease (an older binary's release, which expires it and keeps the token) no longer names its holder, so
 	// the triggers do not close a receipt under it — a write by a handle with no claim must not be credited to the

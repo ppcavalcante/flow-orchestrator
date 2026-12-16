@@ -22,7 +22,10 @@ func TestReview2b_LoadCorrupt(t *testing.T) {
 	t.Logf("result %+v, settlement %v", r, err)
 	require.Equal(t, DispositionUnknown, r.Disposition)
 	require.ErrorIs(t, err, ErrCorruptData)
-	require.Equal(t, before, q.snap())
+	after := q.snap()
+	// R3d-2c: the drive verifies and renews its claim at start (one lease write); nothing else changes.
+	after.LeaseRev, after.LeaseReadyRev, after.LeaseExpiry = before.LeaseRev, before.LeaseReadyRev, before.LeaseExpiry
+	require.Equal(t, before, after)
 }
 
 func TestReview2b_CancelDuringLock(t *testing.T) {

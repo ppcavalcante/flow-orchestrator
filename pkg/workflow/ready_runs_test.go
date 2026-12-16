@@ -309,8 +309,8 @@ func TestReadyRuns_PublicWritersRefuse(t *testing.T) {
 		var re *RunRefusedError
 		require.ErrorAs(t, err, &re)
 		require.ErrorIs(t, err, ErrReadyRunManaged)
-		_, err = b.claimNext("B", "", "", nil, readyDispatchCapability)
-		require.ErrorIs(t, err, ErrNoWork, "this binary's dispatch cannot drive a ready run yet")
+		_, err = b.claimNext("B", "", "", nil, readyCapNone)
+		require.ErrorIs(t, err, ErrNoWork, "a capability-0 scan skips it (dispatch, capability 1, is R3d-2c's)")
 		assert.Equal(t, before, snapshotQueue(t, a, "rw"))
 	})
 
@@ -410,16 +410,21 @@ func TestReadyRuns_Settlement(t *testing.T) {
 		journal(a, 0, TriggerNone)
 		require.NoError(t, rawExec(a, `UPDATE ready_runs SET compensable = 1 WHERE workflow_id = 'rw'`))
 		pre := snapshotQueue(t, a, "rw")
-		_, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyPoison}, true)
-		require.ErrorIs(t, err, errSettleBlocked)
-		assert.Equal(t, pre, snapshotQueue(t, a, "rw"))
-		d, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyFallback}, true)
+		clk.Advance(2 * time.Second)
+		// R3d-2c: held — left claimed, parked off the running slot, attempts kept, the lease given a fresh expiry.
+		d, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyPoison}, true)
 		require.NoError(t, err)
 		require.Equal(t, DispositionLeftClaimed, d)
 		post := snapshotQueue(t, a, "rw")
 		assert.Equal(t, wqClaimed, post.State)
 		assert.Equal(t, "A", post.LeaseOwner, "the lease is kept for recovery")
-		assert.Equal(t, DispositionLeftClaimed, receiptOf(t, a, c))
+		assert.Equal(t, DispositionLeftClaimed, receiptOf(t, a, c), "the receipt closed LeftClaimed, not Parked")
+		assert.NotZero(t, post.Parked, "off the running slot")
+		assert.Equal(t, pre.Attempts, post.Attempts)
+		assert.Equal(t, pre.ReadyRev+1, post.ReadyRev)
+		assert.Equal(t, pre.LeaseRev+1, post.LeaseRev)
+		assert.Equal(t, pre.LeaseReadyRev+1, post.LeaseReadyRev)
+		assert.Equal(t, pre.LeaseExpiry+(2*time.Second).Nanoseconds(), post.LeaseExpiry, "a fresh retry interval from the hold")
 
 		// Its receipt is closed: this drive's authority is over, whatever the lease still says.
 		f := claimedFence("rw", c.token, nil)
@@ -435,8 +440,6 @@ func TestReadyRuns_Settlement(t *testing.T) {
 		require.NoError(t, rawExec(a, `UPDATE ready_runs SET compensable = 1 WHERE workflow_id = 'rw'`))
 		_, err := b.CancelRunning("rw")
 		require.NoError(t, err)
-		_, err = a.settleReadyClaim("rw", c, readySettle{outcome: readyRolledBack}, true)
-		require.ErrorIs(t, err, errSettleBlocked)
 		rev := journalRevOf(t, a, "rw")
 		for name, p := range map[string]rollbackProof{
 			"stale journal": {claim: c, trigger: TriggerCanceled, journalRev: rev - 1},
@@ -451,6 +454,38 @@ func TestReadyRuns_Settlement(t *testing.T) {
 		d, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyRolledBack, proof: &rollbackProof{claim: c, trigger: TriggerCanceled, journalRev: rev}}, true)
 		require.NoError(t, err)
 		assert.Equal(t, DispositionCancelled, d)
+
+		// Without the proof, the same rollback is held (R3d-2c), never settled.
+		a2, b2, c2 := readyRunFixture(t, clk, readyCapQueue)
+		journal(a2, 1, TriggerCanceled)
+		require.NoError(t, rawExec(a2, `UPDATE ready_runs SET compensable = 1 WHERE workflow_id = 'rw'`))
+		_, err = b2.CancelRunning("rw")
+		require.NoError(t, err)
+		d, err = a2.settleReadyClaim("rw", c2, readySettle{outcome: readyRolledBack}, true)
+		require.NoError(t, err)
+		assert.Equal(t, DispositionLeftClaimed, d)
+		assert.NotZero(t, snapshotQueue(t, a2, "rw").Parked)
+	})
+
+	t.Run("unavailable: a rollback in progress is held, halted or not", func(t *testing.T) {
+		a, _, c := readyRunFixture(t, clk, readyCapQueue)
+		journal(a, 1, TriggerFailure)
+		require.NoError(t, rawExec(a, `UPDATE ready_runs SET compensable = 1, halted = 1 WHERE workflow_id = 'rw'`))
+		d, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyUnavailable}, false)
+		require.NoError(t, err)
+		assert.Equal(t, DispositionLeftClaimed, d, "a rollback needs a definition that can prove it")
+		assert.NotZero(t, snapshotQueue(t, a, "rw").Parked)
+	})
+
+	t.Run("unavailable: a finished halt fails, even with a late cancel", func(t *testing.T) {
+		a, b, c := readyRunFixture(t, clk, readyCapQueue)
+		journal(a, 0, TriggerNone)
+		require.NoError(t, rawExec(a, `UPDATE ready_runs SET halted = 1 WHERE workflow_id = 'rw'`))
+		_, err := b.CancelRunning("rw")
+		require.NoError(t, err)
+		d, err := a.settleReadyClaim("rw", c, readySettle{outcome: readyUnavailable}, false)
+		require.NoError(t, err)
+		assert.Equal(t, DispositionFailed, d, "a committed halt beats a late cancel; nothing is owed")
 	})
 
 	t.Run("a takeover after a redirect: the old claim settles nothing", func(t *testing.T) {

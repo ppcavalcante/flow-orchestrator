@@ -592,6 +592,30 @@ func TestReadyQueue_MigrationCandidateValidated(t *testing.T) {
 	assert.Equal(t, ow.dag.DefinitionDigest(), digest, "the identity was not rewritten")
 }
 
+// The drive renews its claim before running anything (R3d-2c): after a slow build, a migration hook — user code that
+// runs before the drive's first write — still runs under a live lease that a sibling cannot reclaim.
+func TestReadyQueue_RenewsBeforeTheMigrationHook(t *testing.T) {
+	q := newQueueFix(t)
+	old := readyBuilder()
+	old.AddNode("a").WithAction(readyNoop())
+	q.seed(readyWF(t, old, q.a), func(*WorkflowData) {})
+	nb := readyBuilder()
+	nb.AddNode("a").WithAction(readyNoop())
+	nb.AddNode("new").WithAction(readyNoop()).DependsOn("a")
+	var live atomic.Bool
+	w := readyWF(t, nb, q.a).WithDefinitionMigration(func(DefinitionMismatch, *WorkflowData) error {
+		q.clk.Advance(2 * time.Second) // past the expiry the claim had before the drive started
+		var refused *RunRefusedError
+		_, err := q.b.claimNext("B", "", "rw", nil, readyCapQueue)
+		live.Store(errors.As(err, &refused))
+		return nil
+	})
+	q.clk.Advance(4 * time.Second) // a slow build, of a 5s lease
+	res := q.drive(w)
+	assert.True(t, live.Load(), "the claim was still live while the hook ran")
+	assert.Equal(t, DispositionDone, res.Disposition)
+}
+
 // The graph-aware journal check, row by row.
 func TestReadyQueue_CheckReadyJournal(t *testing.T) {
 	b := readyBuilder()
@@ -784,6 +808,25 @@ func TestReadyQueue_DefinitionMismatchIsPoison(t *testing.T) {
 	var dm *DefinitionMismatchError
 	assert.ErrorAs(t, res.Err, &dm)
 	assert.Zero(t, runs.Load())
+}
+
+// A cancellation pass whose definition is rejected (a mismatch) cannot validate the cancellation: with progress, the
+// run is held for a worker with the right definition — never failed or cancelled unvalidated (R3d-2c).
+func TestReadyQueue_CancelPassWithMismatchIsHeld(t *testing.T) {
+	q := newQueueFix(t)
+	old := readyBuilder()
+	old.AddNode("a").WithAction(readyNoop())
+	q.seed(readyWF(t, old, q.a), func(d *WorkflowData) { d.SetNodeStatus("a", Completed) })
+	_, err := q.b.CancelRunning("rw")
+	require.NoError(t, err)
+	nb := readyBuilder()
+	nb.AddNode("a").WithAction(readyNoop())
+	nb.AddNode("new").WithAction(readyNoop())
+	res := q.drive(readyWF(t, nb, q.a))
+	assert.Equal(t, DispositionLeftClaimed, res.Disposition)
+	var dm *DefinitionMismatchError
+	assert.ErrorAs(t, res.Err, &dm)
+	assert.NotZero(t, q.snap().Parked, "held off the running slot")
 }
 
 // The strict pass under its rollback deadline (virtual time): an attempt the deadline overtook before it was admitted
