@@ -173,6 +173,9 @@ func (w *Workflow) preflightReady() error {
 	if w.dag == nil || w.dag.mode != DurableReadyNodes {
 		return nil
 	}
+	if err := refuseDurableRetry(w.dag); err != nil { // M26 R4a: before any claim, delivery, seed or action
+		return err
+	}
 	if w.Store == nil || interfaceHoldsNil(w.Store) {
 		return fmt.Errorf("%w: a DurableReadyNodes workflow needs a store", ErrValidation)
 	}

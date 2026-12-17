@@ -126,6 +126,9 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	if err := s.foreignWriteInTxLocked(ctx, tx, id, baseRev, true); err != nil {
 		return err
 	}
+	if err := refuseAttemptBoundTx(ctx, tx, id, false); err != nil { // M26 R4a
+		return err
+	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
 	preRev, err := s.checkJournalFencingLocked(ctx, tx, id, f, d)

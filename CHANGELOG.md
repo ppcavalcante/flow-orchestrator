@@ -24,6 +24,19 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Durable retry options and the attempt ledger's storage** (M26 R4a; not executed yet). `NodeBuilder.WithDurableRetry`
+  takes a `DurableRetryPolicy` (attempt budget, bounded exponential backoff with jitter, an optional `Classify`, and a
+  `PolicyVersion`), and `WithCompensationRetries` sets a compensation's retry count. Both are `DurableReadyNodes` only,
+  validated at `Build`, and part of the definition identity (a graph without them keeps its digest). A durable node
+  cannot also use `WithRetries` or a `RetryableAction`, nor be a wait, a control-flow node, a fan-out or a
+  sub-workflow. This release refuses to run such a graph: every drive entry returns a validation error before any
+  effect, a queued child using them is refused before it is enqueued, and a queued run is left claimed with nothing
+  run. On `SQLiteStore`, the attempt ledger records per-node attempt state and an append-only attempt history; the
+  readers `AttemptSummary`, `AttemptEvents` (paged, reporting removed history as `Truncated`) and `AttemptRuns` (the
+  active runs a host drives after a restart) are available. A workflow bound to a ledger is written only by its
+  durable drive: other drives, `Save`, checkpoints, `Delete`, `Claim`, `Enqueue` and `DeliverAndResume` of its id fail
+  with `ErrAttemptRunBound`, and database triggers refuse the same writes from older engines. Inside a durable
+  action, `CurrentAttempt(ctx)` reports the attempt number and the attempts left.
 - **Formal models of queued ready-run settlement** (M26 R3e-2). `specs/M26ReadyQueue.tla` checks the settlement
   table against adversarial drive outcomes and forged proofs, with two workers, takeovers, holds, the proving save
   and its confirmation, probes and the cancellation redirect. Its invariants: cancellation beats success, a halt is

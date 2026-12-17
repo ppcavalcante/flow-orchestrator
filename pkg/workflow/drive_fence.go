@@ -164,6 +164,12 @@ func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLi
 	if offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer); offer != nil && offer.w == w && s.dur.mp { //nolint:errcheck // absent = no offer
 		f, offered = offer.f, true
 	}
+	// M26 R4a: an id bound to an attempt ledger is driven only by its durable drive (none in R4a), whatever the
+	// authority: refused before anything runs. Binding is sticky, and the post-load recheck (verifyOwnershipBound) and
+	// every journal write check it again.
+	if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil {
+		return ctx, nil, driveFence{}, false, err
+	}
 	if f.queue == nil {
 		// M26 R3d-2a: a queued ready run is driven only by its queue drive, which offers its queue authority; any other
 		// drive of it (Execute, ExecuteResumable, Tick, a signal or approval resume, a single-process handle) is
@@ -193,6 +199,9 @@ func refuseManagedDrive(w *Workflow) error {
 	s := backingSQLite(w.Store)
 	if s == nil {
 		return nil
+	}
+	if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil { // M26 R4a
+		return err
 	}
 	return s.refuseReadyManagedNow("drive", w.WorkflowID)
 }

@@ -459,6 +459,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	ctx = context.WithValue(ctx, syncCtxKey{}, (func() error)(nil))
 	ctx = context.WithValue(ctx, signalStoreCtxKey{}, nil)
 	ctx = context.WithValue(ctx, consumedSignalsCtxKey{}, (*consumedSignals)(nil))
+	ctx = withoutCurrentAttempt(ctx) // M26 R4: an enclosing durable attempt is not this drive's
 	save := func(d *WorkflowData) error {
 		if isBound {
 			return binder.saveBound(d, fence)

@@ -70,6 +70,9 @@ func classifyTxErr(op string, err error) error {
 	if isBusy(err) {
 		return fmt.Errorf("%w: %s: %w", ErrBusy, op, err)
 	}
+	if isAttemptBoundErr(err) { // an attempt-ledger guard trigger (M26 R4): the run is bound to its ledger
+		return fmt.Errorf("%w: %s: %w", ErrAttemptRunBound, op, err)
+	}
 	if strings.Contains(err.Error(), sqlReadyRunManagedMsg) { // a ready-run guard trigger: the run is managed
 		return fmt.Errorf("%w: %s: %w", ErrReadyRunManaged, op, err)
 	}
@@ -474,6 +477,13 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 		}
 	}()
 
+	// R4a has no ledger-capable drive. Refuse before a reentrant locker
+	// can refresh and then release an existing owner's token.
+	if bound, err := isAttemptBound(ctx, tx, workflowID); err != nil {
+		return 0, err
+	} else if bound {
+		return 0, attemptBoundError("claim", workflowID)
+	}
 	token, err := s.claimLocked(ctx, tx, workflowID, ownerID)
 	if err != nil {
 		return 0, err
@@ -570,6 +580,10 @@ func (s *SQLiteStore) verifyOwnership(workflowID string) error {
 
 // verifyOwnershipBound is verifyOwnership for the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) error {
+	// M26 R4a: an id bound since this drive started is refused here, after its load and before any effect.
+	if err := s.refuseAttemptBoundNow("drive", workflowID); err != nil {
+		return err
+	}
 	if f.queue == nil {
 		// M26 R3d-2a: a run its queue may have bound since this drive started (while it built, locked or loaded) is
 		// refused here, before any effect — on every path without queue authority: unbound, single-process, a store

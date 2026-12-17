@@ -268,6 +268,9 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 	if err := s.foreignWriteInTxLocked(ctx, tx, id, baseRev, true); err != nil {
 		return err
 	}
+	if err := refuseAttemptBoundTx(ctx, tx, id, false); err != nil { // M26 R4a
+		return err
+	}
 
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn — reject a stale-token write BEFORE
 	// any row lands (mu is held; the CAS reads tokenState + re-reads leases.fencing_token). No-op

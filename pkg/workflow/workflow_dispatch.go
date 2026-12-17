@@ -340,6 +340,13 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// their enqueue) stays closed: refused before any bind, seed or drive, and left claimed (no terminal write, no
 	// parent wake) for a worker that can run it, with its journal intact.
 	if dag.mode == DurableReadyNodes {
+		// M26 R4a: a graph with durable retries is not run from the queue yet. Refused like an unmarked ready child —
+		// before any bind, seed or drive, and left claimed with nothing executed (no terminal write, no parent wake),
+		// for a worker that can run it.
+		if rerr := refuseDurableRetry(dag); rerr != nil {
+			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
+			return settled(res, d, serr, fmt.Errorf("queued run %q: %w", item.WorkflowID, rerr), nil)
+		}
 		if item.ParentID != "" {
 			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
 			return settled(res, d, serr, refuseReadyExecution(dag), nil)
@@ -864,6 +871,10 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 		// M26 R3d-2d: a pinned child whose registry builds another version runs nothing (whatever its mode).
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts, &ChildVersionMismatchError{ChildID: item.WorkflowID,
 			Type: item.Type, Expected: item.childVersion, Actual: dag.DefinitionVersion()})
+	case refuseDurableRetry(dag) != nil:
+		// M26 R4a: a managed run whose factory now builds durable retries runs nothing: the ready table decides.
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("queued ready run %q: %w", item.WorkflowID, refuseDurableRetry(dag)))
 	case dag.mode != DurableReadyNodes || !dag.built:
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
 			fmt.Errorf("%w: factory for type %q did not build a DurableReadyNodes graph for queued ready run %q",

@@ -91,13 +91,14 @@ func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged
 		 SELECT ?, ?, ?, ?, ?
 		 WHERE (EXISTS (SELECT 1 FROM signals WHERE workflow_id = ? AND sig_id = ?)
 		    OR (SELECT COUNT(*) FROM signals WHERE workflow_id = ?) < ?)
-		   AND (? = 0 OR NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?))
+		   AND (? = 0 OR (NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?)
+		                  AND NOT EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ?)))
 		 ON CONFLICT(workflow_id, sig_id)
 		 DO UPDATE SET name=excluded.name, payload=excluded.payload, enqueued_at=excluded.enqueued_at`,
 		workflowID, sig.ID, sig.Name, payloadStr, time.Now().UnixNano(),
 		workflowID, sig.ID,
 		workflowID, signalMailboxCap,
-		boolToInt(refuseManaged), workflowID,
+		boolToInt(refuseManaged), workflowID, workflowID,
 	)
 	if err != nil {
 		return fmt.Errorf("%w: cannot persist signal: %w", ErrIO, err)
@@ -120,6 +121,9 @@ func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged
 		// converse does not hold — a full mailbox may have refused a delivery just before a concurrent bind — and
 		// reporting the managed refusal then is still safe, as nothing was written either way.
 		if err := s.refuseReadyManagedNow("deliver and resume", workflowID); err != nil {
+			return err
+		}
+		if err := s.refuseAttemptBoundNow("deliver and resume", workflowID); err != nil { // M26 R4a: likewise sticky
 			return err
 		}
 	}

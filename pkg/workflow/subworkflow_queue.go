@@ -183,6 +183,13 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// existing unmarked child keeps its durable verdict, whatever its factory builds now (dispatch refuses to run it
 	// as a ready graph; a level factory can still recover it).
 	readyChild := !childExists && childDAG.mode == DurableReadyNodes
+	// M26 R4a: a new child whose graph uses durable retries is refused before it is enqueued (queued durable runs are
+	// not available yet), so its parent fails here and nothing is routed. An existing child keeps its replay path.
+	if !childExists {
+		if err := refuseDurableRetry(childDAG); err != nil {
+			return fmt.Errorf("queue sub-workflow %q: child type %q: %w", a.nodeName, a.childType, err)
+		}
+	}
 	// M26 R8: the pinned version must be the one this registry builds, before anything is enqueued.
 	if a.expectedVersion != "" && childDAG.DefinitionVersion() != a.expectedVersion {
 		return &ChildVersionMismatchError{ChildID: childID, Type: a.childType, Expected: a.expectedVersion, Actual: childDAG.DefinitionVersion()}

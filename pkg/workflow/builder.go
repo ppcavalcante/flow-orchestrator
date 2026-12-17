@@ -20,10 +20,13 @@ type NodeBuilder struct {
 	retryCount      int
 	timeout         time.Duration
 	continueOnError bool
-	compensation    Action   // M12 saga: optional compensating action (WithCompensation)
-	successDeps     []string // DependsOnSuccess (M26 R3; DurableReadyNodes only)
-	writeKeys       []string // WritesKeys (M26 R3; DurableReadyNodes only)
-	writeKeysSet    bool     // WritesKeys was called (an empty set is a declaration too)
+	compensation    Action              // M12 saga: optional compensating action (WithCompensation)
+	successDeps     []string            // DependsOnSuccess (M26 R3; DurableReadyNodes only)
+	writeKeys       []string            // WritesKeys (M26 R3; DurableReadyNodes only)
+	writeKeysSet    bool                // WritesKeys was called (an empty set is a declaration too)
+	durableRetry    *DurableRetryPolicy // WithDurableRetry (M26 R4; DurableReadyNodes only)
+	compRetries     int                 // WithCompensationRetries (M26 R4; DurableReadyNodes only)
+	compRetriesSet  bool
 	workflow        *WorkflowBuilder
 }
 
@@ -737,8 +740,19 @@ func (b *WorkflowBuilder) build() (*DAG, error) {
 		}
 		if b.mode == DurableReadyNodes { // M26 R3: a retained Choice/MergeBuilder cannot change the built graph
 			action = snapshotReadyAction(action)
+			if err := validateDurableNode(builder, action); err != nil { // M26 R4
+				return nil, err
+			}
+			if builder.durableRetry != nil {
+				action = snapshotComposite(action) // a later CompositeAction.Add cannot change the built node
+			}
 		}
 		node := newNodeWithCapacity(builder.name, action, depCapacity)
+		if builder.durableRetry != nil {
+			p := *builder.durableRetry
+			node.durableRetry = &p
+		}
+		node.compRetries, node.compRetriesSet = builder.compRetries, builder.compRetriesSet
 		if len(builder.successDeps) > 0 {
 			node.successDeps = make(map[string]bool, len(builder.successDeps))
 			for _, s := range builder.successDeps {

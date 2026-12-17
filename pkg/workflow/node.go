@@ -204,6 +204,12 @@ type Node struct {
 	// future mechanism that resolves it from RUNTIME state breaks this silently.
 	// Guarded by TestSuspendable_RunConstantAcrossRebuild.
 	suspendable bool
+
+	// durableRetry is the node's durable retry policy (M26 R4; DurableReadyNodes only), written once by build(); nil
+	// = none. compRetries/compRetriesSet: WithCompensationRetries, written once by build().
+	durableRetry   *DurableRetryPolicy
+	compRetries    int
+	compRetriesSet bool
 }
 
 // newNode creates a new node with the given name and action

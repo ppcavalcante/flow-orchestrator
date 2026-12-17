@@ -151,6 +151,12 @@ func validateBuilderMode(b *WorkflowBuilder) error {
 		if nb.writeKeysSet {
 			return fmt.Errorf("%w: node %q uses WritesKeys, which requires WithExecutionMode(DurableReadyNodes)", ErrValidation, nb.name)
 		}
+		if nb.durableRetry != nil { // M26 R4
+			return fmt.Errorf("%w: node %q uses WithDurableRetry, which requires WithExecutionMode(DurableReadyNodes)", ErrValidation, nb.name)
+		}
+		if nb.compRetriesSet {
+			return fmt.Errorf("%w: node %q uses WithCompensationRetries, which requires WithExecutionMode(DurableReadyNodes)", ErrValidation, nb.name)
+		}
 	}
 	return nil
 }
@@ -404,6 +410,7 @@ func readyIdentityEntries(d *DAG) []string {
 			list("choice", targets)
 			out = append(out, fmt.Sprintf("default=%t", c.hasDefault), c.defaultTarget)
 		}
+		out = append(out, durableIdentityEntries(n)...) // M26 R4: empty unless configured (digest bytes unchanged)
 	}
 	return out
 }

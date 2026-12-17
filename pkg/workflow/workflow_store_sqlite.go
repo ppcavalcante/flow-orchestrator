@@ -403,6 +403,13 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
 		}
 	}
+	for _, m := range attemptLedgerMigrations { // M26 R4a
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
+			!strings.Contains(err.Error(), "duplicate column name") {
+			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
+		}
+	}
 	for _, m := range scheduleDecisionMigrations { // M26 R2
 		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
 			!strings.Contains(err.Error(), "duplicate column name") {
@@ -443,6 +450,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if _, err := db.ExecContext(ctx, readyRunSchema); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: ready run schema: %w", ErrIO, err)
+	}
+	if _, err := db.ExecContext(ctx, attemptLedgerDDL); err != nil { // M26 R4a: after the attempt_rev migration
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: attempt ledger schema: %w", ErrIO, err)
 	}
 	// M16 (ph75): resolve the lease-liveness clock + TTL (defaults when unset). Lease liveness only.
 	clock := dur.clock
@@ -591,6 +602,9 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 	}()
 
 	if err := s.foreignWriteInTxLocked(ctx, tx, id, 0, false); err != nil {
+		return err
+	}
+	if err := refuseAttemptBoundTx(ctx, tx, id, false); err != nil { // M26 R4a
 		return err
 	}
 	// M16 (ph74): the FENCING CAS rides this IMMEDIATE txn (no-op single-process / non-claimed).
@@ -925,6 +939,9 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 		}
 	}()
 
+	if err := refuseAttemptBoundTx(ctx, tx, workflowID, true); err != nil { // M26 R4a: an active ledger is its drive's
+		return err
+	}
 	// M26 R3d-2a: an active queued ready run's journal and mailbox belong to its queue drive — refused before anything
 	// is deleted. (A managed run that has reached a terminal state may be deleted like any other.)
 	var activeManaged int

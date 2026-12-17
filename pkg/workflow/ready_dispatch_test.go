@@ -21,6 +21,7 @@ const (
 	rdNil             // the factory returns (nil, nil)
 	rdLevel           // the factory builds a level graph
 	rdHaltSaga        // a ready graph whose second node fails (a saga halt)
+	rdDurable         // a ready graph with durable retries (M26 R4a: not run from the queue)
 )
 
 type rdFix struct {
@@ -50,6 +51,10 @@ func newRDFix(t *testing.T, opts ...SQLiteOption) *rdFix {
 		case rdLevel:
 			b := NewWorkflowBuilder()
 			b.AddNode("c").WithAction(readyNoop())
+			return b.Build()
+		case rdDurable:
+			b := readyBuilder()
+			b.AddNode("c").WithAction(readyNoop()).WithDurableRetry(goodRetryPolicy())
 			return b.Build()
 		}
 		b := readyBuilder()
@@ -109,7 +114,8 @@ func TestReadyDispatch_ParkThenSignalThenDone(t *testing.T) {
 
 // A construction failure on a managed run runs nothing; the ready table decides from the durable facts.
 func TestReadyDispatch_UnavailableDefinition(t *testing.T) {
-	for name, mode := range map[string]int32{"factory error": rdFail, "nil graph": rdNil, "level graph": rdLevel} {
+	for name, mode := range map[string]int32{"factory error": rdFail, "nil graph": rdNil, "level graph": rdLevel,
+		"durable retries": rdDurable} {
 		t.Run(name, func(t *testing.T) {
 			t.Run("debt is held off the slot", func(t *testing.T) {
 				q := newRDFix(t)
