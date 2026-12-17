@@ -183,6 +183,10 @@ func (w *Workflow) DeliverSignal(sig Signal) error {
 // on its own, and a crash between them just means the signal is buffered for the
 // next drive (no loss). NO background scheduler is involved.
 func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
+	// M26 R4b-2: a durable graph's combined delivery needs a conditional mailbox write (R4b-3); refused before delivery.
+	if err := refuseDurableRetry(w.dag); err != nil {
+		return err
+	}
 	if err := w.preflightReady(); err != nil { // M26 R3: before delivering or claiming anything
 		return err
 	}

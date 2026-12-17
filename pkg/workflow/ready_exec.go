@@ -105,6 +105,16 @@ type readyResult struct {
 	waitClear bool
 	consumed  []string
 	gated     bool // ended at its admission (M26 R3d-2b): user code never ran
+
+	// M26 R4b-2, a durable node's attempt: its number, the classifier's verdict on a failure, how long it ran, and
+	// its span, which the coordinator ends once the outcome is committed.
+	attempt       currentAttempt
+	interruptedBy InterruptReason
+	retry         bool
+	code          uint16
+	elapsed       int64
+	elapsedKnown  bool
+	span          trace.Span
 }
 
 // readyDrive is one drive of a ready graph. Only the coordinator goroutine (run) touches base.
@@ -125,6 +135,8 @@ type readyDrive struct {
 	// qr is the queue drive this drive serves (M26 R3d-2b; nil otherwise): every attempt is admitted under its claim,
 	// and each return site tags its result.
 	qr *queueRun
+	// ledger is the durable drive's attempt ledger (M26 R4b-2; nil for every other drive).
+	ledger *durableLedger
 }
 
 // admitFn returns the queue drive's admission, or nil.
@@ -173,7 +185,7 @@ func (w *Workflow) preflightReady() error {
 	if w.dag == nil || w.dag.mode != DurableReadyNodes {
 		return nil
 	}
-	if err := refuseDurableRetry(w.dag); err != nil { // M26 R4a: before any claim, delivery, seed or action
+	if err := w.refuseDurableDrive(); err != nil { // M26 R4a/R4b-2: before any claim, delivery, seed or action
 		return err
 	}
 	if w.Store == nil || interfaceHoldsNil(w.Store) {
@@ -381,13 +393,14 @@ func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, b
 		}
 		return nil
 	}
-	return w.executeReady(ctx, data, commit, ack, save, signals, resumable, queueRunOf(fence))
+	return w.executeReady(ctx, data, commit, ack, save, signals, resumable, queueRunOf(fence), nil)
 }
 
 // executeReady drives a ready graph from its loaded, identity-checked state. save is the drive's full save (fenced
 // when the drive is bound); commit checkpoints the base's captured changes and syncs them.
 func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit func() error, ack func([]string) error,
-	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation, qr *queueRun) error {
+	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation, qr *queueRun,
+	ledger *durableLedger) error {
 	d := w.dag
 	// What an earlier drive committed but could not confirm was confirmed before this drive loaded it (the deferred
 	// flush; SQLite's drive-start barrier), so a halt reported or a node launched here builds on durable state.
@@ -419,7 +432,7 @@ func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit 
 		allowed[name] = readyAllowedKeys(d.nodes[name], w.WorkflowID)
 	}
 	x := &readyDrive{w: w, base: data, names: names, allowed: allowed, maxConc: maxConc, saga: w.hasCompensations(),
-		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr}
+		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr, ledger: ledger}
 	if d.hasBoundaries { // the read model's boundary metadata, as a level drive projects it
 		if err := d.projectBoundaries(data); err != nil {
 			return err
@@ -443,7 +456,7 @@ func (x *readyDrive) derive(launched map[string]bool) bool {
 	for again := true; again; {
 		again = false
 		for _, name := range x.names {
-			if launched[name] {
+			if launched[name] || x.durableHeld(name) {
 				continue
 			}
 			if st, _ := x.base.GetNodeStatus(name); st != Pending {
@@ -474,6 +487,29 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			cancelRun(errDriveFault)
 		}
 	}
+	// hardFail records a hard failure; the first one halts the run.
+	hardFail := func(r readyResult) {
+		hard = append(hard, NodeError{NodeName: r.node.name, Err: r.err})
+		if halted {
+			return
+		}
+		halted = true
+		cancelRun(errFailFast)
+		// Everything that will not run now is settled in the halt's own checkpoint: a resumed drive returns the halt
+		// without having to settle anything. A durable node's pending retry closes and a blocking unknown is retained
+		// (M26 R4b-2); an in-flight attempt drains.
+		x.stopDurable()
+		for _, name := range x.names {
+			if st, _ := x.base.GetNodeStatus(name); !launched[name] && st == Pending && !x.durableHeld(name) {
+				x.base.SetNodeStatus(name, Skipped)
+			}
+		}
+		if x.saga { // the halt and the rollback marker land in the same checkpoint
+			x.base.SetRollingBack(true)
+			x.base.SetTriggerCause(TriggerFailure)
+			x.disarmWaits()
+		}
+	}
 
 	for {
 		if fault == nil && !halted && hostCtx.Err() == nil {
@@ -488,6 +524,22 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 				}
 				n := x.w.dag.nodes[name]
 				if launched[name] {
+					continue
+				}
+				if launch, durable := x.durableLaunchable(name); durable {
+					if !launch {
+						continue
+					}
+					a, err := x.reserveDurable(name) // committed before anything runs
+					if err != nil {
+						stop(err)
+						break
+					}
+					launched[name] = true
+					running++
+					snapshot := x.base.Clone()
+					allowed := x.allowed[name]
+					go func() { results <- x.executeDurable(runCtx, n, snapshot, allowed, tracer, a) }()
 					continue
 				}
 				st, _ := x.base.GetNodeStatus(name)
@@ -511,13 +563,53 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		if running == 0 {
 			break
 		}
-		r := <-results
+		var r readyResult
+		if wake, ok := x.retryWake(fault, halted, hostCtx, running, launched); ok {
+			t := time.NewTimer(wake)
+			select {
+			case r = <-results:
+				t.Stop()
+			case <-t.C:
+				continue // a pending retry is due: the launch pass reserves it if a slot is free
+			}
+		} else {
+			r = <-results
+		}
 		running--
 		if fault == nil && x.qr != nil && !x.qr.a.usable() {
 			stop(fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, x.w.WorkflowID)) // result acceptance
 		}
 		if fault != nil {
+			endDurableSpan(r, 0, false)
 			continue // a fault discards everything still draining
+		}
+		if x.ledger != nil && r.attempt.number != 0 && r.kind == readyFault {
+			endDurableSpan(r, 0, false) // the reservation stays open: the next drive closes it Interrupted{crash}
+		}
+		if x.ledger != nil && r.attempt.number != 0 && r.kind != readyFault {
+			kind, hard := x.acceptDurable(r, halted)
+			name := r.node.name
+			if x.ledger.pending[len(x.ledger.pending)-1].next == AttemptStateDeferred {
+				delete(launched, name) // it runs again once due
+			}
+			if r.kind == readyInterrupted {
+				interrupted[name] = true
+			}
+			if hard {
+				hardFail(r)
+			}
+			err := x.commit()
+			endDurableSpan(r, kind, err == nil)
+			if err != nil {
+				stop(err)
+				continue
+			}
+			if len(r.consumed) > 0 {
+				if err := x.ack(r.consumed); err != nil {
+					stop(err)
+				}
+			}
+			continue
 		}
 		switch r.kind {
 		case readyDone, readySuspended:
@@ -537,23 +629,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		case readyFailed:
 			x.base.SetNodeStatus(r.node.name, Failed)
 			if !r.node.continueOnError {
-				hard = append(hard, NodeError{NodeName: r.node.name, Err: r.err})
-				if !halted {
-					halted = true
-					cancelRun(errFailFast)
-					// Everything that will not run now is settled in the halt's own checkpoint: a resumed drive returns
-					// the halt without having to settle anything.
-					for _, name := range x.names {
-						if st, _ := x.base.GetNodeStatus(name); !launched[name] && st == Pending {
-							x.base.SetNodeStatus(name, Skipped)
-						}
-					}
-					if x.saga { // the halt and the rollback marker land in the same checkpoint
-						x.base.SetRollingBack(true)
-						x.base.SetTriggerCause(TriggerFailure)
-						x.disarmWaits()
-					}
-				}
+				hardFail(r)
 			}
 			if err := x.commit(); err != nil {
 				stop(err)
@@ -580,6 +656,9 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		if x.saga {
 			if x.qr != nil {
 				return x.w.queueRollback(x.qr, x.base, execErr, x.save)
+			}
+			if x.ledger != nil {
+				return x.w.finishDurableRollback(x.base, execErr, x.ledger)
 			}
 			return x.w.finishRollback(x.base, execErr, x.save)
 		}
@@ -611,15 +690,28 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			// run forward over compensated steps. An unconfirmed marker is a store fault; the next drive resumes it.
 			x.base.SetRollingBack(true)
 			x.base.SetTriggerCause(triggerCauseOf(cause, false))
+			x.stopDurable() // the marker's write closes pending retries and retains unknowns (M26 R4b-2)
 			x.disarmWaits()
 			if cerr := x.commit(); cerr != nil {
 				return fmt.Errorf("ready drive of %q stopped: %w (rolling back after: %v)", x.w.WorkflowID, cerr, cause) //nolint:errorlint // the cause is diagnostic text only
+			}
+			if x.ledger != nil {
+				return x.w.finishDurableRollback(x.base, cause, x.ledger)
 			}
 			return x.w.finishRollback(x.base, cause, x.save)
 		}
 		return cause
 	}
-	// Nothing is runnable: the run is done, or parked on a waiting node (its dependents stay Pending behind it).
+	// Nothing is runnable: the run is done, or parked on a waiting node (its dependents stay Pending behind it). A
+	// durable node whose last attempt's outcome is unknown holds its dependents: reported with any park (M26 R4b-2).
+	if ierr := x.indeterminate(); ierr != nil {
+		for _, name := range x.names {
+			if st, _ := x.base.GetNodeStatus(name); st == Waiting {
+				return errors.Join(ErrSuspended, ierr)
+			}
+		}
+		return ierr
+	}
 	stalled := ""
 	for _, name := range x.names {
 		st, _ := x.base.GetNodeStatus(name)
@@ -649,6 +741,12 @@ func (x *readyDrive) prevented(launched, interrupted map[string]bool) bool {
 			return true
 		}
 		if launched[name] {
+			continue
+		}
+		if launch, durable := x.durableLaunchable(name); durable {
+			if launch {
+				return true
+			}
 			continue
 		}
 		if st, _ := x.base.GetNodeStatus(name); st == Pending || st == Waiting {
@@ -836,11 +934,11 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		return failed(true, verr)
 	}
 	// A cancellation the drive asked for: the context ended for a cause other than this node's own timeout, and the
-	// action returned that cancellation. Under ExecuteResumable the node's own timeout is this scope's cause value, so
-	// a deadline inherited from an enclosing drive is an interruption; Execute keeps counting any node timeout cause
-	// as the node's failure.
-	ownTimeout := (resumable && own != nil && cause == own) || //nolint:errorlint // identity: a cause's Is method could claim the marker
-		(!resumable && errors.Is(cause, errNodeTimeout))
+	// action returned that cancellation. For durable attempts and resumable drives, only this invocation's
+	// timeout counts as its failure. Legacy Execute keeps the broader timeout match.
+	exactTimeout := resumable || n.durableRetry != nil
+	ownTimeout := (exactTimeout && own != nil && cause == own) || //nolint:errorlint // identity of this scope's marker
+		(!exactTimeout && errors.Is(cause, errNodeTimeout))
 	cancelled := cause != nil && !ownTimeout &&
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || echoesCause(err, cause))
 	switch {

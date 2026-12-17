@@ -53,6 +53,7 @@ type attemptRow struct {
 	gen          int64
 	maxAttempts  uint32
 	nextEligible int64
+	delay        int64 // Stored bounded delay for resuming a Deferred row.
 }
 
 // decodeAttemptRow checks a stored summary's columns at full width before narrowing them: the budget, a reservation
@@ -80,7 +81,10 @@ type ledgerOp struct {
 	kind   ledgerOpKind
 	node   string
 	expect attemptRow
-	at     int64 // UTC wall nanoseconds of the decision (positive)
+	at     int64 // UTC wall nanoseconds of the decision (positive): the event's time
+	// dueAt, on a reservation of a deferred attempt, is the instant its due check uses when the drive's own clock says
+	// it is due but the event time does not (Tick's host-supplied instant): 0 means at. The event keeps at.
+	dueAt int64
 
 	// opClose only.
 	event        AttemptKind // Succeeded, Retrying, Failed, Exhausted, Interrupted or Abandoned
@@ -112,6 +116,9 @@ func (op ledgerOp) validate() error {
 	if _, ok := decodeAttemptRow(int64(e.maxAttempts), int64(e.used), int64(e.reserved), int64(e.state), e.nextEligible, e.gen); !ok || e.gen == math.MaxInt64 {
 		return errLedgerOp(op, "invalid expected summary")
 	}
+	if op.dueAt < 0 || (op.dueAt != 0 && op.kind != opReserve) {
+		return errLedgerOp(op, "a due instant on an operation other than a reservation")
+	}
 	if op.kind != opClose && (op.event != 0 || op.reason != 0 || op.code != 0 || op.next != 0 || op.delay != 0 || op.elapsed != 0 || op.elapsedKnown) {
 		return errLedgerOp(op, "close fields present on a non-closing operation")
 	}
@@ -120,7 +127,7 @@ func (op ledgerOp) validate() error {
 		if (e.state != AttemptStateNever && e.state != AttemptStateDeferred) || e.reserved != 0 || e.used >= e.maxAttempts {
 			return errLedgerOp(op, "a reservation needs a never-run or deferred node with budget left")
 		}
-		if e.state == AttemptStateDeferred && e.nextEligible > op.at {
+		if e.state == AttemptStateDeferred && e.nextEligible > op.due() {
 			return errLedgerOp(op, "a reservation of a deferred attempt before it is due")
 		}
 	case opClose:
@@ -181,6 +188,35 @@ func (op ledgerOp) validateClose() error {
 	return nil
 }
 
+// due is the instant a reservation's due check uses.
+func (op ledgerOp) due() int64 {
+	if op.dueAt > op.at {
+		return op.dueAt
+	}
+	return op.at
+}
+
+// result is the summary row a valid op leaves: what applyLedgerOpTx writes, and what a drive caches after the commit.
+func (op ledgerOp) result() attemptRow {
+	e := op.expect
+	r := attemptRow{used: e.used, gen: e.gen + 1, maxAttempts: e.maxAttempts}
+	switch op.kind {
+	case opReserve:
+		r.state, r.used, r.reserved = AttemptStateOpen, e.used+1, e.used+1
+	case opClose:
+		r.state = op.next
+		if op.next == AttemptStateDeferred {
+			r.nextEligible = op.at + op.delay
+			r.delay = op.delay
+		}
+	case opCloseDeferred:
+		r.state = AttemptStateClosed
+	case opRetain:
+		r.state = AttemptStateIndeterminateRetained
+	}
+	return r
+}
+
 // applyLedgerOpTx applies op in tx: one exact compare-and-swap of the node's summary (state, used, reserved and gen,
 // plus the run's binding), its event when it has one, and the summary's last sequence. Caller has opened the gap.
 func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) error {
@@ -188,34 +224,28 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 		return err
 	}
 	e := op.expect
+	after := op.result()
+	state, used, reserved, next := after.state, after.used, after.reserved, after.nextEligible
 	var (
-		state                             AttemptState
-		used, reserved                    uint32
-		decidedAt, delay, next, rebaseFor int64
-		event                             AttemptKind
-		number                            uint32
-		reason                            InterruptReason
-		eventNext                         int64
+		decidedAt, delay, rebaseFor int64
+		event                       AttemptKind
+		number                      uint32
+		reason                      InterruptReason
+		eventNext                   int64
 	)
 	switch op.kind {
 	case opReserve:
-		state, used, reserved = AttemptStateOpen, e.used+1, e.used+1
-		event, number = AttemptStarted, e.used+1
+		event, number = AttemptStarted, used
 	case opClose:
-		state, used, reserved = op.next, e.used, 0
 		event, number, reason = op.event, e.reserved, op.reason
 		if op.next == AttemptStateDeferred {
-			decidedAt, delay, next = op.at, op.delay, op.at+op.delay
+			decidedAt, delay = op.at, op.delay
 			eventNext = next
 		}
-	case opCloseDeferred:
-		state, used, reserved = AttemptStateClosed, e.used, 0
-	case opRetain:
-		state, used, reserved = AttemptStateIndeterminateRetained, e.used, 0
 	}
 	due := int64(math.MaxInt64) // only a reservation of a deferred attempt must be due
 	if op.kind == opReserve {
-		due = op.at
+		due = op.due()
 	}
 	if err := execOneRow(ctx, tx, "attempt ledger "+op.node, `UPDATE node_attempts SET state = ?, used = ?,
 		reserved = ?, gen = gen + 1, decided_at = ?, delay = ?, next_eligible = ?, rebased_for = ?
@@ -844,6 +874,7 @@ func readAttemptRowsTx(ctx context.Context, tx *sql.Tx, id string, data *Workflo
 			return nil, fmt.Errorf("%w: workflow %q node %q: its journal does not match its attempt state", ErrCorruptData,
 				id, name)
 		}
+		row.delay = delay
 		out[name] = row
 	}
 	if err := rows.Err(); err != nil {

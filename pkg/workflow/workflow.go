@@ -114,6 +114,10 @@ type Workflow struct {
 	// definition-digest mismatch on resume instead of the default hard reject: the
 	// handler may accept the changed graph, transform the loaded state, or reject.
 	migration DefinitionMigration
+
+	// durableOptIn admits this workflow's durable drive (M26 R4b-2). Set only by tests until R4b-3 enables durable
+	// drives with repair and resolution.
+	durableOptIn bool
 }
 
 // ErrWorkflowNoDAG is returned when a *Workflow is driven with no graph at all.
@@ -503,6 +507,11 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	// re-entering executeLocked inherits the ROOT ceiling — a child cannot widen its own ceiling).
 	if maxSubWorkflowDepthFrom(ctx) == 0 {
 		ctx = withMaxSubWorkflowDepth(ctx, w.MaxSubWorkflowDepth)
+	}
+
+	// M26 R4b-2: a durable graph's drive binds the run to its attempt ledger and owns every write of it.
+	if w.durableDrive() {
+		return w.executeDurableLocked(ctx, resumable)
 	}
 
 	// Create workflow data. When MetricsConfig is set (REM-02 enable-hook), thread

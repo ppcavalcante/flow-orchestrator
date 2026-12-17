@@ -167,8 +167,11 @@ func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLi
 	// M26 R4a: an id bound to an attempt ledger is driven only by its durable drive (none in R4a), whatever the
 	// authority: refused before anything runs. Binding is sticky, and the post-load recheck (verifyOwnershipBound) and
 	// every journal write check it again.
-	if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil {
-		return ctx, nil, driveFence{}, false, err
+	// M26 R4b-2: the durable drive itself is the exception; it validates the binding before anything runs.
+	if !w.durableDrive() || s.dur.mp {
+		if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil {
+			return ctx, nil, driveFence{}, false, err
+		}
 	}
 	if f.queue == nil {
 		// M26 R3d-2a: a queued ready run is driven only by its queue drive, which offers its queue authority; any other
@@ -200,8 +203,12 @@ func refuseManagedDrive(w *Workflow) error {
 	if s == nil {
 		return nil
 	}
-	if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil { // M26 R4a
-		return err
+	// M26 R4a; R4b-2: the durable drive of the concrete single-process store is the exception (it validates the
+	// binding itself before anything runs).
+	if direct, _ := w.Store.(*SQLiteStore); direct == nil || direct.dur.mp || !w.durableDrive() { //nolint:errcheck // a type assertion: absent = not the concrete store
+		if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil {
+			return err
+		}
 	}
 	return s.refuseReadyManagedNow("drive", w.WorkflowID)
 }
