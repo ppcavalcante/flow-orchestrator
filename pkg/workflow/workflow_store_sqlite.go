@@ -655,98 +655,8 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		return err
 	}
 
-	// node rows (status + output). Output is encoded the SAME way the FB store does
-	// (a string passes through; anything else is JSON-marshalled) so the reloaded
-	// output is byte-identical.
-	var saveErr error
-	data.ForEachNodeStatus(func(node string, st NodeStatus) {
-		if saveErr != nil {
-			return
-		}
-		out, has := data.GetOutput(node)
-		enc := ""
-		if has {
-			e, eerr := encodeOutput(node, out)
-			if eerr != nil {
-				saveErr = eerr // (iii-c): captured beside the encode, checked below.
-				return
-			}
-			enc = e
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)`,
-			id, node, string(st), enc, boolToInt(has),
-		); err != nil {
-			saveErr = fmt.Errorf("insert node %q: %w", node, err)
-		}
-	})
-	if saveErr != nil {
-		return saveErr
-	}
-
-	// An output MAY exist for a node that has no explicit status entry. The FB store
-	// keeps outputs and nodeStatus as INDEPENDENT maps — an output-only node has NO
-	// status. Persist such a node with an EMPTY status sentinel ('') so Load restores
-	// only the output, never inventing a Pending status (which would redden fidelity vs
-	// the FB round-trip). Nodes already written above carry a real status and are left
-	// untouched by ON CONFLICT (their status is NOT downgraded).
-	data.ForEachOutput(func(node string, out interface{}) {
-		if saveErr != nil {
-			return
-		}
-		enc, eerr := encodeOutput(node, out)
-		if eerr != nil {
-			saveErr = eerr // (iii-c): captured beside the encode, checked below.
-			return
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,'',?,1)
-			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET output=excluded.output, has_output=1`,
-			id, node, enc,
-		); err != nil {
-			saveErr = fmt.Errorf("insert output %q: %w", node, err)
-		}
-	})
-	if saveErr != nil {
-		return saveErr
-	}
-
-	// typed data_kv rows — mirror the FB type dispatch so Load reconstructs the SAME
-	// Go type (byte-identical Snapshot).
-	data.ForEach(func(k string, value interface{}) {
-		if saveErr != nil {
-			return
-		}
-		kind, iv, fv, sv, eerr := encodeKV(k, value)
-		if eerr != nil {
-			saveErr = eerr // (iii-c): captured beside the encode, checked below.
-			return
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)`,
-			id, k, kind, iv, fv, sv,
-		); err != nil {
-			saveErr = fmt.Errorf("insert data %q: %w", k, err)
-		}
-	})
-	if saveErr != nil {
-		return saveErr
-	}
-
-	// waits rows (M10 durable timer fireAt).
-	data.ForEachWait(func(node string, fireAt int64) {
-		if saveErr != nil {
-			return
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)`,
-			id, node, fireAt,
-		); err != nil {
-			saveErr = fmt.Errorf("insert wait %q: %w", node, err)
-		}
-	})
-	if saveErr != nil {
-		return saveErr
+	if err := writeFullRowsTx(ctx, tx, id, data); err != nil {
+		return err
 	}
 	rev, err := readJournalRev(ctx, tx, id)
 	if err != nil {
@@ -1003,5 +913,104 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 	delete(s.barrierGen, workflowID)
 	delete(s.ownRev, workflowID)
 	delete(s.shadowRev, workflowID)
+	return nil
+}
+
+// writeFullRowsTx writes the subordinate rows of a full save (nodes, outputs, data_kv, waits) in tx, after the caller
+// cleared them. Shared by the ordinary full save and the ledger-bearing one.
+func writeFullRowsTx(ctx context.Context, tx *sql.Tx, id string, data *WorkflowData) error {
+	// node rows (status + output). Output is encoded the SAME way the FB store does
+	// (a string passes through; anything else is JSON-marshalled) so the reloaded
+	// output is byte-identical.
+	var saveErr error
+	data.ForEachNodeStatus(func(node string, st NodeStatus) {
+		if saveErr != nil {
+			return
+		}
+		out, has := data.GetOutput(node)
+		enc := ""
+		if has {
+			e, eerr := encodeOutput(node, out)
+			if eerr != nil {
+				saveErr = eerr // (iii-c): captured beside the encode, checked below.
+				return
+			}
+			enc = e
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)`,
+			id, node, string(st), enc, boolToInt(has),
+		); err != nil {
+			saveErr = fmt.Errorf("insert node %q: %w", node, err)
+		}
+	})
+	if saveErr != nil {
+		return saveErr
+	}
+
+	// An output MAY exist for a node that has no explicit status entry. The FB store
+	// keeps outputs and nodeStatus as INDEPENDENT maps — an output-only node has NO
+	// status. Persist such a node with an EMPTY status sentinel ('') so Load restores
+	// only the output, never inventing a Pending status (which would redden fidelity vs
+	// the FB round-trip). Nodes already written above carry a real status and are left
+	// untouched by ON CONFLICT (their status is NOT downgraded).
+	data.ForEachOutput(func(node string, out interface{}) {
+		if saveErr != nil {
+			return
+		}
+		enc, eerr := encodeOutput(node, out)
+		if eerr != nil {
+			saveErr = eerr // (iii-c): captured beside the encode, checked below.
+			return
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,'',?,1)
+			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET output=excluded.output, has_output=1`,
+			id, node, enc,
+		); err != nil {
+			saveErr = fmt.Errorf("insert output %q: %w", node, err)
+		}
+	})
+	if saveErr != nil {
+		return saveErr
+	}
+
+	// typed data_kv rows — mirror the FB type dispatch so Load reconstructs the SAME
+	// Go type (byte-identical Snapshot).
+	data.ForEach(func(k string, value interface{}) {
+		if saveErr != nil {
+			return
+		}
+		kind, iv, fv, sv, eerr := encodeKV(k, value)
+		if eerr != nil {
+			saveErr = eerr // (iii-c): captured beside the encode, checked below.
+			return
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)`,
+			id, k, kind, iv, fv, sv,
+		); err != nil {
+			saveErr = fmt.Errorf("insert data %q: %w", k, err)
+		}
+	})
+	if saveErr != nil {
+		return saveErr
+	}
+
+	// waits rows (M10 durable timer fireAt).
+	data.ForEachWait(func(node string, fireAt int64) {
+		if saveErr != nil {
+			return
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)`,
+			id, node, fireAt,
+		); err != nil {
+			saveErr = fmt.Errorf("insert wait %q: %w", node, err)
+		}
+	})
+	if saveErr != nil {
+		return saveErr
+	}
 	return nil
 }

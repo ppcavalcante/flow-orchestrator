@@ -505,19 +505,12 @@ func (s *SQLiteStore) AttemptSummary(ctx context.Context, id, node string) (Atte
 	if err != nil {
 		return AttemptSummary{}, classifyTxErr("attempt summary", err)
 	}
-	if state < 1 || state > math.MaxUint8 {
-		return AttemptSummary{}, fmt.Errorf("%w: workflow %q node %q: attempt state %d is out of range", ErrCorruptData, id, node, state)
-	}
-	st := AttemptState(uint8(state)) //nolint:gosec // G115: bounded to 1..255 just above
-	if maxA < 1 || maxA > MaxDurableAttempts || used < 0 || used > maxA || reserved < 0 || reserved > used || !st.valid() ||
-		(st == AttemptStateOpen) != (reserved != 0) || (st == AttemptStateOpen && reserved != used) ||
-		(st == AttemptStateNever && used != 0) || (st == AttemptStateDeferred && next <= 0) || next < 0 ||
-		last < 0 || removed < 0 {
+	row, ok := decodeAttemptRow(maxA, used, reserved, state, next, 0)
+	if !ok || last < 0 || removed < 0 {
 		return AttemptSummary{}, fmt.Errorf("%w: workflow %q node %q: an inconsistent attempt summary", ErrCorruptData, id, node)
 	}
-	sum = AttemptSummary{WorkflowID: id, Node: node, PolicyVersion: version, MaxAttempts: uint32(maxA),
-		Used: uint32(used), State: st, Reserved: uint32(reserved), LastSequence: uint64(last),
-		RemovedThrough: uint64(removed)}
+	sum = AttemptSummary{WorkflowID: id, Node: node, PolicyVersion: version, MaxAttempts: row.maxAttempts,
+		Used: row.used, State: row.state, Reserved: row.reserved, LastSequence: uint64(last), RemovedThrough: uint64(removed)}
 	if sum.Used < sum.MaxAttempts {
 		sum.Remaining = sum.MaxAttempts - sum.Used
 	}

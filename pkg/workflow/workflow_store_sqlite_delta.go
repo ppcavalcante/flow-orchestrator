@@ -21,6 +21,7 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -106,7 +107,6 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	// invariant). Stage the O(Δ) shadow edits in a small pending list and apply them to `base`
 	// ONLY after a durable COMMIT. (Staging is O(Δ), NOT an O(N) clone-the-whole-shadow —
 	// that would reintroduce the O(N²)/level cost this phase exists to kill.)
-	var pending []shadowEdit
 
 	if err := s.barrierBeforeCommitLocked(ctx, id, f, true); err != nil {
 		return err
@@ -149,80 +149,9 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 		return err
 	}
 
-	// nodes: for each reported node, re-read its status + output from d. A node with NEITHER
-	// a status entry NOR an output is gone ⇒ DELETE; otherwise UPSERT the encoded row
-	// (mirroring shadowFromData's status/output/'' -sentinel rules exactly).
-	// ORDER IS LOAD-BEARING (ph69-fixtail-F1): nodes are processed BEFORE data_kv/waits below.
-	// TestSQLiteDelta_FailedTxnDoesNotAdvanceShadow's mid-txn-failure bite relies on this order
-	// (a node UPSERTs, then a later data row aborts). Reordering would weaken that guard — keep
-	// nodes first (also the F2 DB-rollback assertion backstops it).
-	for _, node := range changed.Nodes {
-		row, present, eerr := encNodeFromData(d, node)
-		if eerr != nil {
-			return eerr
-		}
-		if !present {
-			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM nodes WHERE workflow_id=? AND node_name=?`, id, node); err != nil {
-				return fmt.Errorf("%w: delete node %q: %w", ErrIO, node, err)
-			}
-			pending = append(pending, shadowEdit{dom: deltaNode, key: node, del: true})
-			continue
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)
-			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET status=excluded.status, output=excluded.output, has_output=excluded.has_output`,
-			id, node, row.status, row.output, boolToInt(row.hasOutput),
-		); err != nil {
-			return fmt.Errorf("upsert node %q: %w", node, err)
-		}
-		pending = append(pending, shadowEdit{dom: deltaNode, key: node, node: row})
-	}
-
-	// data_kv: re-read each reported key; absent ⇒ DELETE, else UPSERT the typed encoding.
-	for _, key := range changed.DataKeys {
-		value, ok := d.Get(key)
-		if !ok {
-			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM data_kv WHERE workflow_id=? AND key=?`, id, key); err != nil {
-				return fmt.Errorf("%w: delete data %q: %w", ErrIO, key, err)
-			}
-			pending = append(pending, shadowEdit{dom: deltaData, key: key, del: true})
-			continue
-		}
-		kind, iv, fv, sv, eerr := encodeKV(key, value)
-		if eerr != nil {
-			return eerr
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)
-			 ON CONFLICT(workflow_id, key) DO UPDATE SET kind=excluded.kind, i_val=excluded.i_val, f_val=excluded.f_val, s_val=excluded.s_val`,
-			id, key, kind, iv, fv, sv,
-		); err != nil {
-			return fmt.Errorf("upsert data %q: %w", key, err)
-		}
-		pending = append(pending, shadowEdit{dom: deltaData, key: key, kv: encKVRow{kind: kind, iv: iv, fv: fv, sv: sv}})
-	}
-
-	// waits: re-read each reported wait node; absent ⇒ DELETE (consumed via ClearWait), else UPSERT.
-	for _, node := range changed.WaitKeys {
-		fireAt, ok := d.GetWait(node)
-		if !ok {
-			if _, err := tx.ExecContext(ctx,
-				`DELETE FROM waits WHERE workflow_id=? AND node_name=?`, id, node); err != nil {
-				return fmt.Errorf("%w: delete wait %q: %w", ErrIO, node, err)
-			}
-			pending = append(pending, shadowEdit{dom: deltaWait, key: node, del: true})
-			continue
-		}
-		if err := journalWrite(ctx, tx,
-			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)
-			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET fire_at=excluded.fire_at`,
-			id, node, fireAt,
-		); err != nil {
-			return fmt.Errorf("upsert wait %q: %w", node, err)
-		}
-		pending = append(pending, shadowEdit{dom: deltaWait, key: node, wait: fireAt})
+	pending, err := writeDeltaRowsTx(ctx, tx, id, changed, d)
+	if err != nil {
+		return err
 	}
 
 	rev, err := readJournalRev(ctx, tx, id)
@@ -277,4 +206,87 @@ func encNodeFromData(d *WorkflowData, node string) (encNodeRow, bool, error) {
 		st = string(status)
 	}
 	return encNodeRow{status: st, output: enc, hasOutput: hasOut}, true, nil
+}
+
+// writeDeltaRowsTx writes the subordinate rows of a delta checkpoint (nodes, data_kv, waits) in tx and returns the shadow
+// edits to apply once it commits. Shared by the ordinary delta write and the ledger-bearing one.
+func writeDeltaRowsTx(ctx context.Context, tx *sql.Tx, id string, changed ChangeSet, d *WorkflowData) ([]shadowEdit, error) {
+	var pending []shadowEdit
+	// nodes: for each reported node, re-read its status + output from d. A node with NEITHER
+	// a status entry NOR an output is gone ⇒ DELETE; otherwise UPSERT the encoded row
+	// (mirroring shadowFromData's status/output/'' -sentinel rules exactly).
+	// ORDER IS LOAD-BEARING (ph69-fixtail-F1): nodes are processed BEFORE data_kv/waits below.
+	// TestSQLiteDelta_FailedTxnDoesNotAdvanceShadow's mid-txn-failure bite relies on this order
+	// (a node UPSERTs, then a later data row aborts). Reordering would weaken that guard — keep
+	// nodes first (also the F2 DB-rollback assertion backstops it).
+	for _, node := range changed.Nodes {
+		row, present, eerr := encNodeFromData(d, node)
+		if eerr != nil {
+			return nil, eerr
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM nodes WHERE workflow_id=? AND node_name=?`, id, node); err != nil {
+				return nil, fmt.Errorf("%w: delete node %q: %w", ErrIO, node, err)
+			}
+			pending = append(pending, shadowEdit{dom: deltaNode, key: node, del: true})
+			continue
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO nodes (workflow_id, node_name, status, output, has_output) VALUES (?,?,?,?,?)
+			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET status=excluded.status, output=excluded.output, has_output=excluded.has_output`,
+			id, node, row.status, row.output, boolToInt(row.hasOutput),
+		); err != nil {
+			return nil, fmt.Errorf("upsert node %q: %w", node, err)
+		}
+		pending = append(pending, shadowEdit{dom: deltaNode, key: node, node: row})
+	}
+
+	// data_kv: re-read each reported key; absent ⇒ DELETE, else UPSERT the typed encoding.
+	for _, key := range changed.DataKeys {
+		value, ok := d.Get(key)
+		if !ok {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM data_kv WHERE workflow_id=? AND key=?`, id, key); err != nil {
+				return nil, fmt.Errorf("%w: delete data %q: %w", ErrIO, key, err)
+			}
+			pending = append(pending, shadowEdit{dom: deltaData, key: key, del: true})
+			continue
+		}
+		kind, iv, fv, sv, eerr := encodeKV(key, value)
+		if eerr != nil {
+			return nil, eerr
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO data_kv (workflow_id, key, kind, i_val, f_val, s_val) VALUES (?,?,?,?,?,?)
+			 ON CONFLICT(workflow_id, key) DO UPDATE SET kind=excluded.kind, i_val=excluded.i_val, f_val=excluded.f_val, s_val=excluded.s_val`,
+			id, key, kind, iv, fv, sv,
+		); err != nil {
+			return nil, fmt.Errorf("upsert data %q: %w", key, err)
+		}
+		pending = append(pending, shadowEdit{dom: deltaData, key: key, kv: encKVRow{kind: kind, iv: iv, fv: fv, sv: sv}})
+	}
+
+	// waits: re-read each reported wait node; absent ⇒ DELETE (consumed via ClearWait), else UPSERT.
+	for _, node := range changed.WaitKeys {
+		fireAt, ok := d.GetWait(node)
+		if !ok {
+			if _, err := tx.ExecContext(ctx,
+				`DELETE FROM waits WHERE workflow_id=? AND node_name=?`, id, node); err != nil {
+				return nil, fmt.Errorf("%w: delete wait %q: %w", ErrIO, node, err)
+			}
+			pending = append(pending, shadowEdit{dom: deltaWait, key: node, del: true})
+			continue
+		}
+		if err := journalWrite(ctx, tx,
+			`INSERT INTO waits (workflow_id, node_name, fire_at) VALUES (?,?,?)
+			 ON CONFLICT(workflow_id, node_name) DO UPDATE SET fire_at=excluded.fire_at`,
+			id, node, fireAt,
+		); err != nil {
+			return nil, fmt.Errorf("upsert wait %q: %w", node, err)
+		}
+		pending = append(pending, shadowEdit{dom: deltaWait, key: node, wait: fireAt})
+	}
+
+	return pending, nil
 }
