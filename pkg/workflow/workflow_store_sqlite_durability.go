@@ -112,6 +112,19 @@ func SQLiteBatched(k uint) SQLiteOption {
 // of the FB WithDurabilityMode (which is FB-typed and cannot be reused).
 func WithSQLiteDurability(opt SQLiteOption) SQLiteOption { return opt }
 
+// dsnParams are the DSN parameters of the connection-local settings (see openSQLiteDB), in a fixed order.
+func (d sqliteDurability) dsnParams() string {
+	sync := "NORMAL"
+	if d.strict {
+		sync = "FULL"
+	}
+	p := "_pragma=busy_timeout(5000)&_pragma=synchronous(" + sync + ")&_pragma=fullfsync(1)"
+	if d.mp {
+		p += "&_txlock=immediate"
+	}
+	return p
+}
+
 // pragmas returns the PRAGMAs that realize the mode. WAL is used in BOTH modes (ph66/ph67
 // already use WAL); the mode differs in `synchronous`. fullfsync=1 in BOTH modes: it makes
 // EVERY fsync on the connection a real F_FULLFSYNC drive flush on darwin, so both Strict's

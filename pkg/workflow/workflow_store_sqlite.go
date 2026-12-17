@@ -275,6 +275,11 @@ type SQLiteStore struct {
 // decomposed schema. Single-writer connection (SetMaxOpenConns(1)) + busy_timeout.
 // Durability defaults to Strict (synchronous=FULL + fullfsync=1, power-loss-durable per
 // checkpoint); pass WithSQLiteDurability(SQLiteBatched(k)) to opt into group-commit (ph68).
+//
+// path is a file path, optionally with SQLite URI query options (for example "jobs.db?cache=private" or
+// "file:jobs.db?mode=rwc"). It may not carry _pragma options (ErrValidation): the store sets busy_timeout,
+// synchronous and fullfsync itself on every connection, and switches the database to WAL once, after its
+// engine-feature check. With WithMultiProcess, a _txlock option other than "immediate" is refused too.
 func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	ctx := context.Background()
 	dur := defaultDurability()
@@ -290,9 +295,8 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	// M16 C1: multi-process mode opens with _txlock=immediate so every BeginTx acquires the
 	// write lock UP FRONT. M15's default DEFERRED txns let two OS-process writers both BEGIN
 	// then deadlock on lock upgrade (proven in the ph73 spike); IMMEDIATE serializes them.
-	// The single-process path keeps the bare `path` DSN byte-for-byte unchanged (opt-in) — the
-	// mp branch appends only a HARDCODED DSN suffix, no external data.
-	db, err := openSQLiteDB(path, dur.mp, dur.driverName)
+	// Connection-local pragmas apply to every physical connection in both modes.
+	db, err := openSQLiteDB(path, dur)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open sqlite: %w", ErrIO, err)
 	}
@@ -302,7 +306,7 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	// busy_timeout first, then the durability-mode pragmas (journal_mode/synchronous/
 	// fullfsync). No FOREIGN KEY is declared — child-row cleanup is manual-by-design in
 	// Save's clean-overwrite loop + Delete — so foreign_keys is intentionally NOT set.
-	// M26: the engine-feature gate runs right after busy_timeout and BEFORE the durability pragmas and any DDL —
+	// M26: the engine-feature gate runs right after busy_timeout and BEFORE the persistent WAL change and any DDL —
 	// a binary that will refuse this store must not first change anything in it (journal_mode=WAL is persistent).
 	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=5000"); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path

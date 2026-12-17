@@ -19,6 +19,11 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   it was given can no longer reach the state the drive runs. `LevelExecution` is unchanged.
 
 **Fixed:**
+- **SQLite connection settings hold on every connection** (M26). `NewSQLiteStore` configured `busy_timeout`,
+  `synchronous` and `fullfsync` only on its first connection; one the pool opened later (after a driver error) ran at
+  SQLite's defaults — on darwin without `fullfsync`, so without the power-loss guarantee. The settings now apply to
+  every connection. A path may still carry SQLite URI options, but a `_pragma` option is refused (`ErrValidation`), as
+  is a `_txlock` other than `immediate` with `WithMultiProcess`; an empty path remains a temporary database.
 - **`WorkflowData.Clone` keeps a nested nil map or slice nil** (M26 R3d-2b). It used to copy one as an empty
   collection, so a value holding a JSON null came back from a copy (and from an `InMemoryStore` snapshot) as `{}` or
   `[]`. Empty collections are still copied as empty.

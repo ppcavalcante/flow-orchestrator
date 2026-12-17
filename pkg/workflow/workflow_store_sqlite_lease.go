@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -120,15 +121,43 @@ type ClaimStore interface {
 	Release(workflowID string, token FencingToken) error
 }
 
-// openSQLiteDB opens the modernc SQLite DB, adding the M16 `_txlock=immediate` DSN suffix in
-// multi-process mode (C1) and leaving the bare `path` DSN unchanged single-process. `path` is
-// the caller's own store-construction DB path (the same trust level as every M15 sql.Open in
-// this package); the mp branch appends only a hardcoded literal.
-func openSQLiteDB(path string, mp bool, driverName string) (*sql.DB, error) {
-	dsn := path
-	if mp {
-		dsn = path + "?_txlock=immediate"
+// openSQLiteDB opens the modernc SQLite DB. Its DSN carries the connection-local settings, which the driver applies to
+// EVERY connection it opens — so a connection the pool replaces (after a driver error, say) is configured exactly like
+// the first: busy_timeout, the durability mode's synchronous level, and fullfsync=1 (darwin's power-loss guarantee).
+// They change nothing in the database file, so they may precede the engine-feature check; the persistent
+// journal_mode=WAL is still set once, after it (NewSQLiteStore). Multi-process mode adds the M16 `_txlock=immediate`
+// (C1). Preserve existing queries. modernc only recognizes a query when the first
+// question mark comes after at least one byte, so use a file URI for a temporary
+// database or a literal filename starting with '?'.
+func openSQLiteDB(path string, dur sqliteDurability) (*sql.DB, error) {
+	sep := "?"
+	switch {
+	case path == "":
+		path = "file:"
+	case strings.HasPrefix(path, "?"):
+		path = "file:" + url.PathEscape(path)
+	case strings.Contains(path, "?"):
+		// The driver sorts all _pragma values and reads only the first
+		// _txlock. Appending our settings cannot override other values.
+		_, query, _ := strings.Cut(path, "?")
+		params, err := url.ParseQuery(query)
+		if err != nil {
+			return nil, fmt.Errorf("%w: malformed SQLite query", ErrValidation)
+		}
+		// The driver runs _pragma values on every connection, sorted (not in DSN order) and before the
+		// engine-feature check, so a caller's pragma could override the store's settings on a replaced connection
+		// or change the file (journal_mode) before a refused open. Classifying SQLite's pragma grammar safely is not
+		// worth it: every caller _pragma is refused. Other query options are kept.
+		if params.Has("_pragma") {
+			return nil, fmt.Errorf("%w: a SQLiteStore path may not carry _pragma options; the store sets its own connection settings", ErrValidation)
+		}
+		if dur.mp && params.Has("_txlock") && !strings.EqualFold(params.Get("_txlock"), "immediate") {
+			return nil, fmt.Errorf("%w: a multi-process SQLite store requires _txlock=immediate", ErrValidation)
+		}
+		sep = "&"
 	}
+	dsn := path + sep + dur.dsnParams()
+	driverName := dur.driverName
 	if driverName == "" {
 		driverName = "sqlite" // production default: the real modernc driver (unchanged).
 	}
