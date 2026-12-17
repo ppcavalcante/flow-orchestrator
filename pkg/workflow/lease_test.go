@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,10 +41,11 @@ func (noOpLocker) Acquire(_ context.Context, _ string) (func(), error) {
 
 // overlapProbe is an Action that detects whether two drives ever execute it
 // concurrently: it tracks the live in-flight count and records the maximum seen.
-// A widen-the-window sleep makes a real overlap observable.
+// Each invocation blocks until the test has observed both drives at rest.
 type overlapProbe struct {
 	inFlight    int32
 	maxInFlight int32
+	release     chan struct{}
 }
 
 func (p *overlapProbe) Execute(_ context.Context, _ *WorkflowData) error {
@@ -55,7 +56,7 @@ func (p *overlapProbe) Execute(_ context.Context, _ *WorkflowData) error {
 			break
 		}
 	}
-	time.Sleep(3 * time.Millisecond) // widen the overlap window
+	<-p.release
 	atomic.AddInt32(&p.inFlight, -1)
 	return nil
 }
@@ -64,24 +65,32 @@ func (p *overlapProbe) Execute(_ context.Context, _ *WorkflowData) error {
 // the maximum number of probe executions seen in flight at once.
 func driveTwiceConcurrently(t *testing.T, locker Locker) int32 {
 	t.Helper()
-	probe := &overlapProbe{}
-	w := newWorkflowForTest(NewInMemoryStore())
-	w.WorkflowID = "wf-lease"
-	if locker != nil {
-		w.WithLocker(locker)
-	}
-	require.NoError(t, w.addNode(newNode("n", probe)))
+	var maxInFlight int32
+	synctest.Test(t, func(t *testing.T) {
+		probe := &overlapProbe{release: make(chan struct{})}
+		w := newWorkflowForTest(NewInMemoryStore())
+		w.WorkflowID = "wf-lease"
+		if locker != nil {
+			w.WithLocker(locker)
+		}
+		require.NoError(t, w.addNode(newNode("n", probe)))
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			defer wg.Done()
-			_ = w.Execute(context.Background()) //nolint:errcheck // best-effort drive in the adversarial/concurrency harness; the property is no-panic/state-consistency, not this call’s error
-		}()
-	}
-	wg.Wait()
-	return atomic.LoadInt32(&probe.maxInFlight)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				defer wg.Done()
+				_ = w.Execute(context.Background()) //nolint:errcheck // best-effort drive in the adversarial/concurrency harness; the property is no-panic/state-consistency, not this call’s error
+			}()
+		}
+		// With the lease, the second drive blocks in Acquire. Without it,
+		// both drives reach the probe before either can save Completed.
+		synctest.Wait()
+		close(probe.release)
+		wg.Wait()
+		maxInFlight = atomic.LoadInt32(&probe.maxInFlight)
+	})
+	return maxInFlight
 }
 
 // TestLease_SerializesConcurrentDrives (acceptance #4): two concurrent drives of

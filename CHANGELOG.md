@@ -24,6 +24,24 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Formal models of queued ready-run settlement** (M26 R3e-2). `specs/M26ReadyQueue.tla` checks the settlement
+  table against adversarial drive outcomes and forged proofs, with two workers, takeovers, holds, the proving save
+  and its confirmation, probes and the cancellation redirect. Its invariants: cancellation beats success, a halt is
+  final, every terminal state has its cause, compensable work is never abandoned, a rollback settles only with a
+  valid proof from its own claim, the row and receipt match each settlement, stale claims never write, no forward
+  work after the marker, callers report only their own transition, and holds free their slot.
+  `specs/M26ReadyParent.tla` checks that a parent completes only with its own Done child's final result.
+  Eighteen seeded breaks and nine witnesses run in CI.
+- **Formal model of durable ready-node execution** (M26 R3e-1). A new TLA+ module, `specs/M26ReadyNodes.tla`, with
+  eight graph fixtures. Fourteen configurations check sixteen invariants. These include: no publication of an
+  in-flight status or data write; no launch after a durable halt; launch only on durable prerequisites; bounded
+  concurrency; no second run of a confirmed completion; acknowledgement only after confirmation; compensation only
+  for a durable genuine failure under a confirmed marker, in reverse dependency order, with an honest saved
+  outcome; and executed-dependency closure. The model covers process kills during and between drives, power loss
+  of an unsynced tail, failed syncs (the final checkpoint's included), and strict, batched and deferred stores.
+  Fourteen seeded breaks and fifteen reachability witnesses run in CI (`scripts/formal/run_tlc.sh`). The existing
+  models and their invariants are unchanged. The SIGKILL test now kills the process only after B and C are both
+  committed.
 - **Queued ready children** (M26 R3d-2d). A level parent's `AddSubWorkflowQueued` child whose type builds a
   `DurableReadyNodes` graph is now enqueued as a queued ready child, bound in the same transaction as its enqueue (a
   child id that already has a journal is refused and the enqueue rolls back), and run by queue dispatch like a ready

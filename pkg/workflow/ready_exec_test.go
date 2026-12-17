@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"os"
@@ -160,8 +161,8 @@ func TestReadyExec_CrashWorkerEntry(t *testing.T) {
 	_ = w.Execute(context.Background()) //nolint:errcheck // never returns: a blocks until the process is killed
 }
 
-// The acceptance across a real crash: B commits before A finishes; the process is killed; the restart skips B and
-// resumes A.
+// The acceptance across a real crash (the consumer's §3 evidence): A blocks; B and its dependent C both commit while
+// A still runs; the process is killed with both completions durable; the restart runs A alone, never B or C again.
 func TestReadyExec_KilledProcessResumesOnlyTheUnfinishedNode(t *testing.T) {
 	dir := t.TempDir()
 	db := filepath.Join(dir, "crash.db")
@@ -189,9 +190,20 @@ func TestReadyExec_KilledProcessResumesOnlyTheUnfinishedNode(t *testing.T) {
 		}
 		return len(b)
 	}
-	// c starts only after b's completion is committed and synced.
-	require.Eventually(t, func() bool { return count("c") > 0 && count("a") > 0 }, 30*time.Second, 10*time.Millisecond,
-		"the worker never reached c")
+	// Kill only once both chain completions are committed: read them over a separate read-only connection.
+	committed := func() bool {
+		raw, err := sql.Open("sqlite", "file:"+db+"?mode=ro")
+		if err != nil {
+			return false
+		}
+		defer raw.Close() //nolint:errcheck // read-only probe
+		var n int
+		err = raw.QueryRow(`SELECT COUNT(*) FROM nodes WHERE workflow_id = 'rw' AND node_name IN ('b', 'c') AND status = ?`,
+			string(Completed)).Scan(&n)
+		return err == nil && n == 2
+	}
+	require.Eventually(t, func() bool { return count("a") > 0 && committed() }, 30*time.Second, 10*time.Millisecond,
+		"b and c never both committed while a ran")
 	require.NoError(t, cmd.Process.Signal(syscall.SIGKILL))
 	_ = cmd.Wait() //nolint:errcheck // killed
 	killed = true
@@ -204,6 +216,7 @@ func TestReadyExec_KilledProcessResumesOnlyTheUnfinishedNode(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Execute(context.Background()))
 	assert.Equal(t, 1, count("b"), "b's confirmed completion is never run again")
+	assert.Equal(t, 1, count("c"), "c's confirmed completion is never run again")
 	assert.Equal(t, 2, count("a"), "a had not committed: it runs again")
 	for _, n := range []string{"a", "b", "c"} {
 		assert.Equal(t, Completed, readyStatus(t, s, n), n)

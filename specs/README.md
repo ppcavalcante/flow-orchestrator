@@ -393,3 +393,166 @@ over `pending`/`claimed` rows and require-key triggers), mutation-tested in
   `TestReclaim_CancelledRunMidRollbackIsResumedNotAbandoned`.
 - **`Atomic = FALSE` (the Split break) also skips receipts**: it shows that exclusion needs the atomic step or
   the unique index, not that receipts alone would be enough.
+
+## `M26ReadyNodes.tla` — M26 R3e-1 durable ready-node execution (`DurableReadyNodes`)
+
+A new, separate module: `Executor`, `DurableExecutor`, `DecomposedCheckpoint`, `M10DurableExecutor` and `MCM12Saga`
+are unchanged and keep their level invariants. (`DecomposedCheckpoint` and `MCM12Saga` are not in
+`scripts/formal/run_tlc.sh`; they are still run by hand as described above.)
+
+The model follows `executeReady` in `pkg/workflow/ready_exec.go`. One coordinator launches every node whose
+dependencies are resolved (`readyClassify`: ordinary edges accept a tolerated failure, success-only edges need
+`Completed`, a merge accepts `Bypassed` but needs one taken arm), up to `K`. An action's return is private and
+buffered; the coordinator accepts results one at a time, in any order. Each acceptance commits one transaction
+carrying the node's whole row group; on a hard failure the same transaction carries the skips and the saga's
+rollback marker. Every commit owes a barrier (Sync), and nothing is accepted, launched or acknowledged through it.
+A failed Sync stops the drive. A halted or interrupted drive checkpoints and syncs its final state before
+reporting, and that Sync can fail too. A new drive confirms what it loads and returns a persisted hard failure
+without running anything. A rollback runs each compensation, then saves the statuses (so a death before the save
+replays the compensation), in reverse dependency order, under a confirmed marker. A host interruption drains and
+publishes genuine results; interruption alone never arms a rollback, and a genuine failure in the drain outranks it.
+
+Durability: `log` is the sequence of committed transactions and `stable` its durable prefix. `Store` is `"strict"`
+(COMMIT is durable; the coordinator still waits for its Sync, which can fail), `"batched"` (the barrier confirms) or
+`"deferred"` (a process-local group checkpoint, lost by any crash until flushed). `Kill` is process death, during a
+drive or between drives: a WAL store keeps every commit. `Lose` is power loss: an unsynced suffix of whole
+transactions is lost, possibly none. Rows keep a node's original forward outcome when a compensation rewrites its
+status, and the run versions of its status and of its data, so a torn publication or a leaked data write is visible.
+A row stands for the node's owned data and output; a wait's due time and a choice's bypass of its arms ride in the
+same row group of the same transaction.
+
+Fixtures (`MCM26ReadyNodes.tla`, selected by `Fixture`): `pipe` (a ∥ b1 → b2), `halt`, `saga` (b2 fails; a and b1
+compensable, parallel), `chain` (p → q and p → f; f fails; p and q compensable, so q is undone first), `edges`,
+`choice` (choice + merge), `wide` (two roots, K = 1), `signal` (a consumer waits while other work runs). Fourteen
+positive configs check all sixteen invariants: `TypeOK`, `NoPublicationOfInFlightDelta` (status and data version),
+`NoLaunchAfterDurableHalt`, `LaunchOnlyOnSyncedPrereqs`, `BoundedConcurrency`, `NoDoubleConfirmedCompletion`,
+`ConfirmedRetained`, `AckImpliesConfirmed`, `NoCompensationForInterruption` (activation and every undo need a durable
+hard failure and a durable completion), `UndoOnlyAfterConfirmedMarker`, `HaltMarkerAgree` (on every log prefix),
+`ReverseOrder`, `NoUndoAfterConfirmedSave`, `HonestPartition`, `AtomicGroups` (every row) and `DependencyClosure`
+(executed nodes only, on both the visible and the durable state). The largest has 54,507 distinct states.
+
+### Why this is not theater — M26 R3e-1
+
+Each guard has a seeded break (`M26ReadyNodesBreak<Guard>.cfg`, that guard `FALSE`, only its target invariant
+checked), and each required situation has a reachability witness (`M26ReadyNodesW<Name>.cfg`, all guards on, the
+invariant `Not<Name>` negating the situation). `scripts/formal/run_tlc.sh` checks in CI that each one is reported
+violated under exactly that name.
+
+| seeded break | result |
+|---|---|
+| `SyncBarrier = FALSE` — launch through an unconfirmed commit | `LaunchOnlyOnSyncedPrereqs` |
+| `BaselineBarrier = FALSE` — a drive acts on what it loaded before confirming it | `LaunchOnlyOnSyncedPrereqs` |
+| `DurableHalt = FALSE` — recovery ignores a persisted hard failure | `NoLaunchAfterDurableHalt` |
+| `AckAfterSync = FALSE` — a consumed signal is acknowledged before its commit is confirmed | `AckImpliesConfirmed` |
+| `NoInterruptUndo = FALSE` — an interruption with committed debt arms a rollback | `NoCompensationForInterruption` |
+| `AtomicGroup = FALSE` — status and data commit in two transactions | `AtomicGroups` |
+| `MarkerWithHalt = FALSE` — the saga's hard failure and its marker commit in two transactions | `HaltMarkerAgree` |
+| `ClosureGuard = FALSE` — an unresolved dependency does not block a launch | `DependencyClosure` |
+| `PrivateDelta = FALSE` — a commit also carries another buffered result's data | `NoPublicationOfInFlightDelta` |
+| `KBound = FALSE` — launches ignore `K` | `BoundedConcurrency` |
+| `MarkerConfirmed = FALSE` — failed Syncs of the marker are ignored | `UndoOnlyAfterConfirmedMarker` |
+| `ResumeSkip = FALSE` — a loaded completion is run again | `NoDoubleConfirmedCompletion` |
+| `OrderGuard = FALSE` — an undo does not wait for its compensable dependent's | `ReverseOrder` |
+| `HonestComp = FALSE` — a failed compensation is saved as compensated | `HonestPartition` |
+
+Witnesses: `PipelineResume` (at the kill b1 and b2 are confirmed while a's action is still executing; the restart
+runs a alone; b1 and b2 ran once), `PrepublicationReplay` (an action that had returned but was never published runs
+again), `InterruptFailRollback` (interrupt → a sibling success accepted in the drain → genuine failure → kill after
+the confirmed marker, before any undo → recovered rollback of both), `LateSuccessUndone`, `InterruptResume` (a
+cooperatively stopped action replayed to completion, nothing undone), `HaltSurvivesSyncFail`, `FinalBarrierStops`,
+`LostTailReplay` (the completion lost with the tail runs again), `CrashBeforeAck` and `CrashAfterAck` (the next drive
+advances the consumer's dependent; the consumer ran once), `WaitAlongside`, `OrderedUndo`, `UnsavedUndoReplay` (a
+compensation run before a death and before its save runs again), `Edges`, `Merge`.
+
+**What this model does not cover** (checked by tests instead):
+
+- **Queue settlement, cancellation, takeover and parents** are R3e-2 (`M26ReadyQueue`). Only one drive runs at
+  a time here, under a fixed definition with no other writer; ownership loss is not modelled.
+- **Write sets and conflicting keys**: rows are per node. The overlap refusal and disjoint writes are tested in
+  `pkg/workflow/ready_*_test.go`.
+- **Derived skips** commit one node per transaction, and undos save at any point: finer than the code's
+  fixed-point and per-reverse-level commits.
+- **The real process kill**: `TestReadyExec_KilledProcessResumesOnlyTheUnfinishedNode` blocks A, waits until B and
+  C are both committed, kills the process with SIGKILL, and checks that the restart runs A alone.
+
+## `M26ReadyQueue.tla` and `M26ReadyParent.tla` — M26 R3e-2 settlement of queued ready runs
+
+New, separate modules; `WorkQueue` and the other models are unchanged. Scope: serialized committed database
+history and process death. Each action is one committed transaction or one read.
+
+**`M26ReadyQueue`** has one managed run (work_queue row, ready_runs facts, dispatch receipts), two workers, an
+operator's cancellation intent and another run competing for the one running slot.
+- A run is claimed from pending, taken over after a lease lapse, or reclaimed from a hold or park after its expiry,
+  under the cap. The drive's mode comes from the facts read at entry, in `enterQueuedLocked`'s order: a stored
+  rollback, a non-saga halt, a requested cancellation (cancellation-only, never forward), then forward. A
+  cancellation requested during an admitted drive is still honored at settlement.
+- The current claim makes fenced journal writes that renew its lease: forward work, a hard halt carrying the saga's
+  failure marker, arming the cancellation rollback, and undos. The proof is a final save (another fenced write)
+  followed by its confirmation under the same still-usable claim at that revision. A takeover between the two leaves
+  no proof, and the next claim proves again.
+- A settlement is ONE transaction. It samples the facts, decides with a first-match transcription of `decideReady`
+  (`Decide`), and writes the row and the receipt. A redirect writes nothing and runs one cancellation pass. A second
+  redirect falls back in a later transaction, under a fresh exact-claim check. A lost or unverifiable claim probes
+  only its own receipt.
+
+The drive's outcome and the proof it presents are **adversarial** (any outcome, any issued proof, or a forgery that
+differs in its claim, trigger or revision), so the table alone must protect every invariant. That cannot establish
+the drive's honesty: that Succeeded means every node completed, that a park has a real wait, that every compensable
+result is recorded and every undo ran before the proof. Those are assumptions at this boundary, modelled by
+`M26ReadyNodes`. `M26ReadyQueueHonest.cfg` and every witness use a restricted outcome set (`Honest`): outcomes the
+drive's mode and the facts allow, and a rolled-back outcome only with the claim's own issued proof. It still
+abstracts the engine.
+
+Each settlement, write and probe records a violation flag computed from the facts its transaction sampled and the
+row and receipt it WROTE, independently of `Decide`. Invariants: `CancelBeatsSuccess`, `HaltBeatsLateCancel`,
+`TerminalCause` (Failed, Done and Cancelled each have their cause; a rollback ends as its trigger says),
+`NoAbandonWithDebt`, `RollbackSettlesOnlyWithProof` (a terminal rollback only with a valid issued proof; a
+mismatched proof writes nothing), `NoTerminalWithRollbackOutstanding`, `SettlementWritesMatch` (the row and receipt
+match the disposition and are written only by the current claim over its open receipt: a hold is claimed, parked
+off the slot, with a fresh expiry, unchanged attempts and a LeftClaimed receipt; an ordinary park resets attempts
+and keeps the lease expiry it had; other receipts untouched), `NoStaleWriter`, `NoForwardAfterMarker`, `ReportIsOwnTransition`,
+`CapRespected`, `AtMostOneRedirect`. Positive configs: `M26ReadyQueue`, `M26ReadyQueueDeep`, `M26ReadyQueueNoSaga`
+(adversarial outcomes) and `M26ReadyQueueHonest`; the largest has 69,260 distinct states.
+
+| seeded break | result |
+|---|---|
+| `OneTxn = FALSE` — the cancellation intent is read before the settlement transaction | `CancelBeatsSuccess` |
+| `HaltFirst = FALSE` — the table skips the committed halt | `HaltBeatsLateCancel` |
+| `DebtGuard = FALSE` — exhausted retries or poison with compensable work fail | `NoAbandonWithDebt` |
+| `ProofRequired = FALSE` — a rolled-back outcome settles without a proof | `NoTerminalWithRollbackOutstanding` |
+| `ProofClaim`, `ProofTrig`, `ProofRev = FALSE` — one field of the proof is not compared | `RollbackSettlesOnlyWithProof` |
+| `UnavailableHold = FALSE` — an unavailable definition fails a run that is rolling back | `RollbackSettlesOnlyWithProof` |
+| `UnavailableCancel = FALSE` — an unavailable definition fails a requested run with no journal | `TerminalCause` |
+| `Fence = FALSE` — a superseded claim writes the journal | `NoStaleWriter` |
+| `SettleFence = FALSE` — a superseded claim settles while its successor's receipt is open | `SettlementWritesMatch` |
+| `OwnReceipt = FALSE` — a probe reports the row's current state | `ReportIsOwnTransition` |
+| `HoldCap = FALSE` — a held row is reclaimed while the slot is taken | `CapRespected` |
+| `HoldFrees = FALSE` — a hold keeps its running slot | `SettlementWritesMatch` |
+| `RedirectOnce = FALSE` — a second redirect runs another pass | `AtMostOneRedirect` |
+| `MarkerStops = FALSE` — a drive that loads the marker runs forward work | `NoForwardAfterMarker` |
+
+Witnesses (restricted outcome sets; each trace was read): `HoldThenSettle` (a real hold — retries exhausted with
+compensable work unfinished, LeftClaimed and parked — reclaimed after its expiry and settled), `HeldSlotBlocked`
+(another run takes the slot such a hold freed), `RedirectCancels` (a forward drive with a journal, entered before the
+cancellation, is redirected and its pass settles Cancelled), `Superseded`,
+`ShutdownCancelRecovery` (shutdown with committed debt and no cancellation → LeftClaimed → cancellation while the
+claim is left → a later claim enters cancellation-only, with no redirect, and settles Cancelled with its own valid
+proof), `TakeoverMidRollback` (compensable work committed before the cancellation; a later claim finishes the undo an earlier
+claim armed), `Reproved`
+(a final save taken over before confirmation; the next claim proves again).
+
+**`M26ReadyParent`** has a level parent awaiting a queued ready child. The child's row may already exist: the
+parent's own row (a replay), or one addressed elsewhere. `mine` stands for the whole compatibility predicate
+(parent, completion signal, input bytes; for a managed row also capability, type and pin); the individual
+comparisons are tested in Go. Each poll reads the child's queue state, then its journal; a child may fail after
+publishing its final result. `ParentVerdictMatchesChild`: the parent completes only with its own Done child's final
+result. `NoAwaitForeign`: a foreign row is never awaited. `StateFirst = FALSE` (journal read first) and
+`WinnerCheck = FALSE` (winner adopted unchecked) each falsify `ParentVerdictMatchesChild`; witnesses `Completes`
+and `RefusesForeign` (an actual foreign winner).
+
+**What these models do not cover** (checked by tests or assumed): renewals and heartbeats as separate actions
+(every fenced write renews); the probe's executed bit and an unreadable probe; a lost settlement response (the
+caller reports Unknown while the receipt stands); malformed facts (`Consistent` holds on every modelled history) and
+a trigger without its rollback flag (one enum); wake hints and mailbox delivery
+(`pkg/workflow/ready_child_review_test.go`); mixed-fleet legacy writers (`m26_mixed_fleet_test.go`); a done child
+whose retained result is missing (Go reports `ErrCorruptData`).
