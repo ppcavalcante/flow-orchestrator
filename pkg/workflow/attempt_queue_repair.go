@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -294,13 +293,11 @@ func (s *SQLiteStore) maturedParksLocked(ctx context.Context, tx *sql.Tx) (strin
 	}
 	// A long-lived handle may know more runs than SQLite permits bind
 	// variables. Bind one array and preserve arbitrary workflow ID bytes.
+	// Hex digits need no JSON escaping: the array is written directly (no recursing encoder).
 	words := make([]string, 0, len(ids))
 	for id := range ids {
-		words = append(words, hex.EncodeToString([]byte(id)))
+		words = append(words, `"`+hex.EncodeToString([]byte(id))+`"`)
 	}
-	encoded, err := json.Marshal(words)
-	if err != nil {
-		return "", nil, err
-	}
-	return " OR hex(work_queue.workflow_id) IN (SELECT upper(value) FROM json_each(?))", []any{string(encoded)}, nil
+	encoded := "[" + strings.Join(words, ",") + "]"
+	return " OR hex(work_queue.workflow_id) IN (SELECT upper(value) FROM json_each(?))", []any{encoded}, nil
 }
