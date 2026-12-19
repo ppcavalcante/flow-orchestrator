@@ -152,15 +152,26 @@ func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 	l.pending = nil
 	// Charge commit time to the delay without polling the wall clock.
 	decided := SystemClock().Now()
-	if err := fn(lw); err != nil {
+	err := fn(lw)
+	if err != nil && !errors.Is(err, errFullTxCleanup) {
 		return err
 	}
+	// The commit is confirmed even if restoring the connection failed.
 	l.rev = lw.committedRev
+	l.noteWritten(lw.ops, decided)
+	if lw.retire {
+		l.s.bounds.dropRun(l.auth.id)
+	}
+	if err != nil {
+		return err
+	}
 	for _, op := range lw.ops {
 		l.rows[op.node] = op.result()
-		if op.next == AttemptStateDeferred {
-			l.deadlines[op.node] = decided.Add(time.Duration(op.delay))
-		} else {
+		switch {
+		case op.kind == opRebase: // the deadline it had stays: a rebase never moves a live bound later
+		case op.next == AttemptStateDeferred:
+			l.deadlines[op.node], _ = l.s.bounds.bound(l.deferKey(op.node, op.expect.used))
+		default:
 			delete(l.deadlines, op.node)
 		}
 	}
@@ -189,42 +200,69 @@ func (l *durableLedger) isDue(node string, row attemptRow) bool {
 // executeDurableLocked is the durable direct drive (see the file comment): bind or reopen the run, read its validated
 // snapshot, reconcile, then drive forward or roll back. Caller holds the drive's locker; ctx carries the drive clock.
 func (w *Workflow) executeDurableLocked(ctx context.Context, resumable *resumableInvocation) error {
+	var tick Clock
+	if c, ok := clockFrom(ctx).(durableTickClock); ok && c.w == w {
+		// Consume this Tick's admission offer before the action context can
+		// reach a later drive, even on the same Workflow. Timers still see
+		// the pinned instant for this invocation.
+		tick = c.fixedClock
+		ctx = withClock(ctx, c.fixedClock)
+	}
+	o, err := w.openDurable(tick)
+	if err != nil {
+		return err
+	}
+	defer o.data.endDeltaCapture()
+	return w.driveDurable(ctx, o, resumable)
+}
+
+// openedDurable is a bound run ready to reconcile: its normalized snapshot (capturing changes), its ledger, and the
+// deferrals the clock contradicts.
+type openedDurable struct {
+	data   *WorkflowData
+	l      *durableLedger
+	rebase map[string]bool
+}
+
+// openDurable binds or reopens the run and reads its validated snapshot. Caller holds the drive's locker and ends the
+// returned data's delta capture.
+func (w *Workflow) openDurable(tick Clock) (*openedDurable, error) {
 	s, ok := w.Store.(*SQLiteStore)
 	if !ok || s == nil || s.dur.mp {
-		return fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore in this release", ErrValidation)
+		return nil, fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore in this release", ErrValidation)
 	}
 	if !w.dag.built {
-		return fmt.Errorf("%w: workflow %q", ErrDAGNotBuilt, w.WorkflowID)
+		return nil, fmt.Errorf("%w: workflow %q", ErrDAGNotBuilt, w.WorkflowID)
 	}
 	if err := w.dag.Validate(); err != nil {
-		return fmt.Errorf("workflow validation failed: %w", err)
+		return nil, fmt.Errorf("workflow validation failed: %w", err)
 	}
 	id := w.WorkflowID
 	rev, err := s.journalRevision(id)
 	if err != nil {
-		return fmt.Errorf("read the journal revision of %q: %w", id, err)
+		return nil, fmt.Errorf("read the journal revision of %q: %w", id, err)
 	}
 	if err := s.prepareDrive(id, driveFence{}); err != nil {
-		return err
+		return nil, err
 	}
 	// A binding is permanent. Validate a pre-existing, unbound seed first.
 	// bindLedgerRun checks the revision from before the load in its own transaction.
 	if rev > 0 {
 		bound, err := isAttemptBound(context.Background(), s.db, id)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !bound {
 			seed, err := s.Load(id)
 			if err != nil && !errors.Is(err, ErrNotFound) {
-				return err
+				return nil, err
 			}
 			if err == nil {
 				if err := w.checkGraphIdentity(seed); err != nil {
-					return err
+					return nil, err
 				}
 				if err := readyNormalizeBase(seed); err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
@@ -233,21 +271,21 @@ func (w *Workflow) executeDurableLocked(ctx context.Context, resumable *resumabl
 	digest := w.dag.DefinitionDigest()
 	auth, err := s.bindLedgerRun(driveFence{}, id, rev, digest, policies)
 	if err != nil {
-		return fmt.Errorf("bind %q to its attempt ledger: %w", id, err)
+		return nil, fmt.Errorf("bind %q to its attempt ledger: %w", id, err)
 	}
 	snap, err := s.readLedgerSnapshot(id, digest, policies)
 	if err != nil {
-		return fmt.Errorf("read the attempt ledger of %q: %w", id, err)
+		return nil, fmt.Errorf("read the attempt ledger of %q: %w", id, err)
 	}
 	if *snap.auth != *auth {
-		return fmt.Errorf("%w: workflow %q was rebound during its drive", ErrJournalChanged, id)
+		return nil, fmt.Errorf("%w: workflow %q was rebound during its drive", ErrJournalChanged, id)
 	}
 	data := snap.data
 	if err := w.checkGraphIdentity(data); err != nil {
-		return err
+		return nil, err
 	}
 	if err := readyNormalizeBase(data); err != nil {
-		return err
+		return nil, err
 	}
 	if w.MetricsConfig != nil {
 		data.attachMetricsFromConfig(w.MetricsConfig)
@@ -259,23 +297,20 @@ func (w *Workflow) executeDurableLocked(ctx context.Context, resumable *resumabl
 	}
 	l := &durableLedger{s: s, auth: auth, rev: snap.rev, rows: snap.attempts, policies: byName, live: live,
 		deadlines: make(map[string]time.Time), rnd: rand.Float64}
-	start := clockFrom(ctx).Now().UnixNano()
-	base := SystemClock().Now()
-	for name, row := range l.rows {
-		if row.state == AttemptStateDeferred {
-			// Subtract only when the difference is in [0, delay].
-			remaining := row.delay
-			if start >= row.nextEligible {
-				remaining = 0
-			} else if start > row.nextEligible-row.delay {
-				remaining = row.nextEligible - start
-			}
-			l.deadlines[name] = base.Add(time.Duration(remaining))
-		}
+	now := l.now()
+	start := now
+	if tick != nil {
+		start = tick.Now().UnixNano()
 	}
+	rebase := l.observeDeferrals(start, now, SystemClock().Now())
 	data.beginDeltaCapture()
-	defer data.endDeltaCapture()
-	if err := w.reconcileDurable(data, l); err != nil {
+	return &openedDurable{data: data, l: l, rebase: rebase}, nil
+}
+
+// driveDurable reconciles an opened run, then drives it forward or rolls it back, retiring it at a final exit.
+func (w *Workflow) driveDurable(ctx context.Context, o *openedDurable, resumable *resumableInvocation) error {
+	id, data, l := w.WorkflowID, o.data, o.l
+	if err := w.reconcileDurable(data, l, o.rebase); err != nil {
 		return fmt.Errorf("reconcile the attempts of %q: %w", id, err)
 	}
 	if data.IsRollingBack() {
@@ -343,7 +378,7 @@ func (w *Workflow) stoppingDurable(d *WorkflowData) bool {
 
 // reconcileDurable closes, before anything else is decided, every reservation a previous drive left open
 // (Interrupted{crash}), and under a stopping decision clears pending retries and retains blocking unknowns. One write.
-func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger) error {
+func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase map[string]bool) error {
 	stopping := w.stoppingDurable(d)
 	names := make([]string, 0, len(l.rows))
 	for name := range l.rows {
@@ -369,8 +404,14 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger) error {
 			}
 			l.add(op)
 		case AttemptStateDeferred:
-			if stopping {
+			switch {
+			case stopping:
 				w.closeDeferredDurable(d, l, name, row, now)
+			case rebase[name] && deferralSuspect(row, now):
+				// The wall clock went back since this attempt was deferred: rebase it once, from now (Rebased). The
+				// handle's monotonic bound set at entry is kept.
+				l.add(ledgerOp{kind: opRebase, node: name, expect: row, at: now})
+				d.SetWait(name, now+row.delay)
 			}
 		case AttemptStateIndeterminateBlocking:
 			if stopping {

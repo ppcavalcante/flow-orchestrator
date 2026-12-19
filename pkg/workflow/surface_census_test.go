@@ -241,6 +241,7 @@ var surfaceCensus = map[string]censusEntry{
 	"Workflow.DeliverAndResume()":        {sanctioned, "M19 public API"},
 	"Workflow.DueTimers()":               {sanctioned, "M20 public API"},
 	"Workflow.Tick()":                    {sanctioned, "M20 public API"},
+	"Workflow.RepairDeferred()":          {sanctioned, "M26 R4b-3c public API: durable maintenance (repair, no invocation)"},
 	"Workflow.GetMetrics()":              {sanctioned, "M18 read-model"},
 	"Workflow.WithClock()":               {sanctioned, "config setter"},
 	"Workflow.WithDefinitionMigration()": {sanctioned, "AUD-070 config setter: installs a definition-mismatch migration handler"},

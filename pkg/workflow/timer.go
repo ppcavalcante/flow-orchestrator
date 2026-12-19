@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 )
@@ -159,8 +160,13 @@ func (w *Workflow) DueTimers(now time.Time) ([]string, error) {
 		}
 		return nil, err
 	}
+	return w.dueTimersFrom(data, now), nil
+}
+
+// dueTimersFrom is shared with the durable Tick's validated journal snapshot.
+func (w *Workflow) dueTimersFrom(data *WorkflowData, now time.Time) []string {
 	if data == nil {
-		return nil, nil
+		return nil
 	}
 	nowNanos := now.UnixNano()
 
@@ -175,7 +181,7 @@ func (w *Workflow) DueTimers(now time.Time) ([]string, error) {
 		}
 	})
 	if len(candidates) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	// F2 BOUNDARY (DEC-M10-P36-F2 layer 2, defense-in-depth): a terminally-failed
@@ -184,7 +190,7 @@ func (w *Workflow) DueTimers(now time.Time) ([]string, error) {
 	// means the run failed; report no due timers so a host "tick all due" loop
 	// cannot drive a failed run to completed. (Single boundary point.)
 	if w.runHasHardFailure(data) {
-		return nil, nil
+		return nil
 	}
 
 	// F2 ROOT-CAUSE (DEC-M10-P36-F2 layer 1): a timer is due only if its node is
@@ -200,7 +206,7 @@ func (w *Workflow) DueTimers(now time.Time) ([]string, error) {
 			due = append(due, name)
 		}
 	}
-	return due, nil
+	return due
 }
 
 // runHasHardFailure reports whether the persisted run contains a hard
@@ -271,15 +277,20 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	}
 	defer release()
 
-	// M26 R4b-3b: a retired durable run is refused under the lease, before the no-work return below.
-	if s, ok := w.Store.(*SQLiteStore); ok && s != nil && w.durableDrive() {
-		if err := s.refuseRetiredNow(w.WorkflowID); err != nil {
-			return false, err
-		}
-	}
 	// M26 R3: a ready drive reads the checkpoint on disk, not one a deferring store still holds in memory.
 	if err := w.flushDeferredForReady(); err != nil {
 		return false, err
+	}
+	if w.durableDrive() {
+		s, ok := w.Store.(*SQLiteStore)
+		if !ok || s == nil {
+			return false, fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore", ErrValidation)
+		}
+		due, err := w.durableTickDue(s, now)
+		if err != nil || !due {
+			return false, err
+		}
+		return true, w.executeLocked(withClock(ctx, durableTickClock{fixedClock(now), w}))
 	}
 	due, err := w.DueTimers(now)
 	if err != nil {

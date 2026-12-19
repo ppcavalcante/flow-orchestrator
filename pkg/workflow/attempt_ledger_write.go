@@ -43,6 +43,7 @@ const (
 	opClose                                 // Open → the state its closing event leads to
 	opCloseDeferred                         // Deferred → Closed, no event: a durable stop clears a pending retry
 	opRetain                                // IndeterminateBlocking → IndeterminateRetained, no event: a later stop
+	opRebase                                // Deferred → Deferred from now, once per attempt, Rebased (M26 R4b-3c)
 )
 
 // attemptRow is a node's attempt summary as the drive read it: every operation compares all of it.
@@ -53,7 +54,9 @@ type attemptRow struct {
 	gen          int64
 	maxAttempts  uint32
 	nextEligible int64
-	delay        int64 // Stored bounded delay for resuming a Deferred row.
+	delay        int64  // Stored bounded delay for resuming a Deferred row.
+	decidedAt    int64  // a Deferred row's decision instant (next_eligible = decided_at + delay); 0 otherwise
+	rebasedFor   uint32 // the attempt a Deferred row was rebased for (once per attempt); 0 otherwise
 }
 
 // decodeAttemptRow checks a stored summary's columns at full width before narrowing them: the budget, a reservation
@@ -143,10 +146,27 @@ func (op ledgerOp) validate() error {
 		if e.state != AttemptStateIndeterminateBlocking || e.reserved != 0 {
 			return errLedgerOp(op, "only a blocking unknown outcome is retained")
 		}
+	case opRebase:
+		if e.state != AttemptStateDeferred || e.reserved != 0 || e.used == 0 || e.rebasedFor == e.used {
+			return errLedgerOp(op, "a rebase needs a deferred attempt not yet rebased")
+		}
+		if e.delay < int64(MinDurableRetryDelay) || e.delay > int64(MaxDurableRetryDelay) || e.decidedAt <= 0 ||
+			e.decidedAt > math.MaxInt64-e.delay || e.decidedAt+e.delay != e.nextEligible || op.at > math.MaxInt64-e.delay {
+			return errLedgerOp(op, "a rebase of an inconsistent deferral")
+		}
+		if !deferralSuspect(e, op.at) {
+			return errLedgerOp(op, "a rebase of a deferral the clock does not contradict")
+		}
 	default:
 		return errLedgerOp(op, "an unknown operation")
 	}
 	return nil
+}
+
+// deferralSuspect reports whether the wall clock at now contradicts a Deferred row: now is before its decision, or its
+// deadline is further away than its own delay (a regression since it was decided).
+func deferralSuspect(r attemptRow, now int64) bool {
+	return now < r.decidedAt || r.nextEligible-now > r.delay
 }
 
 // validateClose checks a close: the event, the state it leads to, and their fields agree. No refunds: the number is
@@ -208,11 +228,15 @@ func (op ledgerOp) result() attemptRow {
 		if op.next == AttemptStateDeferred {
 			r.nextEligible = op.at + op.delay
 			r.delay = op.delay
+			r.decidedAt = op.at
 		}
 	case opCloseDeferred:
 		r.state = AttemptStateClosed
 	case opRetain:
 		r.state = AttemptStateIndeterminateRetained
+	case opRebase:
+		r.state, r.delay, r.decidedAt, r.rebasedFor = AttemptStateDeferred, e.delay, op.at, e.used
+		r.nextEligible = op.at + e.delay
 	}
 	return r
 }
@@ -227,11 +251,10 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 	after := op.result()
 	state, used, reserved, next := after.state, after.used, after.reserved, after.nextEligible
 	var (
-		decidedAt, delay, rebaseFor int64
-		event                       AttemptKind
-		number                      uint32
-		reason                      InterruptReason
-		eventNext                   int64
+		event     AttemptKind
+		number    uint32
+		reason    InterruptReason
+		eventNext int64
 	)
 	switch op.kind {
 	case opReserve:
@@ -239,9 +262,10 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 	case opClose:
 		event, number, reason = op.event, e.reserved, op.reason
 		if op.next == AttemptStateDeferred {
-			decidedAt, delay = op.at, op.delay
 			eventNext = next
 		}
+	case opRebase:
+		event, number, eventNext = AttemptRebased, e.used, next // non-closing: the attempt it concerns
 	}
 	due := int64(math.MaxInt64) // only a reservation of a deferred attempt must be due
 	if op.kind == opReserve {
@@ -250,9 +274,11 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 	if err := execOneRow(ctx, tx, "attempt ledger "+op.node, `UPDATE node_attempts SET state = ?, used = ?,
 		reserved = ?, gen = gen + 1, decided_at = ?, delay = ?, next_eligible = ?, rebased_for = ?
 		WHERE workflow_id = ? AND node_name = ? AND state = ? AND used = ? AND reserved = ? AND gen = ?
-		  AND max_attempts = ? AND used <= max_attempts AND next_eligible = ? AND next_eligible <= ?`,
-		state, used, reserved, decidedAt, delay, next, rebaseFor,
-		id, op.node, e.state, e.used, e.reserved, e.gen, e.maxAttempts, e.nextEligible, due); err != nil {
+		  AND max_attempts = ? AND used <= max_attempts AND next_eligible = ? AND next_eligible <= ?
+		  AND decided_at = ? AND delay = ? AND rebased_for = ?`,
+		state, used, reserved, after.decidedAt, after.delay, next, after.rebasedFor,
+		id, op.node, e.state, e.used, e.reserved, e.gen, e.maxAttempts, e.nextEligible, due,
+		e.decidedAt, e.delay, e.rebasedFor); err != nil {
 		return err
 	}
 	if event == 0 {
@@ -879,7 +905,7 @@ func readAttemptRowsTx(ctx context.Context, tx *sql.Tx, id string, data *Workflo
 			return nil, fmt.Errorf("%w: workflow %q node %q: its journal does not match its attempt state", ErrCorruptData,
 				id, name)
 		}
-		row.delay = delay
+		row.delay, row.decidedAt, row.rebasedFor = delay, decided, uint32(rebased) //nolint:gosec // G115: rebased ∈ {0, used}, checked above
 		out[name] = row
 	}
 	if err := rows.Err(); err != nil {

@@ -321,20 +321,6 @@ func isAttemptBound(ctx context.Context, q rowQuerier, id string) (bool, error) 
 	return bound == 1, nil
 }
 
-// refuseRetiredNow refuses a drive of id once its binding is retired (M26 R4b-3b): before any early no-work return, so
-// a retired id reports ErrAttemptRunBound on every entry, also after its journal was deleted.
-func (s *SQLiteStore) refuseRetiredNow(id string) error {
-	var retired int
-	if err := s.db.QueryRowContext(context.Background(), `SELECT EXISTS (SELECT 1 FROM attempt_runs
-		WHERE workflow_id = ? AND active = 0)`, id).Scan(&retired); err != nil {
-		return classifyTxErr("attempt ledger", err)
-	}
-	if retired == 1 {
-		return fmt.Errorf("%w: workflow %q is retired: start new work under a fresh id", ErrAttemptRunBound, id)
-	}
-	return nil
-}
-
 // refuseAttemptBoundNow refuses op on id when it is bound to an attempt ledger: every drive of R4a, before it runs,
 // delivers, reads timers or claims anything. Membership never ends, so a later bind is still refused by the next
 // journal write. (No drive holds ledger authority in R4a; R4b's durable drive offers its own.)
