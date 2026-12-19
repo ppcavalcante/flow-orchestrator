@@ -460,6 +460,18 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: attempt ledger schema: %w", ErrIO, err)
 	}
+	// M26 R4d: after ready_runs and attempt_runs exist (fresh databases) and on every open of an upgraded one.
+	for _, m := range attemptQueueMigrations {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE "+m); err != nil && //nolint:gosec // G202: m is a hardcoded literal
+			!strings.Contains(err.Error(), "duplicate column name") {
+			db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+			return nil, fmt.Errorf("%w: %s migration: %w", ErrIO, m, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, attemptQueueSchema); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: attempt queue schema: %w", ErrIO, err)
+	}
 	// M16 (ph75): resolve the lease-liveness clock + TTL (defaults when unset). Lease liveness only.
 	clock := dur.clock
 	if clock == nil {

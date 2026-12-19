@@ -446,12 +446,14 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		                   OR (state='claimed'
 		                       AND EXISTS (SELECT 1 FROM leases l
 		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?)))
-		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)` +
+		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)
+		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.retry != 0 AND ? = 0)` +
 			hostClause + wantClause + typeClause + excludeClause + `
 		            ORDER BY enqueued_at LIMIT 1`
 		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then the host bind, then the
 		// specific-run bind (if any), then the type/exclude clauses.
-		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, readyCap), hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
+		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, readyCap, boolToInt(queuedRetryDispatch)),
+			hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
 
 		var (
 			wf, typ, state         string
@@ -658,12 +660,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
 				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1,
-				        ready_rev=ready_rev+?
+				        ready_rev=ready_rev+?, `+retryRevBump+`
 				 WHERE workflow_id=? AND state='pending'`,
 				unixNanoNow(), boolToInt(managed), wf)
 		} else { // wqClaimed reclaim — keep state, bump attempts + clear parked under the new token.
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1, ready_rev=ready_rev+?
+				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
 				 WHERE workflow_id=? AND state='claimed'`,
 				unixNanoNow(), boolToInt(managed), wf)
 		}

@@ -22,6 +22,7 @@ type ledgerAuthority struct {
 	id         string
 	generation uint64
 	digest     string
+	queued     bool // a queued durable run: its writes go under the queue claim (M26 R4d)
 }
 
 // attemptWrite is one ledger-bearing journal write: the authority, the revision of the journal snapshot the drive
@@ -431,7 +432,31 @@ func (s *SQLiteStore) directLedgerFence(ctx context.Context, tx *sql.Tx, id stri
 	return s.checkFencingLocked(ctx, tx, id, f)
 }
 
-// beginLedgerWriteTx checks, in tx, that lw may write: its authority's binding active, direct, of the same
+// ledgerFence admits a ledger write under f: a queued durable run's write only under its exact current queue claim
+// (which renews the lease and marks the run's sticky facts from d, as every queued journal write does), a direct run's
+// under directLedgerFence.
+func (s *SQLiteStore) ledgerFence(ctx context.Context, tx *sql.Tx, id string, f driveFence, a *ledgerAuthority,
+	d *WorkflowData) error {
+	if !a.queued {
+		return s.directLedgerFence(ctx, tx, id, f)
+	}
+	if f.queue != nil && d != nil && f.queue.factsOf == nil {
+		return fmt.Errorf("%w: a queued ledger checkpoint must derive ready facts", ErrValidation)
+	}
+	return s.checkQueueAuthorityLocked(ctx, tx, id, f, true, d)
+}
+
+// resolves reports whether lw applies a resolution request.
+func (lw *attemptWrite) resolves() bool {
+	for _, op := range lw.ops {
+		if op.kind == opResolve {
+			return true
+		}
+	}
+	return false
+}
+
+// beginLedgerWriteTx checks, in tx, that lw may write: its authority's binding active, of the same mode,
 // generation and definition, its anchor at rest, and the journal at the revision the drive read. It returns that
 // revision. The caller then opens the gap with openLedgerAnchorTx.
 func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int64, error) {
@@ -450,10 +475,30 @@ func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int6
 		return 0, classifyTxErr("attempt ledger authority", err)
 	}
 	switch {
-	case active != 1 || queued != 0 || gen < 1 || uint64(gen) != a.generation || digest != a.digest:
+	case active != 1 || queued != int64(boolToInt(a.queued)) || gen < 1 || uint64(gen) != a.generation || digest != a.digest:
 		return 0, fmt.Errorf("%w: workflow %q: this drive's attempt ledger authority is stale", ErrAttemptRunBound, a.id)
 	case anchor <= 0 || anchor != committed:
 		return 0, fmt.Errorf("%w: workflow %q: its anchor is not at rest", ErrCorruptData, a.id)
+	}
+	if a.queued && lw.retire {
+		return 0, fmt.Errorf("%w: a queued attempt binding retires only in settlement", ErrValidation)
+	}
+	if a.queued {
+		// Read the current discriminator and stop facts before marking any new facts from this write.
+		var retry, stopped bool
+		if err := tx.QueryRowContext(ctx, `SELECT r.retry = 1 AND r.capability = ?2 AND q.parent_id IS NULL,
+			r.halted != 0 OR q.cancel_requested IS NOT NULL OR w.rolling_back != 0
+			FROM ready_runs r JOIN work_queue q ON q.workflow_id = r.workflow_id
+			JOIN workflows w ON w.id = r.workflow_id WHERE r.workflow_id = ?1`, a.id, readyCapQueue).
+			Scan(&retry, &stopped); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, classifyTxErr("attempt ledger authority", err)
+		}
+		if !retry {
+			return 0, fmt.Errorf("%w: %q is missing its queued retry binding", ErrCorruptData, a.id)
+		}
+		if stopped && lw.resolves() {
+			return 0, errResolutionsChanged
+		}
 	}
 	pre, err := readJournalRev(ctx, tx, a.id)
 	if err != nil {
@@ -550,7 +595,7 @@ func checkLedgerChanges(ctx context.Context, tx *sql.Tx, id string, seen map[str
 // gap — or, retiring, retires the run in the same compare-and-swap. A run retires only with no attempt open, deferred or
 // blocking.
 func finishLedgerWriteTx(ctx context.Context, tx *sql.Tx, id string, lw *attemptWrite, changes []shadowEdit, full bool) error {
-	if lw.requests != nil {
+	if lw.requests != nil || (lw.auth.queued && lw.resolves()) {
 		now, err := pendingResolutionsTx(ctx, tx, id)
 		if err != nil {
 			return err
@@ -641,7 +686,7 @@ func (s *SQLiteStore) saveDeltaLedger(changed ChangeSet, d *WorkflowData, f driv
 		if err != nil {
 			return err
 		}
-		if err := s.directLedgerFence(ctx, tx, id, f); err != nil {
+		if err := s.ledgerFence(ctx, tx, id, f, lw.auth, d); err != nil {
 			return err
 		}
 		if err := openLedgerAnchorTx(ctx, tx, id, d, pre); err != nil {
@@ -663,6 +708,9 @@ func (s *SQLiteStore) saveDeltaLedger(changed ChangeSet, d *WorkflowData, f driv
 	}
 	lw.committedRev = rev
 	s.noteOwnRevLocked(id, rev)
+	if lw.auth.queued {
+		noteQueueRev(f, anchorRev{managed: true, pre: rev - 1})
+	}
 	for _, e := range pending {
 		e.applyTo(base)
 	}
@@ -689,7 +737,7 @@ func (s *SQLiteStore) saveLedger(d *WorkflowData, f driveFence, lw *attemptWrite
 		if err != nil {
 			return err
 		}
-		if err := s.directLedgerFence(ctx, tx, id, f); err != nil {
+		if err := s.ledgerFence(ctx, tx, id, f, lw.auth, d); err != nil {
 			return err
 		}
 		if err := openLedgerAnchorTx(ctx, tx, id, d, pre); err != nil {
@@ -726,6 +774,9 @@ func (s *SQLiteStore) saveLedger(d *WorkflowData, f driveFence, lw *attemptWrite
 	}
 	lw.committedRev = rev
 	s.noteOwnRevLocked(id, rev)
+	if lw.auth.queued {
+		noteQueueRev(f, anchorRev{managed: true, pre: rev - 1})
+	}
 	if sh, serr := shadowFromData(d); serr == nil {
 		s.setShadowLocked(id, sh, rev)
 	} else {
@@ -789,7 +840,7 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 			}
 			return err
 		}
-		if err := bindAttemptRunTx(ctx, tx, id, false, digest, nodes, unixNanoNow()); err != nil {
+		if err := bindAttemptRunTx(ctx, tx, id, false, digest, nodes, nil, unixNanoNow()); err != nil {
 			return err
 		}
 		if rev, err = readJournalRev(ctx, tx, id); err != nil {
@@ -971,24 +1022,35 @@ func readAttemptRowsTx(ctx context.Context, tx *sql.Tx, id string, data *Workflo
 		if err := rows.Scan(&name, &maxA, &used, &reserved, &state, &next, &gn, &decided, &delay, &rebased); err != nil {
 			return nil, classifyTxErr("attempt ledger read", err)
 		}
-		row, ok := decodeAttemptRow(maxA, used, reserved, state, next, gn)
+		row, ok := decodeTimedAttemptRow(maxA, used, reserved, state, next, gn, decided, delay, rebased)
 		status, _ := data.GetNodeStatus(name)
 		wait, hasWait := data.GetWait(name)
 		_, hasOutput := data.GetOutput(name)
-		validTime := decided == 0 && delay == 0 && rebased == 0
-		if row.state == AttemptStateDeferred {
-			validTime = decided > 0 && delay >= int64(MinDurableRetryDelay) && delay <= int64(MaxDurableRetryDelay) &&
-				decided <= math.MaxInt64-delay && decided+delay == next && (rebased == 0 || rebased == used)
-		}
-		if !ok || !validTime || (hasOutput && row.state != AttemptStateSucceeded) || !attemptNodeShapeOK(row.state, status, wait, hasWait, row.nextEligible) {
+		if !ok || (hasOutput && row.state != AttemptStateSucceeded) || !attemptNodeShapeOK(row.state, status, wait, hasWait, row.nextEligible) {
 			return nil, fmt.Errorf("%w: workflow %q node %q: its journal does not match its attempt state", ErrCorruptData,
 				id, name)
 		}
-		row.delay, row.decidedAt, row.rebasedFor = delay, decided, uint32(rebased) //nolint:gosec // G115: rebased ∈ {0, used}, checked above
 		out[name] = row
 	}
 	if err := rows.Err(); err != nil {
 		return nil, classifyTxErr("attempt ledger read", err)
 	}
 	return out, nil
+}
+
+// decodeTimedAttemptRow applies the same timing and rebase checks on reopen and in factory-free settlement.
+func decodeTimedAttemptRow(maxA, used, reserved, state, next, gen, decided, delay, rebased int64) (attemptRow, bool) {
+	row, ok := decodeAttemptRow(maxA, used, reserved, state, next, gen)
+	if !ok || row.state != AttemptStateDeferred {
+		return row, ok && decided == 0 && delay == 0 && rebased == 0
+	}
+	if decided <= 0 || delay < int64(MinDurableRetryDelay) || delay > int64(MaxDurableRetryDelay) ||
+		decided > math.MaxInt64-delay || decided+delay != next || (rebased != 0 && rebased != used) {
+		return attemptRow{}, false
+	}
+	row.delay, row.decidedAt = delay, decided
+	if rebased != 0 {
+		row.rebasedFor = row.used
+	}
+	return row, true
 }

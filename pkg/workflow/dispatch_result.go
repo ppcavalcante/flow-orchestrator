@@ -340,13 +340,13 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	switch want {
 	case DispositionDone, DispositionFailed, DispositionCancelled:
 		to := map[Disposition]string{DispositionDone: wqDone, DispositionFailed: wqFailed, DispositionCancelled: wqCancelled}[want]
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, to, now, readyBump, workflowID, int64(c.token))
 	case DispositionRequeued:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
 			 WHERE workflow_id=? AND state='claimed' AND attempts < ?`+fence, now, readyBump, workflowID, maxAttempts, int64(c.token))
 	case DispositionParked:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, workflowID, int64(c.token))
 	case DispositionLeftClaimed:
 		res, err = tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=? WHERE claim_seq=? AND disposition=0
@@ -366,7 +366,7 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 		// The row stops holding a running slot (a reclaim of a claimed∧parked row is cap-gated, like a re-driving
 		// parked child); attempts, state, key and lease owner are kept; the lease expiry restarts from now, so the
 		// held run is not immediately reclaimable ahead of other work. Each write changes exactly this claim's row.
-		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1
+		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1, `+retryRevBump+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, err
 		}

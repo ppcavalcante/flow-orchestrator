@@ -249,7 +249,7 @@ func bindForTest(t *testing.T, s *SQLiteStore, id string, nodes ...attemptNodePo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	require.NoError(t, s.fullTxLocked(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
-		return bindAttemptRunTx(ctx, tx, id, false, "digest", nodes, time.Unix(100, 0).UnixNano())
+		return bindAttemptRunTx(ctx, tx, id, false, "digest", nodes, nil, time.Unix(100, 0).UnixNano())
 	}))
 }
 
@@ -294,7 +294,7 @@ func TestAttemptLedger_BindCreatesNeverRowsAndAnAnchor(t *testing.T) {
 
 	s.mu.Lock()
 	err = s.fullTxLocked(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
-		return bindAttemptRunTx(ctx, tx, "wf", false, "digest", []attemptNodePolicy{nodeA}, 1)
+		return bindAttemptRunTx(ctx, tx, "wf", false, "digest", []attemptNodePolicy{nodeA}, nil, 1)
 	})
 	s.mu.Unlock()
 	require.ErrorIs(t, err, ErrAttemptRunBound, "an id is bound once")

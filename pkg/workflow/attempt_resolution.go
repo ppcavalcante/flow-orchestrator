@@ -184,6 +184,16 @@ func checkResolvableTx(ctx context.Context, tx *sql.Tx, id, node string, attempt
 	if rolling != 0 {
 		return 0, fmt.Errorf("%w: workflow %q is rolling back: its unknown outcomes are retained", ErrValidation, id)
 	}
+	var stopping int
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM work_queue WHERE workflow_id = ?1 AND cancel_requested IS NOT NULL)
+		OR EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?1 AND halted = 1)`, id).Scan(&stopping); err != nil {
+		return 0, classifyTxErr("resolution request", err)
+	}
+	if stopping != 0 { // M26 R4d (S4): the cancellation or halt retains its unknown outcomes
+		return 0, fmt.Errorf("%w: workflow %q is being cancelled or has halted: its unknown outcomes are retained",
+			ErrValidation, id)
+	}
 	var state, used, reserved, maxA, waiting int64
 	var status sql.NullString
 	err = tx.QueryRowContext(ctx, `SELECT a.state, a.used, a.reserved, a.max_attempts,

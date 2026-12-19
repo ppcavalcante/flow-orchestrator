@@ -14,7 +14,7 @@ func reviewBind(s *SQLiteStore, id string, policies ...attemptNodePolicy) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.fullTxLocked(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
-		return bindAttemptRunTx(ctx, tx, id, false, "digest", policies, 42)
+		return bindAttemptRunTx(ctx, tx, id, false, "digest", policies, nil, 42)
 	})
 }
 

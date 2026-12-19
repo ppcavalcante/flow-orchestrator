@@ -409,15 +409,19 @@ type attemptNodePolicy struct {
 // nothing, before any effect. Every write is read back or counted. Refused: an id ever bound (active: already bound;
 // retired: never reused), an id a queue owns (a work_queue row or a ready run), a journal with progress (only a fresh
 // or data-only seed is adopted), a journal of another definition, and an existing anchor with no journal revision (a
-// journal from before M26, which cannot prove one write). Queued binding is not available in R4a.
+// journal from before M26, which cannot prove one write).
+//
+// queued (M26 R4d): the queued durable run's first binding, called by bindQueuedDurable after it verified the claim
+// and bound the ready row. The queue row is expected, the journal must not exist at all, and seed (the run's validated
+// queued input, or nil) is written in the same gap as the anchor, so a kill after binding keeps the input.
 //
 // Mixed versions: a handle of a binary from before R4a does not check attempt membership before it runs actions; the
 // anchor triggers refuse its journal writes, but not the action it already ran. Quiesce such drivers of an id before
 // binding it.
 func bindAttemptRunTx(ctx context.Context, tx *sql.Tx, id string, queued bool, digest string, nodes []attemptNodePolicy,
-	now int64) error {
-	if queued {
-		return fmt.Errorf("%w: queued durable retries are not available yet", errDurableRetryUnavailable)
+	seed *WorkflowData, now int64) error {
+	if seed != nil && !queued {
+		return fmt.Errorf("%w: only a queued binding writes its seed", ErrValidation)
 	}
 	if err := validateWorkflowID(id); err != nil {
 		return err
@@ -433,20 +437,25 @@ func bindAttemptRunTx(ctx context.Context, tx *sql.Tx, id string, queued bool, d
 		}
 		seen[p.node] = true
 	}
-	var bound, queuedRow, progress int
+	var bound, queuedRow, progress, journal int
 	if err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ?1),
 		EXISTS (SELECT 1 FROM work_queue WHERE workflow_id = ?1) OR EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?1),
 		EXISTS (SELECT 1 FROM workflows WHERE id = ?1 AND (rolling_back != 0 OR trigger_cause != 0))
 		  OR EXISTS (SELECT 1 FROM nodes WHERE workflow_id = ?1 AND (status NOT IN ('pending', '') OR has_output != 0))
-		  OR EXISTS (SELECT 1 FROM waits WHERE workflow_id = ?1)`, id).Scan(&bound, &queuedRow, &progress); err != nil {
+		  OR EXISTS (SELECT 1 FROM waits WHERE workflow_id = ?1),
+		EXISTS (SELECT 1 FROM workflows WHERE id = ?1) OR EXISTS (SELECT 1 FROM nodes WHERE workflow_id = ?1)
+		  OR EXISTS (SELECT 1 FROM data_kv WHERE workflow_id = ?1) OR EXISTS (SELECT 1 FROM waits WHERE workflow_id = ?1)`,
+		id).Scan(&bound, &queuedRow, &progress, &journal); err != nil {
 		return classifyTxErr("attempt ledger binding", err)
 	}
 	switch {
 	case bound != 0:
 		return fmt.Errorf("%w: workflow %q is already bound (or retired)", ErrAttemptRunBound, id)
-	case queuedRow != 0:
+	case queuedRow != 0 && !queued:
 		return fmt.Errorf("%w: workflow %q is a queued run; a direct drive cannot bind it", ErrValidation, id)
+	case queued && journal != 0:
+		return fmt.Errorf("%w: queued run %q already has a journal; only a fresh queued run is bound", ErrValidation, id)
 	case progress != 0:
 		return fmt.Errorf("%w: workflow %q has already started; only a fresh or data-only seed can be bound", ErrValidation, id)
 	}
@@ -495,8 +504,9 @@ func bindAttemptRunTx(ctx context.Context, tx *sql.Tx, id string, queued bool, d
 			ErrValidation, id)
 	}
 	if err := execOneRow(ctx, tx, "bind the attempt ledger", `INSERT INTO attempt_runs (workflow_id, generation, queued,
-		digest, active, committed_rev, bound_at) VALUES (?, 1, 0, ?, 1, ?, ?)`, id, digest, rev, now); err != nil {
-		return err
+		digest, active, committed_rev, bound_at, node_count, manifest) VALUES (?, 1, ?, ?, 1, ?, ?, ?, ?)`,
+		id, boolToInt(queued), digest, rev, now, len(nodes), attemptManifest(nodes)); err != nil {
+		return attemptBoundErr("bind the attempt ledger", err)
 	}
 	if anchored {
 		if err := openAttemptGap(ctx, tx, id); err != nil {
@@ -509,6 +519,11 @@ func bindAttemptRunTx(ctx context.Context, tx *sql.Tx, id string, queued bool, d
 		}
 		if err := checkAnchorRevLocked(ctx, tx, id, anchorRev{managed: true, pre: pre}); err != nil {
 			return err
+		}
+	}
+	if seed != nil {
+		if err := writeFullRowsTx(ctx, tx, id, seed); err != nil {
+			return attemptBoundErr("write the queued seed", err)
 		}
 	}
 	for _, p := range nodes {
