@@ -589,28 +589,69 @@ func decideReady(f readyFacts, o readyOutcome, proven bool, maxAttempts int) (Di
 	}
 }
 
+// decideReadyDurable is decideReady with a queued durable run's obligations (M26 R4d, S5), in order: unreadable or
+// inconsistent claim facts write nothing; with the exact claim, an inconsistent ledger or an Open reservation is a
+// protected hold; the R3 halt, rollback and cancellation precedence (a cancellation beats a forward park), proof match
+// and one-pass redirect are kept; a forward park keeps every wake (deferred, blocking and late pending requests alone
+// never force a hold); and no other disposition (terminal, requeued, or a plain left-claimed shutdown or fallback) is
+// allowed while anything is owed: those are held.
+// A run without obligations (ob.bound false, or nothing owed) is decided exactly as decideReady.
+func decideReadyDurable(f readyFacts, o readyOutcome, proven bool, maxAttempts int, ob attemptObligations,
+	obErr error) (Disposition, error) {
+	if err := checkReadyConsistent(f); err != nil {
+		return DispositionUnknown, err
+	}
+	switch {
+	case obErr != nil: // ErrCorruptData: the ledger, not the claim, is inconsistent
+		return DispositionUnknown, errSettleBlocked
+	case ob.retired: // an exact open claim cannot coexist with an already retired binding
+		return DispositionUnknown, errSettleBlocked
+	case ob.open > 0:
+		return DispositionUnknown, errSettleBlocked
+	}
+	d, err := decideReady(f, o, proven, maxAttempts) // halt, rollback and cancellation precedence; the one-pass redirect
+	if err != nil {
+		return d, err
+	}
+	switch d {
+	case DispositionDone, DispositionFailed, DispositionCancelled, DispositionLeftClaimed, DispositionRequeued:
+		if ob.any() { // only a park keeps its obligations as wakes
+			return DispositionUnknown, errSettleBlocked
+		}
+	}
+	return d, nil
+}
+
 // decideReadyLocked decides a managed run's settlement inside the settlement transaction: c must be the exact open
 // claim, a proof must match c, the stored trigger and the current journal revision.
-func decideReadyLocked(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, rs *readySettle) (Disposition, error) {
+func decideReadyLocked(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, rs *readySettle) (Disposition, bool, error) {
 	if err := checkExactClaimLocked(ctx, tx, workflowID, c); err != nil {
-		return DispositionUnknown, err
+		return DispositionUnknown, false, err
 	}
 	f, ok, err := readReadyFacts(ctx, tx, workflowID)
 	if err != nil {
-		return DispositionUnknown, err
+		return DispositionUnknown, false, err
 	}
 	if !ok {
-		return DispositionUnknown, fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
+		return DispositionUnknown, false, fmt.Errorf("%w: %q is not a queued ready run", ErrValidation, workflowID)
 	}
 	proven := false
 	if p := rs.proof; p != nil {
 		if rs.outcome != readyRolledBack {
-			return DispositionUnknown, fmt.Errorf("%w: ready settlement of %q: a proof without a rollback outcome", ErrValidation, workflowID)
+			return DispositionUnknown, false, fmt.Errorf("%w: ready settlement of %q: a proof without a rollback outcome", ErrValidation, workflowID)
 		}
 		if p.claim != c || p.trigger != f.trigger || !f.rollingBack || p.journalRev != f.journalRev {
-			return DispositionUnknown, fmt.Errorf("%w: ready settlement of %q: the rollback proof does not match the run", ErrCorruptData, workflowID)
+			return DispositionUnknown, false, fmt.Errorf("%w: ready settlement of %q: the rollback proof does not match the run", ErrCorruptData, workflowID)
 		}
 		proven = true
 	}
-	return decideReady(f, rs.outcome, proven, rs.maxAttempts)
+	// M26 R4d (S5): a queued durable run's obligations, read in this transaction from its ledger.
+	ob, obErr := readAttemptObligationsTx(ctx, tx, workflowID)
+	if obErr != nil && !errors.Is(obErr, ErrCorruptData) {
+		return DispositionUnknown, false, obErr // unreadable: no write
+	}
+	d, err := decideReadyDurable(f, rs.outcome, proven, rs.maxAttempts, ob, obErr)
+	// Corruption can leave the reader unable to return a binding. The hold
+	// still belongs to the FULL runner, even when its pre-read missed the row.
+	return d, ob.bound || obErr != nil, err
 }

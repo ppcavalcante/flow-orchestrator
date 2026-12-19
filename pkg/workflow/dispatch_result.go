@@ -231,28 +231,93 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// M26 R4d (S6): a queued durable run settles in one FULL transaction (its terminal settlement retires the binding).
+	// The pre-read picks the runner; the body rechecks it in its own transaction.
+	full := rs != nil && !rs.probe && s.retryRunLocked(ctx, workflowID)
+	var (
+		got     Disposition
+		release bool
+	)
+	run := func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		got, release, err = s.settleTx(ctx, tx, workflowID, c, want, maxAttempts, executed, rs, full)
+		if err == nil {
+			if f := s.settleFaultForTest; f != nil {
+				err = f("commit") // a failed write: rolled back, nothing recorded
+			}
+		}
+		return err
+	}
+	err := s.settleRunLocked(ctx, full, run)
+	if errors.Is(err, errSettleNeedsFull) && !full {
+		full = true
+		err = s.settleRunLocked(ctx, full, run)
+	}
+	if err != nil {
+		return DispositionUnknown, err
+	}
+	if release && s.tokenState[workflowID] == c.token {
+		delete(s.tokenState, workflowID)
+		delete(s.claimSeqs, workflowID)
+	}
+	if f := s.settleFaultForTest; f != nil {
+		if err := f("ack"); err != nil {
+			return DispositionUnknown, err // a lost acknowledgement: recorded, but the caller cannot know
+		}
+	}
+	return got, nil
+}
+
+// errSettleNeedsFull: the run became a queued durable run after the runner was chosen; settle again at FULL.
+var errSettleNeedsFull = errors.New("settle: a queued durable run settles at FULL")
+
+// retryRunLocked reports whether workflowID is a queued durable run (the discriminator only ever rises).
+func (s *SQLiteStore) retryRunLocked(ctx context.Context, workflowID string) bool {
+	var retry int
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT retry FROM ready_runs WHERE workflow_id = ?), 0)`, workflowID).Scan(&retry) //nolint:errcheck // a failed read picks the plain runner; the body rechecks
+	return retry == 1
+}
+
+// settleRunLocked runs one settlement transaction: FULL (pinned, synchronous FULL; a commit whose mode restore failed
+// is still a confirmed commit) or plain.
+func (s *SQLiteStore) settleRunLocked(ctx context.Context, full bool, fn func(context.Context, *sql.Tx) error) error {
+	if full {
+		err := s.fullTxLocked(ctx, fn)
+		if errors.Is(err, errFullTxCleanup) {
+			return nil // committed and confirmed; the next FULL transaction sets the mode again
+		}
+		return err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return DispositionUnknown, classifyTxErr("settle begin", err)
+		return classifyTxErr("settle begin", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			tx.Rollback() //nolint:errcheck,gosec // best-effort; the real error is already returned
-		}
-	}()
+	defer tx.Rollback() //nolint:errcheck,gosec // also releases the transaction on panic, harmless after commit
+	if err := fn(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return classifyTxErr("settle commit", err)
+	}
+	return nil
+}
+
+// settleTx is settle's transaction body: it returns the settled disposition and whether the claim's lease was
+// released. Any error leaves the transaction to be rolled back.
+func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, want Disposition,
+	maxAttempts int, executed bool, rs *readySettle, full bool) (Disposition, bool, error) {
 
 	// M26 R3d-2a: a queued ready run settles only through its queue drive's settleReadyClaim, and only it. Read in
 	// this transaction, before anything is written.
 	managed, err := isReadyManaged(ctx, tx, workflowID)
 	if err != nil {
-		return DispositionUnknown, err
+		return DispositionUnknown, false, err
 	}
 	switch {
 	case managed && rs == nil:
-		return DispositionUnknown, readyManagedError("settle", workflowID)
+		return DispositionUnknown, false, readyManagedError("settle", workflowID)
 	case !managed && rs != nil && !rs.probe: // a probe asks about supersession only (R3d-2c: a first bind's takeover)
-		return DispositionUnknown, fmt.Errorf("%w: a ready settlement of %q, which is not a queued ready run", ErrValidation, workflowID)
+		return DispositionUnknown, false, fmt.Errorf("%w: a ready settlement of %q, which is not a queued ready run", ErrValidation, workflowID)
 	}
 	readyBump := boolToInt(managed) // every authorized change of a managed row bumps its discriminator by one
 	// c must name a claim of THIS workflow: its receipt carries the workflow and the token (M26 R3d-2a review — a
@@ -260,10 +325,10 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	var mine int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM dispatch_receipts WHERE claim_seq = ? AND workflow_id = ? AND token = ?)`,
 		int64(c.seq), workflowID, int64(c.token)).Scan(&mine); err != nil { //nolint:gosec // a claim sequence fits int64
-		return DispositionUnknown, classifyTxErr("settle claim receipt", err)
+		return DispositionUnknown, false, classifyTxErr("settle claim receipt", err)
 	}
 	if mine != 1 {
-		return DispositionUnknown, fmt.Errorf("%w: settle %q: claim %d is not a claim of this workflow", ErrValidation, workflowID, c.seq)
+		return DispositionUnknown, false, fmt.Errorf("%w: settle %q: claim %d is not a claim of this workflow", ErrValidation, workflowID, c.seq)
 	}
 
 	var (
@@ -273,7 +338,7 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	)
 	if err := tx.QueryRowContext(ctx, `SELECT (SELECT MAX(claim_seq) FROM dispatch_receipts WHERE workflow_id=?),
 		(SELECT fencing_token FROM leases WHERE workflow_id=?)`, workflowID, workflowID).Scan(&latest, &leaseToken); err != nil {
-		return DispositionUnknown, classifyTxErr("settle current claim", err)
+		return DispositionUnknown, false, classifyTxErr("settle current claim", err)
 	}
 	if leaseToken.Int64 > int64(c.token) || latest.Int64 > seq {
 		// A newer claim exists: proven loss of ownership — confirmed from c's own receipt, which the newer claim's token
@@ -281,18 +346,20 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 		// closed otherwise was already settled by c (a stale repeat): nothing to do.
 		var disp int
 		if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&disp); err != nil {
-			return DispositionUnknown, classifyTxErr("settle superseded receipt", err)
+			return DispositionUnknown, false, classifyTxErr("settle superseded receipt", err)
 		}
-		switch Disposition(disp) { //nolint:gosec // a stored enum
-		case DispositionSuperseded:
-		case DispositionUnknown:
-			return DispositionUnknown, fmt.Errorf("%w: receipt %d of %q is open behind a newer claim", ErrCorruptData, seq, workflowID)
+		switch {
+		case !validReceiptDisposition(disp):
+			return DispositionUnknown, false, fmt.Errorf("%w: receipt %d has invalid disposition %d", ErrCorruptData, seq, disp)
+		case disp == int(DispositionSuperseded):
+		case disp == int(DispositionUnknown):
+			return DispositionUnknown, false, fmt.Errorf("%w: receipt %d of %q is open behind a newer claim", ErrCorruptData, seq, workflowID)
 		default:
-			return DispositionUnknown, errNotSettled
+			return DispositionUnknown, false, errNotSettled
 		}
 		if executed { // at most record that c executed (never lowered)
 			if err := execOne(ctx, tx, `UPDATE dispatch_receipts SET executed=1 WHERE claim_seq=?`, seq); err != nil {
-				return DispositionUnknown, err
+				return DispositionUnknown, false, err
 			}
 		}
 		if s.metrics != nil {
@@ -301,37 +368,38 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 				s.metrics.incFenceRejections()
 			}
 		}
-		if err := s.commitSettle(tx); err != nil {
-			return DispositionUnknown, err
-		}
-		committed = true
-		return DispositionSuperseded, nil
+		return DispositionSuperseded, false, nil
 	}
 
 	if rs != nil && rs.probe {
 		// M26 R3d-2b: a drive that lost (or could not verify) its claim only learns whether it was superseded; a claim
 		// still current here keeps its open receipt and lease — nothing is written (the deferred rollback).
-		return DispositionUnknown, errClaimStillCurrent
+		return DispositionUnknown, false, errClaimStillCurrent
 	}
 
 	// A claim settles once: one whose receipt is already closed (e.g. parked) settles nothing more.
 	var open int
 	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&open); err != nil {
-		return DispositionUnknown, classifyTxErr("settle receipt", err)
+		return DispositionUnknown, false, classifyTxErr("settle receipt", err)
 	}
 	if open != int(DispositionUnknown) {
-		return DispositionUnknown, errNotSettled
+		return DispositionUnknown, false, errNotSettled
 	}
-	hold := false
+	hold, retire := false, false
 	if rs != nil {
-		want, err = decideReadyLocked(ctx, tx, workflowID, c, rs)
+		var durable bool
+		want, durable, err = decideReadyLocked(ctx, tx, workflowID, c, rs)
+		if durable && !full {
+			return DispositionUnknown, false, errSettleNeedsFull
+		}
+		retire = durable
 		if errors.Is(err, errSettleBlocked) {
 			// M26 R3d-2c: a run that owes work no outcome here can discharge is HELD: left claimed, parked off the
 			// running slot, its lease given a fresh expiry (written below, receipt first).
 			want, hold, err = DispositionLeftClaimed, true, nil
 		}
 		if err != nil {
-			return DispositionUnknown, err // nothing written: a redirect, a lost claim or inconsistent state
+			return DispositionUnknown, false, err // nothing written: a redirect, a lost claim or inconsistent state
 		}
 	}
 	const fence = ` AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token = ?)`
@@ -353,13 +421,13 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 			 AND EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=? AND state='claimed')`,
 			int(DispositionLeftClaimed), seq, workflowID)
 	default:
-		return DispositionUnknown, fmt.Errorf("%w: settle %q: %v is not a settlement", ErrValidation, workflowID, want)
+		return DispositionUnknown, false, fmt.Errorf("%w: settle %q: %v is not a settlement", ErrValidation, workflowID, want)
 	}
 	if err != nil {
-		return DispositionUnknown, classifyTxErr("settle "+want.String(), err)
+		return DispositionUnknown, false, classifyTxErr("settle "+want.String(), err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 { //nolint:errcheck // modernc always returns it
-		return DispositionUnknown, errNotSettled
+		return DispositionUnknown, false, errNotSettled
 	}
 	if hold {
 		// The receipt is already closed LeftClaimed, so the park trigger finds no open receipt to close as Parked.
@@ -368,11 +436,11 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 		// held run is not immediately reclaimable ahead of other work. Each write changes exactly this claim's row.
 		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1, `+retryRevBump+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
-			return DispositionUnknown, err
+			return DispositionUnknown, false, err
 		}
 		if err := execOneRow(ctx, tx, "settle hold lease", `UPDATE leases SET expiry=?, lease_rev=lease_rev+1, ready_rev=ready_rev+1
 			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, s.leaseExpiryNanos(), workflowID, int64(c.token)); err != nil {
-			return DispositionUnknown, err
+			return DispositionUnknown, false, err
 		}
 	}
 	// A released lease (an older binary's release, which expires it and keeps the token) no longer names its holder, so
@@ -384,48 +452,58 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 			   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=dispatch_receipts.workflow_id
 			                AND l.fencing_token=dispatch_receipts.token AND l.owner_id='')`,
 			int(want), workflowID, seq, int64(c.token)); err != nil {
-			return DispositionUnknown, classifyTxErr("settle released receipt", err)
+			return DispositionUnknown, false, classifyTxErr("settle released receipt", err)
 		}
 	}
 	// c's own receipt must now record exactly this settlement (closed by the trigger, or above for left-claimed). A
 	// receipt that did not — a skipped write — makes the outcome unconfirmed: roll back.
 	var got int
 	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq=?`, seq).Scan(&got); err != nil {
-		return DispositionUnknown, classifyTxErr("settle receipt check", err)
+		return DispositionUnknown, false, classifyTxErr("settle receipt check", err)
 	}
-	if Disposition(got) != want { //nolint:gosec // a stored enum
-		return DispositionUnknown, fmt.Errorf("%w: receipt %d of %q records %v, not %v", ErrCorruptData, seq, workflowID, Disposition(got), want) //nolint:gosec // a stored enum
+	if got != int(want) {
+		return DispositionUnknown, false, fmt.Errorf("%w: receipt %d of %q records %d, want %v", ErrCorruptData, seq, workflowID, got, want)
 	}
 	if executed {
 		if err := execOne(ctx, tx, `UPDATE dispatch_receipts SET executed=1 WHERE claim_seq=?`, seq); err != nil {
-			return DispositionUnknown, err
+			return DispositionUnknown, false, err
 		}
 	}
 	// A settlement that ends the claim's hold releases its lease IN this transaction, guarded by its token: no window
 	// in which the claim's release could hit a later claim.
 	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued
+	retire = retire && (want == DispositionDone || want == DispositionFailed || want == DispositionCancelled)
 	if release {
 		// Exactly one lease row: a release that changed nothing would confirm a settlement whose lease still blocks the
 		// next claim (M26 R3d-2a review).
 		if err := execOneRow(ctx, tx, "settle release", `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1, ready_rev = ready_rev + ?
 			 WHERE workflow_id=? AND fencing_token=?`, readyBump, workflowID, int64(c.token)); err != nil {
-			return DispositionUnknown, err
+			return DispositionUnknown, false, err
 		}
 	}
-	if err := s.commitSettle(tx); err != nil {
-		return DispositionUnknown, err
-	}
-	committed = true
-	if release && s.tokenState[workflowID] == c.token {
-		delete(s.tokenState, workflowID)
-		delete(s.claimSeqs, workflowID)
-	}
-	if f := s.settleFaultForTest; f != nil {
-		if err := f("ack"); err != nil {
-			return DispositionUnknown, err // a lost acknowledgement: recorded, but the caller cannot know
+	if retire {
+		// M26 R4d (S6): a confirmed terminal settlement of a queued durable run retires its binding in the same FULL
+		// transaction — after the proof (if any) was matched against the pre-retirement journal revision, and only if
+		// the ledger, read again here independently of the decision, owes nothing.
+		ob, err := readAttemptObligationsTx(ctx, tx, workflowID)
+		if err != nil {
+			return DispositionUnknown, false, err
+		}
+		if !ob.bound || ob.retired || ob.any() {
+			return DispositionUnknown, false, fmt.Errorf("%w: %q: a terminal settlement with attempt obligations", ErrCorruptData, workflowID)
+		}
+		if err := retireAttemptRunTx(ctx, tx, workflowID); err != nil {
+			return DispositionUnknown, false, err
+		}
+		// Retirement must be the sole revision bump since the proven save.
+		// The gap helper checks only the bump relative to its own entry.
+		if rs.proof != nil {
+			if err := checkAnchorRevLocked(ctx, tx, workflowID, anchorRev{managed: true, pre: rs.proof.journalRev}); err != nil {
+				return DispositionUnknown, false, err
+			}
 		}
 	}
-	return want, nil
+	return want, release, nil
 }
 
 // execOne runs a write that must change exactly one row (a skipped write is an unconfirmed settlement).
@@ -436,19 +514,6 @@ func execOne(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
 	}
 	if n, _ := res.RowsAffected(); n != 1 { //nolint:errcheck // modernc always returns it
 		return fmt.Errorf("%w: settlement receipt write changed %d rows", ErrCorruptData, n)
-	}
-	return nil
-}
-
-// commitSettle commits a settlement (tests may inject a failed write first).
-func (s *SQLiteStore) commitSettle(tx *sql.Tx) error {
-	if f := s.settleFaultForTest; f != nil {
-		if err := f("commit"); err != nil {
-			return err // a failed write: rolled back, nothing recorded
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return classifyTxErr("settle commit", err)
 	}
 	return nil
 }
@@ -502,6 +567,11 @@ func (s *SQLiteStore) DispatchHistory(ctx context.Context, ownerID string, after
 	return scanReceipts(rows)
 }
 
+// Only a real claim has a receipt. Check the stored integer before narrowing it to Disposition.
+func validReceiptDisposition(d int) bool {
+	return d == int(DispositionUnknown) || (d >= int(DispositionDone) && d <= int(DispositionSuperseded))
+}
+
 func scanReceipts(rows *sql.Rows) ([]DispatchResult, error) {
 	defer rows.Close() //nolint:errcheck // read-only
 	var out []DispatchResult
@@ -513,6 +583,9 @@ func scanReceipts(rows *sql.Rows) ([]DispatchResult, error) {
 		)
 		if err := rows.Scan(&seq, &r.WorkflowID, &r.Type, &exec, &disp); err != nil {
 			return nil, fmt.Errorf("%w: scan dispatch receipt: %w", ErrCorruptData, err)
+		}
+		if !validReceiptDisposition(disp) {
+			return nil, fmt.Errorf("%w: receipt %d has invalid disposition %d", ErrCorruptData, seq, disp)
 		}
 		r.ClaimSequence, r.Claimed, r.Executed, r.Disposition = uint64(seq), true, exec != 0, Disposition(disp) //nolint:gosec // AUTOINCREMENT is positive; disposition is a stored enum
 		out = append(out, r)
