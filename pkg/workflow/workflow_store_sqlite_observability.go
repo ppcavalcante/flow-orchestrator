@@ -216,7 +216,7 @@ func (s *SQLiteStore) StuckWork(olderThan int64, registeredTypes []string) ([]St
 		`SELECT q.workflow_id, q.type, q.state, q.attempts, q.enqueued_at
 		 FROM work_queue q LEFT JOIN leases l ON l.workflow_id = q.workflow_id
 		 WHERE q.state = 'pending'
-		    OR (q.state = 'claimed' AND l.expiry < ?)
+		    OR (q.state = 'claimed' AND q.park_reason IS NULL AND l.expiry < ?)
 		 ORDER BY q.enqueued_at`, now)
 	if err != nil {
 		return nil, fmt.Errorf("%w: stuck work: %w", ErrIO, err)

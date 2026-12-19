@@ -28,13 +28,16 @@ var (
 	// ErrRunTypeNotRegistered: this worker's registry does not build the run's type; it is left pending for a
 	// worker that does.
 	ErrRunTypeNotRegistered = errors.New("requested run's type is not registered by this worker")
+	// ErrRunNotDue: the run is parked waiting for a durable retry, a timer, an external wait or a resolution request,
+	// and none is due yet (M26 R4d-2). It is claimable once one is, or once it is cancelled.
+	ErrRunNotDue = errors.New("requested run is parked and not yet due")
 )
 
 // RunRefusedError is the typed reason a specific run could not be claimed. It unwraps to one of the Err* refusal
 // sentinels above. Fields beyond WorkflowID are filled when the row exists.
 type RunRefusedError struct {
 	WorkflowID string
-	Reason     error  // one of ErrRunNotFound, ErrRunTerminal, ErrRunBoundElsewhere, ErrRunClaimed, ErrRunTypeNotRegistered
+	Reason     error  // one of ErrRunNotFound, ErrRunTerminal, ErrRunBoundElsewhere, ErrRunClaimed, ErrRunTypeNotRegistered, ErrRunNotDue
 	Type       string // the run's dispatch type
 	State      string // the run's work_queue state
 	OwnerHost  string // the run's host binding ("" = generic)
@@ -60,16 +63,20 @@ func (e *RunRefusedError) Unwrap() error { return e.Reason }
 // reading the row inside the SAME claim txn. ok=false when no known reason applies (the caller then keeps ErrNoWork). Cold path: only reached after a specific request came back empty.
 func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host string, typeFilter []string, now int64, readyCap int) (re *RunRefusedError, ok bool, err error) {
 	var (
-		typ, state         string
-		ownerHost, leaseBy sql.NullString
-		expiry             sql.NullInt64
-		readyNeeds, retry  sql.NullInt64
+		typ, state             string
+		ownerHost, leaseBy     sql.NullString
+		expiry                 sql.NullInt64
+		readyNeeds, retry      sql.NullInt64
+		timedPark, closed, due bool
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry, r.capability, r.retry
+		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry, r.capability, r.retry,
+		        q.park_reason IS NOT NULL,
+		        EXISTS (SELECT 1 FROM work_queue WHERE work_queue.workflow_id = q.workflow_id AND `+timedParkClosed+`),
+		        EXISTS (SELECT 1 FROM work_queue WHERE work_queue.workflow_id = q.workflow_id AND `+timedParkWake+`)
 		 FROM work_queue q LEFT JOIN leases l ON l.workflow_id = q.workflow_id
 		 LEFT JOIN ready_runs r ON r.workflow_id = q.workflow_id
-		 WHERE q.workflow_id = ?`, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry, &readyNeeds, &retry)
+		 WHERE q.workflow_id = ?`, now, now, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry, &readyNeeds, &retry, &timedPark, &closed, &due)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &RunRefusedError{WorkflowID: wf, Reason: ErrRunNotFound}, true, nil
 	}
@@ -86,6 +93,12 @@ func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host 
 		re.Reason = ErrReadyRunManaged
 	case ownerHost.String != host: // generic request ("") vs bound row, or host request vs generic/other host
 		re.Reason = ErrRunBoundElsewhere
+	case timedPark && len(typeFilter) > 0 && !containsString(typeFilter, typ):
+		re.Reason = ErrRunTypeNotRegistered
+	case timedPark && !closed:
+		return nil, false, fmt.Errorf("%w: inconsistent timed park of %q", ErrCorruptData, wf)
+	case timedPark && !due: // M26 R4d-2: a released timed park waits for its wake
+		re.Reason = ErrRunNotDue
 	case state == wqClaimed && expiry.Valid && expiry.Int64 >= now:
 		re.Reason, re.Owner = ErrRunClaimed, leaseBy.String
 	case len(typeFilter) > 0 && !containsString(typeFilter, typ):

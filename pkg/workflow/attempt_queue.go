@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 )
@@ -364,3 +365,85 @@ func readAttemptObligationsTx(ctx context.Context, tx *sql.Tx, id string) (attem
 	}
 	return o, nil
 }
+
+// Park kinds of a queued durable run's timed park (M26 R4d-2, work_queue.park_reason).
+const (
+	parkRetry      = 1 // deferred retries or timers: wakes at wake_at
+	parkMixed      = 2 // also an external wait (signal, approval, condition, child, dual): polled at poll_at
+	parkResolution = 3 // only an Indeterminate(blocking) attempt: wakes on its request or a cancellation
+)
+
+// parkWake is a queued durable drive's proposed wake information for its park (P3): whether the graph has an
+// external wait (a dual wait included) at the journal revision it read. Settlement checks it against the committed
+// journal; a missing, stale or contradicted proposal polls.
+type parkWake struct {
+	journalRev int64
+	external   bool
+}
+
+// parkColumns are a timed park's wake columns.
+type parkColumns struct {
+	wakeAt, decidedMax, pollAt, pollBase sql.NullInt64
+	reason                               int64
+}
+
+// timedParkTx derives, in the settlement transaction, a queued durable run's timed park from its ledger and journal:
+// wake_at is the earliest timer (a deferred retry's wait included), decided_max the latest deferral decision, and an
+// external wait (proposed, or a waiting node with no timer) or a park with no other wake source polls at now + ttl.
+// A pending request makes the run wakeable at once through the claim scan; a blocking-only park waits for one.
+func timedParkTx(ctx context.Context, tx *sql.Tx, id string, ob attemptObligations, w *parkWake, now, ttl int64) (parkColumns, error) {
+	var (
+		pc      parkColumns
+		rev     int64
+		untimed bool
+	)
+	if err := tx.QueryRowContext(ctx, `SELECT
+        (SELECT MIN(fire_at) FROM waits WHERE workflow_id = ?1),
+        (SELECT MAX(decided_at) FROM node_attempts WHERE workflow_id = ?1 AND state = ?2),
+        COALESCE((SELECT rev FROM journal_revs WHERE workflow_id = ?1), 0),
+        EXISTS (SELECT 1 FROM nodes n WHERE n.workflow_id = ?1 AND n.status = ?3
+                  AND NOT EXISTS (SELECT 1 FROM waits t WHERE t.workflow_id = n.workflow_id AND t.node_name = n.node_name))`,
+		id, int64(AttemptStateDeferred), string(Waiting)).Scan(&pc.wakeAt, &pc.decidedMax, &rev, &untimed); err != nil {
+		return parkColumns{}, classifyTxErr("timed park wake", err)
+	}
+	external := w == nil || w.journalRev != rev || w.external || untimed
+	if !pc.wakeAt.Valid && ob.blocking == 0 && ob.pending == 0 {
+		external = true // no other wake source: never park without one
+	}
+	switch {
+	case external:
+		if ttl <= 0 || now > math.MaxInt64-ttl {
+			return parkColumns{}, fmt.Errorf("%w: %q: a poll deadline out of range", ErrValidation, id)
+		}
+		pc.pollAt = sql.NullInt64{Int64: now + ttl, Valid: true}
+		pc.pollBase = sql.NullInt64{Int64: now, Valid: true}
+		pc.reason = parkMixed
+	case pc.wakeAt.Valid:
+		pc.reason = parkRetry
+	default:
+		pc.reason = parkResolution
+	}
+	return pc, nil
+}
+
+// timedParkClosed identifies the claim that a timed wake may replace. Check the latest receipt across ALL
+// tokens, then match it to the released token. Validate the selected candidate's full binding before taking a slot.
+var timedParkClosed = `state = 'claimed' AND parked IS NOT NULL AND attempts = 0 AND parent_id IS NULL
+      AND park_reason IN (1, 2, 3)
+      AND EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.retry = 1)
+      AND EXISTS (SELECT 1 FROM leases l JOIN dispatch_receipts d ON d.workflow_id = l.workflow_id
+           WHERE l.workflow_id = work_queue.workflow_id AND l.owner_id = '' AND l.expiry = 0
+             AND l.fencing_token > 0 AND l.fencing_token < 9223372036854775807
+             AND d.claim_seq = (SELECT MAX(x.claim_seq) FROM dispatch_receipts x WHERE x.workflow_id = l.workflow_id)
+             AND d.token = l.fencing_token AND d.type = work_queue.type AND d.owner_id <> ''
+             AND d.disposition = ` + strconv.Itoa(int(DispositionParked)) + `)`
+
+// timedParkWake takes two binds for the same scan instant.
+var timedParkWake = `(cancel_requested IS NOT NULL OR wake_at <= ? OR poll_at <= ?
+           OR EXISTS (SELECT 1 FROM attempt_resolutions ar WHERE ar.workflow_id = work_queue.workflow_id
+                      AND ar.state = ` + strconv.Itoa(int(ResolutionPending)) + `))`
+
+var timedParkDue = timedParkClosed + " AND " + timedParkWake
+
+// clearWake clears every wake column (every exit from a timed park).
+const clearWake = `wake_at = NULL, poll_at = NULL, poll_base = NULL, decided_max = NULL, park_reason = NULL`

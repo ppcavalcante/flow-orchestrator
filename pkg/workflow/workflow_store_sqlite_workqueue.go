@@ -440,19 +440,22 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	cancelledAny := false         // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
 	for {
 		excludeClause, excludeArgs := buildNotInFilter(tried)
-		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version,
+		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version, park_reason IS NOT NULL,
 		                   EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id) FROM work_queue
-		            WHERE (state='pending'
-		                   OR (state='claimed'
+		            WHERE ((state='pending' AND park_reason IS NULL)
+		                   OR (state='claimed' AND park_reason IS NULL
 		                       AND EXISTS (SELECT 1 FROM leases l
-		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?)))
+		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?
+		                                     AND (l.owner_id <> '' OR NOT EXISTS
+		                                         (SELECT 1 FROM ready_runs r WHERE r.workflow_id = l.workflow_id AND r.retry = 1))))
+		                   OR (` + timedParkDue + `))
 		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)
 		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.retry != 0 AND ? = 0)` +
 			hostClause + wantClause + typeClause + excludeClause + `
 		            ORDER BY enqueued_at LIMIT 1`
-		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then the host bind, then the
-		// specific-run bind (if any), then the type/exclude clauses.
-		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, readyCap, boolToInt(queuedRetryDispatch)),
+		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then two wake instants,
+		// capability and retry gate, then the host, specific-run, type and exclusion filters.
+		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, reclaimNow, reclaimNow, readyCap, boolToInt(queuedRetryDispatch)),
 			hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
 
 		var (
@@ -463,9 +466,9 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			parkedCol              sql.NullInt64  // M20 ph98: NULL = running-slot / plain-pending; set = this reclaim candidate is a parked child re-driving
 			cancelReqCol           sql.NullInt64  // M18 ph87: set = an operator cancel is pending → this row will be TERMINALIZED, not run (cap-exempt)
 			childVersionCol        sql.NullString // M26 R8: the pinned child definition version (NULL = unpinned)
-			managed                bool           // M26 R3d-2a: a queued ready run this caller is capable of driving
+			timed, managed         bool           // timed park, managed ready run this caller is capable of driving
 		)
-		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol, &managed)
+		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol, &timed, &managed)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
 			// A SPECIFIC request that came back empty for a non-cap reason names it (absent / terminal / bound
@@ -514,6 +517,22 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			continue
 		}
 		depth := int(depthCol.Int64)
+
+		// Timed parks can wake without a live owner. Verify the binding inside the same IMMEDIATE transaction.
+		// Keep a corrupt park untouched and let the next candidate compete for the slot.
+		if timed {
+			ob, err := readAttemptObligationsTx(ctx, tx, wf)
+			if err != nil && !errors.Is(err, ErrCorruptData) {
+				return WorkItem{}, err
+			}
+			if err != nil || !ob.bound || ob.retired || ob.open != 0 {
+				if wantID != "" {
+					return WorkItem{}, fmt.Errorf("%w: invalid timed park of %q", ErrCorruptData, wf)
+				}
+				tried = append(tried, wf)
+				continue
+			}
+		}
 
 		// M20 ph98 — CONCURRENCY CAP GATE (DEC-P98-COUNT-IN-TXN, CAP-01..05). Gate a candidate that would
 		// NEWLY occupy a RUNNING slot: a `pending` row (about to become claimed∧¬parked) OR a reclaim of a
@@ -660,12 +679,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		if state == wqPending {
 			res, upErr = tx.ExecContext(ctx,
 				`UPDATE work_queue SET state='claimed', attempts=attempts+1, parked=NULL, updated_at=?, wq_rev=wq_rev+1, claim_rev=claim_rev+1,
-				        ready_rev=ready_rev+?, `+retryRevBump+`
+				        ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
 				 WHERE workflow_id=? AND state='pending'`,
 				unixNanoNow(), boolToInt(managed), wf)
 		} else { // wqClaimed reclaim — keep state, bump attempts + clear parked under the new token.
 			res, upErr = tx.ExecContext(ctx,
-				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
+				`UPDATE work_queue SET attempts=attempts+1, parked=NULL, updated_at=?, claim_rev=claim_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
 				 WHERE workflow_id=? AND state='claimed'`,
 				unixNanoNow(), boolToInt(managed), wf)
 		}
@@ -697,8 +716,8 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		committed = true
 		s.tokenState[wf] = token // in-process fencing token for the checkpoint CAS (mu held).
 		s.claimSeqs[wf] = claimSeq
-		if state == wqClaimed && s.metrics != nil {
-			// RECLAIM-AFTER-DEATH (OBS-MET-01): the scanned row was `claimed` (not pending) → a lapsed-claimed
+		if state == wqClaimed && !timed && s.metrics != nil {
+			// RECLAIM-AFTER-DEATH (OBS-MET-01): exclude planned timed wakes. A lapsed-claimed
 			// row was re-claimed by this live worker (a dead/stalled owner's item taken over under a bumped
 			// token). Count the event (nil-guarded → zero-cost when metrics unset).
 			s.metrics.incReclaimAfterDeath()

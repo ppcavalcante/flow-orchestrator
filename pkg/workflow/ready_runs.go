@@ -471,6 +471,8 @@ type readySettle struct {
 	outcome     readyOutcome
 	proof       *rollbackProof
 	maxAttempts int
+	// wake is a queued durable drive's proposed wake information for a forward park (M26 R4d-2, P3).
+	wake *parkWake
 	// probe asks only whether the claim was superseded (R3d-2b): a superseded claim's own receipt gets at most its
 	// executed mark; a current claim gets errClaimStillCurrent and nothing is written.
 	probe bool

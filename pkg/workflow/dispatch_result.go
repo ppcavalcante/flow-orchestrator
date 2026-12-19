@@ -402,20 +402,40 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 			return DispositionUnknown, false, err // nothing written: a redirect, a lost claim or inconsistent state
 		}
 	}
+	// M26 R4d-2: a queued durable run's park is timed: it records its wakes and releases its lease (P1).
+	timed := retire && want == DispositionParked
 	const fence = ` AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.fencing_token = ?)`
 	now := unixNanoNow()
 	var res sql.Result
 	switch want {
 	case DispositionDone, DispositionFailed, DispositionCancelled:
 		to := map[Disposition]string{DispositionDone: wqDone, DispositionFailed: wqFailed, DispositionCancelled: wqCancelled}[want]
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, to, now, readyBump, workflowID, int64(c.token))
 	case DispositionRequeued:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET state='pending', updated_at=?, wq_rev=wq_rev+1, ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
 			 WHERE workflow_id=? AND state='claimed' AND attempts < ?`+fence, now, readyBump, workflowID, maxAttempts, int64(c.token))
 	case DispositionParked:
-		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`
-			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, workflowID, int64(c.token))
+		if !timed {
+			res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
+				 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, workflowID, int64(c.token))
+			break
+		}
+		// M26 R4d-2 (P3): a queued durable run's timed park records its wakes in the same write.
+		var (
+			ob attemptObligations
+			pc parkColumns
+		)
+		if ob, err = readAttemptObligationsTx(ctx, tx, workflowID); err != nil {
+			return DispositionUnknown, false, err
+		}
+		if pc, err = timedParkTx(ctx, tx, workflowID, ob, rs.wake, s.nowNanos(), s.leaseTTL.Nanoseconds()); err != nil {
+			return DispositionUnknown, false, err
+		}
+		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`,
+			wake_at=?, decided_max=?, poll_at=?, poll_base=?, park_reason=?
+			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, pc.wakeAt, pc.decidedMax, pc.pollAt, pc.pollBase,
+			pc.reason, workflowID, int64(c.token))
 	case DispositionLeftClaimed:
 		res, err = tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=? WHERE claim_seq=? AND disposition=0
 			 AND EXISTS (SELECT 1 FROM work_queue WHERE workflow_id=? AND state='claimed')`,
@@ -434,7 +454,7 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		// The row stops holding a running slot (a reclaim of a claimed∧parked row is cap-gated, like a re-driving
 		// parked child); attempts, state, key and lease owner are kept; the lease expiry restarts from now, so the
 		// held run is not immediately reclaimable ahead of other work. Each write changes exactly this claim's row.
-		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1, `+retryRevBump+`
+		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1, `+retryRevBump+`, `+clearWake+`
 			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, false, err
 		}
@@ -446,7 +466,7 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 	// A released lease (an older binary's release, which expires it and keeps the token) no longer names its holder, so
 	// the triggers do not close a receipt under it — a write by a handle with no claim must not be credited to the
 	// released claim. Only this fenced path, which knows the exact claim, closes that claim's receipt here.
-	if want != DispositionLeftClaimed {
+	if want != DispositionLeftClaimed && !timed { // P1 requires the trigger to close under the current owner.
 		if _, err := tx.ExecContext(ctx, `UPDATE dispatch_receipts SET disposition=?
 			 WHERE workflow_id=? AND claim_seq=? AND token=? AND disposition=0
 			   AND EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=dispatch_receipts.workflow_id
@@ -471,13 +491,17 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 	}
 	// A settlement that ends the claim's hold releases its lease IN this transaction, guarded by its token: no window
 	// in which the claim's release could hit a later claim.
-	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued
+	// A timed park releases its lease here too, after its Parked receipt closed under the present owner (P1): the
+	// token is kept, and only the claim scan's due branch reclaims it.
+	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued || timed
 	retire = retire && (want == DispositionDone || want == DispositionFailed || want == DispositionCancelled)
 	if release {
 		// Exactly one lease row: a release that changed nothing would confirm a settlement whose lease still blocks the
 		// next claim (M26 R3d-2a review).
 		if err := execOneRow(ctx, tx, "settle release", `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1, ready_rev = ready_rev + ?
-			 WHERE workflow_id=? AND fencing_token=?`, readyBump, workflowID, int64(c.token)); err != nil {
+			 WHERE workflow_id=? AND fencing_token=?
+			   AND (?=0 OR (owner_id<>'' AND owner_id=(SELECT owner_id FROM dispatch_receipts WHERE claim_seq=?)))`,
+			readyBump, workflowID, int64(c.token), boolToInt(timed), seq); err != nil {
 			return DispositionUnknown, false, err
 		}
 	}

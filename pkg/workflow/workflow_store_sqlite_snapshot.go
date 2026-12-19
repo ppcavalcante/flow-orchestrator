@@ -133,7 +133,7 @@ func scanStuckTx(ctx context.Context, tx *sql.Tx, now, olderThan int64, register
 	rows, err := tx.QueryContext(ctx,
 		`SELECT q.workflow_id, q.type, q.state, q.attempts, q.enqueued_at
 		 FROM work_queue q LEFT JOIN leases l ON l.workflow_id = q.workflow_id
-		 WHERE q.state = 'pending' OR (q.state = 'claimed' AND l.expiry < ?)
+		 WHERE q.state = 'pending' OR (q.state = 'claimed' AND q.park_reason IS NULL AND l.expiry < ?)
 		 ORDER BY q.enqueued_at`, now)
 	if err != nil {
 		return nil, fmt.Errorf("%w: snapshot stuck: %w", ErrIO, err)
