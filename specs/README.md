@@ -627,3 +627,107 @@ abstracts entry through the recheck. Go tests cover different Tick and live samp
 checks, pending-set races, request key conflicts and mailbox guards. Dependencies and rollback execution belong
 to `M26ReadyNodes`. Queue admission, takeover, cancellation, park and receipt rules, cross-run fairness and
 M20Parked’s occupied-slot count belong to R4d. No other module is composed into this one.
+
+## `M26RetryQueue.tla` — M26 R4d queued durable retries
+
+This model follows a claimed top-level run across a retry, a released park and a fresh claim.
+It checks the queue boundary of the direct retry protocol. Run the registered configurations with
+`scripts/formal/run_tlc.sh` and the pinned TLC jar. The six positive runs use these finite projections.
+
+| Configuration | Distinct states | Starting point and coverage |
+|---|---:|---|
+| `M26RetryQueue` | 111,720 | First claim, two workers, two attempt numbers, up to three claims, cap one |
+| `M26RetryQueueResolution` | 3,768 | Recovery with the last reservation open, request before or after park, cancellation |
+| `M26RetryQueueLegacy` | 26 | An ordinary park retains its owner and needs lease lapse |
+| `M26RetryQueueClock` | 8,470 | Released retry, two handles, first observation at decision or halfway through, two reversals |
+| `M26RetryQueueMixed` | 5,106 | Retry plus an external poll with a shorter interval |
+| `M26RetryQueueFair` | 66 | Two released suspect runs, page size one, frozen wall, one competing slot holder |
+
+### What the transitions represent
+
+- `Reserve`, `Confirm`, `Admit` and `Invoke` separate the ledger commit, its acknowledgement, the final
+  forward gate and user code. A committed cancellation blocks new reservations and admissions. An already
+  admitted action may finish. A positive refusal consumes its reservation as abandoned. After takeover
+  only the successor can close an orphan. Closing a deferred retry during cleanup consumes no new outcome.
+- `Fault` represents an unavailable definition or failed checkpoint with debt. `Hold` closes the receipt as
+  left claimed, keeps the attempts count and refreshes the lease off-slot. `Finish` represents settlement
+  and retirement together. The cancellation cleanup, request disposition and outcome count project
+  `attempt_ledger_write.go`, `attempt_resolution.go` and the obligations check in `ready_runs.go`.
+- `Park` projects one transaction in `dispatch_result.go`. It closes the current receipt, resets queue
+  attempts, records the wake, clears the owner and expires the lease while retaining the token. Token
+  equality alone therefore cannot authorize a checkpoint. `OldWorker` presents a saved claim after release
+  or supersession. `Claim` checks the slot, takes a fresh token and opens a new receipt. Receipt sequence
+  and fencing token are tracked separately. A superseded open receipt closes, and a parked one stays parked.
+  The competitor and target each need the single running slot, following M20Parked. Replacing the current
+  running claim by takeover is slot-neutral. Reclaiming a park or hold takes a slot even on cancellation.
+- `Observe` and `Apply` separate reading a page from committing a repair in `attempt_queue_repair.go`.
+  The plan carries the token, receipt, journal and retry revisions. A competing claim, cancellation or
+  matured deadline can intervene. Repair moves the decision, wait, next eligibility, wake, event count
+  and revisions together, preserving the external poll. The timing projections start at a valid released
+  park with one fixed generation and attempt. Each worker has its own cached deadlines. The independent
+  `limit` records the earliest observed monotonic instant plus remaining delay clamped to [0,2].
+  The mixed poll interval is one. A due claim carries eligibility through another reversal to reservation.
+  `NoTime` exceeds all reachable clock values.
+- `FairSpec` checks `FairClaim` under weak fairness of page visits, elapsed ticks, competitor release and
+  the compatible worker's claim. Each page visits one run. The two suspect rows must both be serviced
+  within two pages. Elapsed ticks in this suffix start after the second page, separating observation
+  latency from eligibility. The competitor can enter once and must eventually leave. This proves eventual
+  claim in that suffix only. Repeated handle loss, unlimited competing arrivals and external decisions
+  have no progress bound here.
+
+The profiles share the transition definitions. The drive projection treats a published outcome as one
+journal and ledger update and coalesces invocation with possible external effect. It tracks one retryable
+node and a tolerated resolution. Multi-node ordering and budget history are covered by `M26NodeRetry`.
+`M26ReadyQueue` covers the detailed saga proof, settlement replies and rollback protocol. These modules
+are checked separately. The queue model assumes intact storage, stable binding identity, compatible
+workers and atomic transactions. The clock projection omits worker execution after claim and retains at most
+one outstanding maintenance plan. The fair projection combines the read and guarded write of each page.
+SQL validation, larger pages and injected storage faults remain Go test concerns. Queued coordinator
+integration and enablement are separate follow-on work.
+
+### Mutation controls
+
+Every safety check has a configuration named `M26RetryQueueBreak<name>.cfg`. Each enables one fault.
+The harness requires the named invariant or action property to fail. The cursor control also checks the
+bounded precursor to the fair progress property.
+
+| Break | Required violation |
+|---|---|
+| `LeaseShortcut` | `NoEarlyClaim` |
+| `TerminalOpen` | `NoTerminalDebt` |
+| `MissCleanup` | `StopClean` |
+| `ReuseToken` | `FreshClaim` |
+| `StaleWriter`, `TokenOnly` | `NoStaleWrite` |
+| `AdmitCancelled`, `ReserveCancelled` | `NoLateAdmission`, `NoLateReserve` respectively |
+| `LoseWake`, `DropOffer` | `WakeStored`, `CarryDue` respectively |
+| `NoCap` | `CapOne` |
+| `KeepOwner` | `ReleaseOnPark` |
+| `EarlyHold`, `EarlyLegacy` | `LapseRequired` |
+| `ReleaseHold`, `ReleaseLegacy` | `HoldKeepsLease`, `LegacyKeepsLease` respectively |
+| `DropRequest`, `DropPoll` | `PendingWakes`, `PollWakes` respectively |
+| `StaleRepair`, `SkipWait` | `ClosedRepair`, `RepairAtomic` respectively |
+| `ResetBound`, `FullDelay` | `DeadlineBound` |
+| `SuspectOnly` | `MaturityOffWall` |
+| `RebaseTwice` | `RebaseOnce` |
+| `StuckCursor` | `TwoPages` |
+
+### Ordered witnesses
+
+A `W` configuration chooses a route. The ghost `stepNo` requires its exact sequence of action labels
+from the chosen initial state. Each `Not<name>` checks the endpoint as well as the completed route.
+The monitor only restricts transitions. Positive and mutation runs disable it.
+
+| Witness | Required history |
+|---|---|
+| `LateRequest`, `ParkRequest` | Recover the unknown, request just before or just after park, reclaim solely on the request, apply and retire |
+| `CancelRequest` | A pending request survives park, then cancellation wins and supersedes it |
+| `OldToken` | Release with token retained, then reject that token before any new claim |
+| `Takeover` | Confirm Started, lapse before admission, transfer to worker 2, reject the old writer and close once on recovery |
+| `CrashBeforePark` | Publish Deferred, crash, lapse, reclaim the occupied slot and park with the original wake |
+| `Capacity` | A competitor fills the freed slot, cancellation wakes the park, capacity blocks reclaim, release permits cleanup |
+| `Hold`, `Legacy` | Hold through contention or park with a live legacy lease, then reclaim after lapse with the correct attempt count |
+| `Drain`, `Refusal` | Keep a success after cancellation during invocation or abandon after cancellation before admission |
+| `Handoff` | Claim when due, reverse the wall and reserve the next number using that claim's offer |
+| `SecondReversal` | Rebase once, reverse again, observe on the same handle and reclaim by elapsed time alone |
+| `Frozen`, `Remaining`, `Poll` | Reach the original bound under a frozen wall, retain a partial interval across reversal, or wake on the shorter external poll |
+| `Fair` | Visit peer, target and peer again under contention, mature both, observe a blocked claim and reclaim after slot release |
