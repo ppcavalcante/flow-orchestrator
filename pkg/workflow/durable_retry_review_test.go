@@ -232,7 +232,7 @@ func TestReviewR4a_BindingPrecedesAdmission(t *testing.T) {
 	require.ErrorIs(t, err, ErrAttemptRunBound)
 }
 
-// Compensation retries alone are refused before the queue binds the run, as durable retries are.
+// Compensation retries alone run from the queue with no attempt ledger (R4b-3a; R4a refused them).
 func TestReviewR4a_QueuedCompensationOnlyBeforeBinding(t *testing.T) {
 	q := newRDFix(t)
 	q.reg = NewRegistry()
@@ -244,14 +244,11 @@ func TestReviewR4a_QueuedCompensationOnlyBeforeBinding(t *testing.T) {
 	_, err := q.a.Enqueue("rw", "job", nil)
 	require.NoError(t, err)
 	res, err := q.run(q.a, "owner")
-	require.ErrorIs(t, err, errDurableRetryUnavailable)
-	require.Equal(t, DispositionLeftClaimed, res.Disposition)
-	require.False(t, res.Executed)
+	require.NoError(t, err)
+	require.Equal(t, DispositionDone, res.Disposition)
 	var n int
-	require.NoError(t, q.a.db.QueryRow("SELECT COUNT(*) FROM ready_runs WHERE workflow_id='rw'").Scan(&n))
-	require.Zero(t, n)
-	_, err = q.a.Load("rw")
-	require.ErrorIs(t, err, ErrNotFound, "nothing was seeded")
+	require.NoError(t, q.a.db.QueryRow("SELECT COUNT(*) FROM attempt_runs WHERE workflow_id='rw'").Scan(&n))
+	require.Zero(t, n, "no attempt ledger")
 }
 
 // A failed restore after a committed ledger write reports the commit distinctly; the store stays usable.

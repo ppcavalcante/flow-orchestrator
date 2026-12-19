@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -137,7 +136,8 @@ func ddSummaryNow(s *SQLiteStore) AttemptState {
 	return sum.State
 }
 
-// A durable graph is refused on every store but the single-process *SQLiteStore, and with compensation retries.
+// A durable graph is refused on every store but the single-process *SQLiteStore; compensation retries are allowed
+// beside it (R4b-3a).
 func TestDurableDrive_StoreAndOptionRefusals(t *testing.T) {
 	mp, err := NewSQLiteStore(t.TempDir()+"/mp.db", WithMultiProcess())
 	require.NoError(t, err)
@@ -151,7 +151,5 @@ func TestDurableDrive_StoreAndOptionRefusals(t *testing.T) {
 		WithCompensation(readyNoop()).WithCompensationRetries(1)
 	w = readyWF(t, b, readySQLite(t))
 	w.durableOptIn = true
-	err = w.Execute(context.Background())
-	require.ErrorIs(t, err, errDurableRetryUnavailable)
-	assert.True(t, strings.Contains(err.Error(), "not executed"))
+	require.NoError(t, w.Execute(context.Background()))
 }

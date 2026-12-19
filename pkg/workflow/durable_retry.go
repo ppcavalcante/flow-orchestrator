@@ -217,7 +217,7 @@ type AttemptRun struct {
 var ErrAttemptRunBound = fmt.Errorf("%w: the workflow is bound to a durable attempt ledger", ErrValidation)
 
 // errDurableRetryUnavailable refuses a drive of a graph with a durable node in this release.
-var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry, WithCompensationRetries) "+
+var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry) "+
 	"are not executed by this release", ErrValidation)
 
 type currentAttemptKey struct{}
@@ -371,13 +371,15 @@ func durableIdentityEntries(n *Node) []string {
 	return out
 }
 
-// refuseDurableRetry refuses, in this release, a drive of a graph that uses a durable retry option.
+// refuseDurableRetry refuses, in this release, a drive of a graph with a durable forward node (WithDurableRetry)
+// where the durable coordinator does not run it. WithCompensationRetries alone is not refused (M26 R4b-3): it only
+// bounds one rollback pass's undo retries, on every store and in queued runs, and needs no attempt ledger.
 func refuseDurableRetry(d *DAG) error {
 	if d == nil {
 		return nil
 	}
 	for _, n := range d.nodes {
-		if n.durableRetry != nil || n.compRetriesSet {
+		if n.durableRetry != nil {
 			return errDurableRetryUnavailable
 		}
 	}

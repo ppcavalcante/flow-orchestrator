@@ -188,9 +188,6 @@ func TestDurableRetry_DrivesRefusedBeforeAnyEffect(t *testing.T) {
 		"durable retry": func(b *WorkflowBuilder) {
 			b.AddNode("a").WithAction(readyNoop()).WithDurableRetry(goodRetryPolicy())
 		},
-		"compensation retries": func(b *WorkflowBuilder) {
-			b.AddNode("a").WithAction(readyNoop()).WithCompensation(readyNoop()).WithCompensationRetries(1)
-		},
 	}
 	for gname, add := range graphs {
 		drives := map[string]func(*Workflow) error{

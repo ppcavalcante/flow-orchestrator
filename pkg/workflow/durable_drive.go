@@ -58,17 +58,12 @@ func (w *Workflow) durableDrive() bool {
 	return w.durableOptIn && w.dag != nil && w.dag.mode == DurableReadyNodes && hasDurableNodes(w.dag)
 }
 
-// refuseDurableDrive is preflight's durable check: a graph with a durable option is refused unless it opted in, and
-// an opted-in one needs the single-process *SQLiteStore itself and no compensation retries (R4b-3).
+// refuseDurableDrive is preflight's durable check: a graph with a durable forward node is refused unless it opted in,
+// and an opted-in one needs the single-process *SQLiteStore itself.
 func (w *Workflow) refuseDurableDrive() error {
 	err := refuseDurableRetry(w.dag)
 	if err == nil || !w.durableDrive() {
 		return err
-	}
-	for _, n := range w.dag.nodes {
-		if n.compRetriesSet {
-			return errDurableRetryUnavailable
-		}
 	}
 	if s, ok := w.Store.(*SQLiteStore); !ok || s == nil || s.dur.mp {
 		return fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore as Workflow.Store in this release",

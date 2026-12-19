@@ -423,7 +423,21 @@ func compensateLevel(ctx context.Context, level []*Node, data *WorkflowData, max
 // still bounds it.
 const compensationRetryBackoff = time.Second
 
-// runCompensationWithRetry invokes a node's compensation, retrying up to RetryCount
+// compensationRetries is how many times one rollback pass retries n's failed undo (M26 R4b-3): an explicit
+// WithCompensationRetries (0 included); else none for a durable node, whose forward retries are the ledger's and never
+// the undo's; else the node's WithRetries, as before. Not crash-durable: a resumed rollback starts the count again.
+func compensationRetries(n *Node) int {
+	switch {
+	case n.compRetriesSet:
+		return n.compRetries
+	case n.durableRetry != nil:
+		return 0
+	default:
+		return n.retryCount
+	}
+}
+
+// runCompensationWithRetry invokes a node's compensation, retrying up to compensationRetries(n)
 // times on error (DEC-M12-RETRY), with a ctx-aware backoff between attempts.
 //
 // It BOUNDS the compensation against the rollback deadline even if the compensation
@@ -435,7 +449,8 @@ const compensationRetryBackoff = time.Second
 // Compensations do not park (DEC-M12-SUSPEND); an ErrSuspended is a plain error.
 func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, out *sagaOutcome) error {
 	var lastErr error
-	for attempt := 0; attempt <= n.retryCount; attempt++ {
+	retries := compensationRetries(n)
+	for attempt := 0; attempt <= retries; attempt++ {
 		if ctx.Err() != nil {
 			if out.opts.admit != nil {
 				// Strict (queue) pass: an attempt the deadline overtook before its admission publishes nothing.
@@ -496,7 +511,7 @@ func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, 
 			return ctx.Err()
 		}
 		// ctx-aware backoff before the next attempt (skip after the last).
-		if attempt < n.retryCount {
+		if attempt < retries {
 			select {
 			case <-time.After(compensationRetryBackoff):
 			case <-ctx.Done():
