@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // M26 R3d-2a: storage and guards for ready-mode runs driven by the work queue.
@@ -473,6 +474,8 @@ type readySettle struct {
 	maxAttempts int
 	// wake is a queued durable drive's proposed wake information for a forward park (M26 R4d-2, P3).
 	wake *parkWake
+	// Set inside a timed settlement and published on this handle only after commit.
+	pollDeadline time.Time
 	// probe asks only whether the claim was superseded (R3d-2b): a superseded claim's own receipt gets at most its
 	// executed mark; a current claim gets errClaimStillCurrent and nothing is written.
 	probe bool

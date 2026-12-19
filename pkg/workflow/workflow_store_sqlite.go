@@ -220,7 +220,11 @@ type SQLiteStore struct {
 	path   string
 	mu     sync.Mutex
 	bounds deferralBounds // M26 R4b-3c: this handle's monotonic deadlines of durable deferrals (own mutex)
-	shadow map[string]*shadowState
+	// M26 R4d-2b: the timed-park maintenance cursor (rotating, with wraparound) and a test-only monotonic clock.
+	// Guarded by mu.
+	repairCursor string
+	monoForTest  func() time.Time
+	shadow       map[string]*shadowState
 	// shadowRev[id]: the journal revision shadow[id] reflects. A checkpoint diffs against the shadow only while the
 	// journal is still at that revision (checked under its write lock); otherwise another handle wrote, and the shadow
 	// is rebuilt from the rows. Guarded by mu.

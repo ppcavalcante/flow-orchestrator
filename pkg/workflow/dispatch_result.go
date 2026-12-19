@@ -256,6 +256,9 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 	if err != nil {
 		return DispositionUnknown, err
 	}
+	if rs != nil && got == DispositionParked && !rs.pollDeadline.IsZero() {
+		s.bounds.note(pollKey(workflowID, int64(c.token)), rs.pollDeadline)
+	}
 	if release && s.tokenState[workflowID] == c.token {
 		delete(s.tokenState, workflowID)
 		delete(s.claimSeqs, workflowID)
@@ -429,8 +432,12 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		if ob, err = readAttemptObligationsTx(ctx, tx, workflowID); err != nil {
 			return DispositionUnknown, false, err
 		}
+		pollStart := s.monoNow()
 		if pc, err = timedParkTx(ctx, tx, workflowID, ob, rs.wake, s.nowNanos(), s.leaseTTL.Nanoseconds()); err != nil {
 			return DispositionUnknown, false, err
+		}
+		if pc.pollAt.Valid {
+			rs.pollDeadline = pollStart.Add(s.leaseTTL)
 		}
 		res, err = tx.ExecContext(ctx, `UPDATE work_queue SET attempts=0, parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`,
 			wake_at=?, decided_max=?, poll_at=?, poll_base=?, park_reason=?

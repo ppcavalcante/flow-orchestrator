@@ -36,13 +36,13 @@ func (f *aqFix) park() parkRow {
 
 func (f *aqFix) now() int64 { return f.clk.Now().UnixNano() }
 
-// deferAt forges a Deferred retry of node b eligible at next.
+// deferAt forges a Deferred retry of node b decided now and eligible at next (no clock contradiction).
 func (f *aqFix) deferAt(next int64) {
 	f.t.Helper()
 	f.unguard("trg_node_attempts_update_v1")
-	delay := int64(time.Second)
+	delay := next - f.now()
 	require.NoError(f.t, rawExec(f.b, `UPDATE node_attempts SET state = 3, used = 1, decided_at = ?, delay = ?, next_eligible = ?
-		WHERE workflow_id = 'rq' AND node_name = 'b'`, next-delay, delay, next))
+		WHERE workflow_id = 'rq' AND node_name = 'b'`, f.now(), delay, next))
 	require.NoError(f.t, rawExec(f.b, `INSERT INTO nodes(workflow_id,node_name,status,output,has_output) VALUES ('rq','b','waiting','',0)`))
 	require.NoError(f.t, rawExec(f.b, `INSERT INTO waits(workflow_id,node_name,fire_at) VALUES ('rq','b',?)`, next))
 }
@@ -84,10 +84,11 @@ func (f *aqFix) claim() (WorkItem, error) {
 func TestAttemptPark_ARetryParkReleasesItsLeaseAndRecordsItsWake(t *testing.T) {
 	f := newAQ(t)
 	before := f.park()
-	next := f.now() + int64(time.Hour)
+	decided := f.now()
+	next := decided + int64(time.Hour)
 	r := f.retryPark(next)
 	assert.Equal(t, parkRow{parked: true, wakeAt: sql.NullInt64{Int64: next, Valid: true},
-		decidedMax: sql.NullInt64{Int64: next - int64(time.Second), Valid: true}, reason: sql.NullInt64{Int64: parkRetry, Valid: true},
+		decidedMax: sql.NullInt64{Int64: decided, Valid: true}, reason: sql.NullInt64{Int64: parkRetry, Valid: true},
 		token: before.token}, parkRow{parked: r.parked, wakeAt: r.wakeAt, decidedMax: r.decidedMax, pollAt: r.pollAt,
 		pollBase: r.pollBase, reason: r.reason, owner: r.owner, expiry: r.expiry, token: r.token, attempts: r.attempts},
 		"released (owner and expiry cleared, token kept), attempts reset, the retry's wake recorded")

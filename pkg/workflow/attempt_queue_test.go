@@ -72,7 +72,7 @@ func (f *aqFix) obligations() (attemptObligations, error) {
 func (f *aqFix) unguard(names ...string) {
 	f.t.Helper()
 	for _, n := range names {
-		require.NoError(f.t, rawExec(f.b, "DROP TRIGGER "+n))
+		require.NoError(f.t, rawExec(f.b, "DROP TRIGGER IF EXISTS "+n))
 	}
 }
 

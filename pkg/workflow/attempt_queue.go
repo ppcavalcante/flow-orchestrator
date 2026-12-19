@@ -253,6 +253,12 @@ func (o attemptObligations) any() bool { return o.open+o.deferred+o.blocking+o.p
 // identities. A run with neither discriminator nor queued binding has none. An inconsistent binding or ledger is
 // ErrCorruptData — a missing row never proves zero obligations.
 func readAttemptObligationsTx(ctx context.Context, tx *sql.Tx, id string) (attemptObligations, error) {
+	return collectObligationsTx(ctx, tx, id, nil)
+}
+
+// collectObligationsTx optionally returns all Deferred rows from the same validation pass.
+// The caller uses them only after the complete manifest and journal have passed.
+func collectObligationsTx(ctx context.Context, tx *sql.Tx, id string, deferred map[string]attemptRow) (attemptObligations, error) {
 	var retry, capability sql.NullInt64
 	var bound bool
 	err := tx.QueryRowContext(ctx, `SELECT
@@ -320,7 +326,8 @@ func readAttemptObligationsTx(ctx context.Context, tx *sql.Tx, id string) (attem
 		if err := rows.Scan(&node, &version, &maxA, &used, &reserved, &state, &decided, &delay, &nx,
 			&gn, &rebased, &status, &output, &wait); err != nil {
 			rows.Close() //nolint:errcheck,gosec // read-only cursor
-			return attemptObligations{}, classifyTxErr("attempt obligations", err)
+			// Next returned a row. A value that cannot be decoded is bad data.
+			return corrupt("undecodable attempt row")
 		}
 		row, ok := decodeTimedAttemptRow(maxA, used, reserved, state, nx, gn, decided, delay, rebased)
 		if !ok || (output != 0 && row.state != AttemptStateSucceeded) ||
@@ -334,6 +341,9 @@ func readAttemptObligationsTx(ctx context.Context, tx *sql.Tx, id string) (attem
 			o.open++
 		case row.state == AttemptStateDeferred:
 			o.deferred++
+			if deferred != nil {
+				deferred[node] = row
+			}
 		case row.state == AttemptStateIndeterminateBlocking:
 			o.blocking++
 			blockingAt[node] = row.used
@@ -442,8 +452,6 @@ var timedParkClosed = `state = 'claimed' AND parked IS NOT NULL AND attempts = 0
 var timedParkWake = `(cancel_requested IS NOT NULL OR wake_at <= ? OR poll_at <= ?
            OR EXISTS (SELECT 1 FROM attempt_resolutions ar WHERE ar.workflow_id = work_queue.workflow_id
                       AND ar.state = ` + strconv.Itoa(int(ResolutionPending)) + `))`
-
-var timedParkDue = timedParkClosed + " AND " + timedParkWake
 
 // clearWake clears every wake column (every exit from a timed park).
 const clearWake = `wake_at = NULL, poll_at = NULL, poll_base = NULL, decided_max = NULL, park_reason = NULL`

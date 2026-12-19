@@ -203,3 +203,16 @@ func (w *Workflow) RepairDeferred(ctx context.Context) (repaired bool, err error
 	}
 	return o.l.rev != before || errors.Is(err, errFullTxCleanup), nil
 }
+
+// matured returns the keys whose deadline has passed at base (M26 R4d-2b: a queued park's handle maturity).
+func (b *deferralBounds) matured(base time.Time) []deferKey {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []deferKey
+	for k, t := range b.m {
+		if !t.After(base) {
+			out = append(out, k)
+		}
+	}
+	return out
+}

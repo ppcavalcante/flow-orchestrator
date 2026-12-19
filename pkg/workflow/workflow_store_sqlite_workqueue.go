@@ -389,6 +389,12 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Commit repairs separately so even an empty claim poll keeps its repairs.
+	if queuedRetryDispatch && readyCap >= readyCapQueue {
+		if err := s.repairTimedParksLocked(ctx); err != nil {
+			return WorkItem{}, err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil) // IMMEDIATE (mp DSN) → the write lock spans scan+claim+flip.
 	if err != nil {
 		return WorkItem{}, classifyTxErr("claimnext begin", err)
@@ -435,6 +441,15 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	// leaseExpiryNanos() writes expiry through. It is NOT unixNanoNow() (the enqueue/flip wall clock): a
 	// FakeClock test advances THIS clock to lapse a lease deterministically, and the scan must see it.
 	reclaimNow := s.nowNanos()
+	var maturedClause string
+	var maturedArgs []any
+	if queuedRetryDispatch && readyCap >= readyCapQueue {
+		var err error
+		maturedClause, maturedArgs, err = s.maturedParksLocked(ctx, tx)
+		if err != nil {
+			return WorkItem{}, err
+		}
+	}
 	var tried []string
 	var capRefusal *CapacityError // set only when a SPECIFIC requested run (wantID) is refused by a cap
 	cancelledAny := false         // M18 ph87: true once a reclaim-terminalize-cancelled has run in this txn (BLOCKER-2)
@@ -448,15 +463,19 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?
 		                                     AND (l.owner_id <> '' OR NOT EXISTS
 		                                         (SELECT 1 FROM ready_runs r WHERE r.workflow_id = l.workflow_id AND r.retry = 1))))
-		                   OR (` + timedParkDue + `))
+		                   OR (` + timedParkClosed + ` AND (` + timedParkWake + maturedClause + `)))
 		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)
 		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.retry != 0 AND ? = 0)` +
 			hostClause + wantClause + typeClause + excludeClause + `
 		            ORDER BY enqueued_at LIMIT 1`
-		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then two wake instants,
-		// capability and retry gate, then the host, specific-run, type and exclusion filters.
-		scanArgs := append(append(append(append(append([]interface{}{}, reclaimNow, reclaimNow, reclaimNow, readyCap, boolToInt(queuedRetryDispatch)),
-			hostArgs...), wantArgs...), typeArgs...), excludeArgs...)
+		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then two wake instants and the
+		// matured runs (R4d-2b), capability and retry gate, then the host, specific-run, type and exclusion filters.
+		scanArgs := []any{reclaimNow, reclaimNow, reclaimNow}
+		scanArgs = append(scanArgs, maturedArgs...)
+		scanArgs = append(scanArgs, readyCap, boolToInt(queuedRetryDispatch))
+		for _, args := range [][]any{hostArgs, wantArgs, typeArgs, excludeArgs} {
+			scanArgs = append(scanArgs, args...)
+		}
 
 		var (
 			wf, typ, state         string
@@ -468,6 +487,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 			childVersionCol        sql.NullString // M26 R8: the pinned child definition version (NULL = unpinned)
 			timed, managed         bool           // timed park, managed ready run this caller is capable of driving
 		)
+		//nolint:gosec // G701: only fixed clauses and placeholders are appended. All values are bound
 		scanErr := tx.QueryRowContext(ctx, scanSQL, scanArgs...).Scan(&wf, &typ, &input, &state, &parentID, &parentSignal, &depthCol, &parkedCol, &cancelReqCol, &childVersionCol, &timed, &managed)
 		switch {
 		case errors.Is(scanErr, sql.ErrNoRows):
@@ -521,14 +541,17 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		// Timed parks can wake without a live owner. Verify the binding inside the same IMMEDIATE transaction.
 		// Keep a corrupt park untouched and let the next candidate compete for the slot.
 		if timed {
-			ob, err := readAttemptObligationsTx(ctx, tx, wf)
-			if err != nil && !errors.Is(err, ErrCorruptData) {
-				return WorkItem{}, err
-			}
-			if err != nil || !ob.bound || ob.retired || ob.open != 0 {
-				if wantID != "" {
-					return WorkItem{}, fmt.Errorf("%w: invalid timed park of %q", ErrCorruptData, wf)
+			park, err := readClosedParkTx(ctx, tx, wf)
+			if err != nil {
+				if !errors.Is(err, ErrCorruptData) || wantID != "" {
+					return WorkItem{}, err
 				}
+				tried = append(tried, wf)
+				continue
+			}
+			// Revalidate all sources, even when a stored wake also matched. Record wall-due
+			// attempts before the claim so that a later wall reversal cannot undo this offer.
+			if !s.observePark(park, reclaimNow, s.monoNow()) {
 				tried = append(tried, wf)
 				continue
 			}
