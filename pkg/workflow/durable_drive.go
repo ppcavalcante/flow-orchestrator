@@ -129,15 +129,18 @@ func classifyDurable(p *DurableRetryPolicy, err error) (dec RetryDecision) {
 // durableLedger is a durable drive's view of its binding: its authority, the journal revision it last committed or
 // read, each durable node's summary as of that revision, and the operations the next write carries.
 type durableLedger struct {
-	s         *SQLiteStore
-	auth      *ledgerAuthority
-	rev       int64
-	rows      map[string]attemptRow
-	policies  map[string]*DurableRetryPolicy
-	pending   []ledgerOp
-	live      Clock                // the workflow's own clock: every decision time after the drive's start
-	deadlines map[string]time.Time // This drive's current deferrals. Transitions replace or delete each entry.
-	rnd       func() float64
+	s        *SQLiteStore
+	auth     *ledgerAuthority
+	rev      int64
+	rows     map[string]attemptRow
+	policies map[string]*DurableRetryPolicy
+	pending  []ledgerOp
+	requests map[string]uint32 // pending resolution requests at the snapshot: node → attempt (M26 R4b-3d)
+	// checkRequests makes the next write compare the pending requests in SQL with requests (reconcile's plan).
+	checkRequests bool
+	live          Clock                // the workflow's own clock: every decision time after the drive's start
+	deadlines     map[string]time.Time // This drive's current deferrals. Transitions replace or delete each entry.
+	rnd           func() float64
 }
 
 func (l *durableLedger) now() int64 { return l.live.Now().UnixNano() }
@@ -149,7 +152,13 @@ func (l *durableLedger) add(op ledgerOp) { l.pending = append(l.pending, op) }
 // The queued operations are consumed either way: a failed write stops the drive, and the next one reloads.
 func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 	lw := &attemptWrite{auth: l.auth, expectRev: l.rev, ops: l.pending}
-	l.pending = nil
+	if l.checkRequests {
+		lw.requests = l.requests
+		if lw.requests == nil {
+			lw.requests = map[string]uint32{}
+		}
+	}
+	l.pending, l.checkRequests = nil, false
 	// Charge commit time to the delay without polling the wall clock.
 	decided := SystemClock().Now()
 	err := fn(lw)
@@ -295,7 +304,7 @@ func (w *Workflow) openDurable(tick Clock) (*openedDurable, error) {
 	if live == nil {
 		live = systemClock{}
 	}
-	l := &durableLedger{s: s, auth: auth, rev: snap.rev, rows: snap.attempts, policies: byName, live: live,
+	l := &durableLedger{s: s, auth: auth, rev: snap.rev, rows: snap.attempts, requests: snap.requests, policies: byName, live: live,
 		deadlines: make(map[string]time.Time), rnd: rand.Float64}
 	now := l.now()
 	start := now
@@ -385,6 +394,26 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase ma
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	// M26 R4b-3d: plan the host's resolution requests before any operation. A stop already committed wins: every
+	// request is superseded by the retain below. Otherwise tolerated requests apply in node order through the first
+	// hard one, which is applied too and stops the run: every later request is superseded, and the whole stop commits
+	// in this one write.
+	resolve := make(map[string]bool, len(l.requests))
+	newStop := false
+	if !stopping {
+		for _, name := range names {
+			if _, ok := l.requests[name]; !ok {
+				continue
+			}
+			resolve[name] = true
+			if n := w.dag.nodes[name]; n == nil || !n.continueOnError {
+				newStop = true
+				break
+			}
+		}
+		stopping = newStop
+	}
+	l.checkRequests = true // the plan holds only if the pending set in SQL is still the one read
 	now := l.now()
 	for _, name := range names {
 		row := l.rows[name]
@@ -414,15 +443,54 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase ma
 				d.SetWait(name, now+row.delay)
 			}
 		case AttemptStateIndeterminateBlocking:
-			if stopping {
+			switch {
+			case resolve[name]:
+				l.add(ledgerOp{kind: opResolve, node: name, expect: row, at: now})
+				d.SetNodeStatus(name, Failed)
+			case stopping:
 				l.add(ledgerOp{kind: opRetain, node: name, expect: row, at: now})
 			}
 		}
 	}
+	if newStop {
+		// As a live halt does (readyDrive's hardFail): what will not run now is settled in the stop's own write.
+		for name := range w.dag.nodes {
+			if st, _ := d.GetNodeStatus(name); st == Pending && !l.heldAfterPlan(name) {
+				d.SetNodeStatus(name, Skipped)
+			}
+		}
+		if w.hasCompensations() { // the hard failure and the rollback marker land in the same write
+			d.SetRollingBack(true)
+			d.SetTriggerCause(TriggerFailure)
+			var armed []string
+			d.ForEachWait(func(name string, _ int64) { armed = append(armed, name) })
+			for _, name := range armed {
+				d.ClearWait(name)
+			}
+		}
+	}
 	if len(l.pending) == 0 {
+		l.checkRequests = false
 		return nil
 	}
 	return l.commit(d)
+}
+
+// heldAfterPlan reports whether a durable node stays held at Pending by the operations planned so far: an attempt
+// retained or still blocking.
+func (l *durableLedger) heldAfterPlan(name string) bool {
+	row, ok := l.rows[name]
+	if !ok {
+		return false
+	}
+	state := row.state
+	for _, op := range l.pending {
+		if op.node == name {
+			state = op.result().state
+		}
+	}
+	return state == AttemptStateIndeterminateBlocking || state == AttemptStateIndeterminateRetained ||
+		state == AttemptStateOpen
 }
 
 // closeDeferredDurable clears a pending retry under a stopping decision: the deferral closes, its wait goes, and the

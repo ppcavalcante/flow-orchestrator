@@ -26,6 +26,8 @@ pkg/workflow/canonical.go	(*WorkflowData).canonicalizeForStore	fieldwrite	n/a	#0
 pkg/workflow/choice.go	(*choiceAction).bypassExcept	setnodestatus	bypassed	#0
 pkg/workflow/dag.go	markSkippedFrom	setnodestatus	indeterminate	#0
 pkg/workflow/durable_drive.go	(*Workflow).closeDeferredDurable	setnodestatus	skipped	#0
+pkg/workflow/durable_drive.go	(*Workflow).reconcileDurable	setnodestatus	failed	#0
+pkg/workflow/durable_drive.go	(*Workflow).reconcileDurable	setnodestatus	skipped	#0
 pkg/workflow/durable_drive.go	(*readyDrive).acceptDurable	setnodestatus	failed	#0
 pkg/workflow/node.go	(*Node).execute	setnodestatus	completed	#0
 pkg/workflow/node.go	(*Node).execute	setnodestatus	completed	#1

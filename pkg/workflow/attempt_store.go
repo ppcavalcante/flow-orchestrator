@@ -142,6 +142,47 @@ BEGIN SELECT RAISE(ABORT, '` + sqlAttemptBoundMsg + `'); END;
 CREATE TRIGGER IF NOT EXISTS trg_attempt_events_delete_v1 BEFORE DELETE ON attempt_events
     WHEN NOT (IFNULL((SELECT 1 WHERE ` + "%GAP_OLD%" + `), 0) = 1
               OR EXISTS (SELECT 1 FROM attempt_runs r WHERE r.workflow_id = OLD.workflow_id AND r.active = 0))
+BEGIN SELECT RAISE(ABORT, '` + sqlAttemptBoundMsg + `'); END;
+CREATE TABLE IF NOT EXISTS attempt_resolutions (
+    workflow_id  TEXT NOT NULL,
+    node_name    TEXT NOT NULL,
+    attempt      INTEGER NOT NULL,
+    generation   INTEGER NOT NULL,          -- the binding generation the request was made against
+    decision     INTEGER NOT NULL,          -- AttemptResolution
+    key          BLOB NOT NULL,             -- the host's idempotency key (1..128 bytes); never in telemetry
+    requested_at INTEGER NOT NULL,
+    state        INTEGER NOT NULL,          -- ResolutionState: 1 pending, 2 applied, 3 superseded
+    applied_seq  INTEGER NOT NULL DEFAULT 0, -- the Resolved event's sequence once applied
+    PRIMARY KEY (workflow_id, node_name, attempt)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_attempt_resolutions_state ON attempt_resolutions(workflow_id, state);
+CREATE TRIGGER IF NOT EXISTS trg_attempt_resolutions_insert_v1 BEFORE INSERT ON attempt_resolutions
+    WHEN NEW.state IS NOT 1 OR NEW.applied_seq IS NOT 0 OR NEW.decision IS NOT 1
+      OR typeof(NEW.key) IS NOT 'blob' OR length(NEW.key) NOT BETWEEN 1 AND 128
+      OR typeof(NEW.attempt) IS NOT 'integer' OR typeof(NEW.requested_at) IS NOT 'integer' OR NEW.requested_at <= 0
+      OR NOT EXISTS (SELECT 1 FROM attempt_runs r JOIN workflows w ON w.id = r.workflow_id
+                     WHERE r.workflow_id = NEW.workflow_id AND r.active = 1 AND r.generation IS NEW.generation
+                       AND w.attempt_rev = r.committed_rev AND w.rolling_back = 0)
+      OR NOT EXISTS (SELECT 1 FROM node_attempts a WHERE a.workflow_id = NEW.workflow_id
+                     AND a.node_name = NEW.node_name AND a.state = 7 AND a.reserved = 0 AND a.used = NEW.attempt)
+      OR EXISTS (SELECT 1 FROM attempt_resolutions q WHERE q.workflow_id = NEW.workflow_id
+                 AND q.node_name = NEW.node_name AND q.attempt = NEW.attempt)
+BEGIN SELECT RAISE(ABORT, '` + sqlAttemptBoundMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_attempt_resolutions_update_v1 BEFORE UPDATE ON attempt_resolutions
+    WHEN NEW.workflow_id IS NOT OLD.workflow_id OR NEW.node_name IS NOT OLD.node_name
+      OR NEW.attempt IS NOT OLD.attempt OR NEW.generation IS NOT OLD.generation OR NEW.decision IS NOT OLD.decision
+      OR NEW.key IS NOT OLD.key OR NEW.requested_at IS NOT OLD.requested_at
+      OR OLD.state IS NOT 1 OR NEW.state NOT IN (2, 3)
+      OR (NEW.state = 3 AND (NEW.applied_seq IS NOT 0 OR NOT EXISTS (SELECT 1 FROM node_attempts a
+              WHERE a.workflow_id = OLD.workflow_id AND a.node_name = OLD.node_name AND a.state = 8)))
+      OR (NEW.state = 2 AND NOT EXISTS (SELECT 1 FROM attempt_events e JOIN node_attempts a
+              ON a.workflow_id = e.workflow_id AND a.node_name = e.node_name
+              WHERE e.seq = NEW.applied_seq AND e.workflow_id = OLD.workflow_id AND e.node_name = OLD.node_name
+                AND e.attempt = OLD.attempt AND e.kind = 9 AND a.state = 9 AND a.used = OLD.attempt
+                AND a.last_seq = NEW.applied_seq))
+      OR NOT (IFNULL((SELECT 1 WHERE ` + "%GAP_OLD%" + `), 0) = 1)
+BEGIN SELECT RAISE(ABORT, '` + sqlAttemptBoundMsg + `'); END;
+CREATE TRIGGER IF NOT EXISTS trg_attempt_resolutions_delete_v1 BEFORE DELETE ON attempt_resolutions
 BEGIN SELECT RAISE(ABORT, '` + sqlAttemptBoundMsg + `'); END;`
 
 // attemptLedgerDDL is attemptLedgerSchema with the gap predicate filled in for NEW and OLD rows.

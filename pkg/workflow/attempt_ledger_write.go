@@ -33,7 +33,13 @@ type attemptWrite struct {
 	retire       bool
 	used         bool
 	committedRev int64
+	// requests, when not nil, is the pending resolution set the write was planned from (reconcile's): the write aborts
+	// with errResolutionsChanged, before any effect commits, unless SQL still holds exactly that set (M26 R4b-3d).
+	requests map[string]uint32
 }
+
+// errResolutionsChanged reports a reconcile planned from a pending resolution set that changed before it committed.
+var errResolutionsChanged = fmt.Errorf("%w: its resolution requests changed", ErrJournalChanged)
 
 // ledgerOpKind is what one ledger operation does to a node's attempt summary.
 type ledgerOpKind uint8
@@ -44,6 +50,7 @@ const (
 	opCloseDeferred                         // Deferred → Closed, no event: a durable stop clears a pending retry
 	opRetain                                // IndeterminateBlocking → IndeterminateRetained, no event: a later stop
 	opRebase                                // Deferred → Deferred from now, once per attempt, Rebased (M26 R4b-3c)
+	opResolve                               // IndeterminateBlocking → ResolvedFailed, Resolved: a host request applied (M26 R4b-3d)
 )
 
 // attemptRow is a node's attempt summary as the drive read it: every operation compares all of it.
@@ -146,6 +153,10 @@ func (op ledgerOp) validate() error {
 		if e.state != AttemptStateIndeterminateBlocking || e.reserved != 0 {
 			return errLedgerOp(op, "only a blocking unknown outcome is retained")
 		}
+	case opResolve:
+		if e.state != AttemptStateIndeterminateBlocking || e.reserved != 0 || e.used != e.maxAttempts {
+			return errLedgerOp(op, "only a blocking unknown outcome is resolved")
+		}
 	case opRebase:
 		if e.state != AttemptStateDeferred || e.reserved != 0 || e.used == 0 || e.rebasedFor == e.used {
 			return errLedgerOp(op, "a rebase needs a deferred attempt not yet rebased")
@@ -234,6 +245,8 @@ func (op ledgerOp) result() attemptRow {
 		r.state = AttemptStateClosed
 	case opRetain:
 		r.state = AttemptStateIndeterminateRetained
+	case opResolve:
+		r.state = AttemptStateResolvedFailed
 	case opRebase:
 		r.state, r.delay, r.decidedAt, r.rebasedFor = AttemptStateDeferred, e.delay, op.at, e.used
 		r.nextEligible = op.at + e.delay
@@ -266,6 +279,8 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 		}
 	case opRebase:
 		event, number, eventNext = AttemptRebased, e.used, next // non-closing: the attempt it concerns
+	case opResolve:
+		event, number = AttemptResolved, e.used // non-closing: the unknown attempt it resolves
 	}
 	due := int64(math.MaxInt64) // only a reservation of a deferred attempt must be due
 	if op.kind == opReserve {
@@ -280,6 +295,9 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 		id, op.node, e.state, e.used, e.reserved, e.gen, e.maxAttempts, e.nextEligible, due,
 		e.decidedAt, e.delay, e.rebasedFor); err != nil {
 		return err
+	}
+	if op.kind == opRetain {
+		return supersedeResolutionTx(ctx, tx, id, op.node, e.used)
 	}
 	if event == 0 {
 		return nil
@@ -298,8 +316,39 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 	if err != nil || seq <= 0 {
 		return fmt.Errorf("%w: attempt event of node %q: no sequence", ErrCorruptData, op.node)
 	}
-	return execOneRow(ctx, tx, "attempt ledger sequence "+op.node,
-		`UPDATE node_attempts SET last_seq = ? WHERE workflow_id = ? AND node_name = ?`, seq, id, op.node)
+	if err := execOneRow(ctx, tx, "attempt ledger sequence "+op.node,
+		`UPDATE node_attempts SET last_seq = ? WHERE workflow_id = ? AND node_name = ?`, seq, id, op.node); err != nil {
+		return err
+	}
+	if op.kind != opResolve {
+		return nil
+	}
+	// The host's request for exactly this attempt, pending, made against the binding this write holds.
+	return execOneRow(ctx, tx, "apply the resolution request of "+op.node, `UPDATE attempt_resolutions
+		SET state = ?, applied_seq = ? WHERE workflow_id = ? AND node_name = ? AND attempt = ? AND state = ?
+		  AND decision = ? AND generation = (SELECT r.generation FROM attempt_runs r WHERE r.workflow_id = ?)`,
+		ResolutionApplied, seq, id, op.node, e.used, ResolutionPending, ResolveFailed, id)
+}
+
+// supersedeResolutionTx records any pending request of a node that a stop retains as superseded, including one that
+// arrived after the drive read its snapshot. Zero rows is legal only when none is pending afterwards: a request left
+// pending on a retained node (a skipped update) aborts the transaction.
+func supersedeResolutionTx(ctx context.Context, tx *sql.Tx, id, node string, attempt uint32) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE attempt_resolutions SET state = ? WHERE workflow_id = ? AND node_name = ?
+		AND state = ? AND attempt = ? AND decision = ?
+		AND generation = (SELECT r.generation FROM attempt_runs r WHERE r.workflow_id = ?)`,
+		ResolutionSuperseded, id, node, ResolutionPending, attempt, ResolveFailed, id); err != nil {
+		return attemptBoundErr("supersede a resolution request", classifyTxErr("resolution request", err))
+	}
+	var left int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM attempt_resolutions WHERE workflow_id = ? AND node_name = ?
+		AND state = ?`, id, node, ResolutionPending).Scan(&left); err != nil {
+		return classifyTxErr("resolution request", err)
+	}
+	if left != 0 {
+		return fmt.Errorf("%w: node %q is retained with a resolution request still pending", ErrCorruptData, node)
+	}
+	return nil
 }
 
 // attemptNodeShapeOK reports whether a durable node's journal shape agrees with its attempt summary state. Every
@@ -501,6 +550,15 @@ func checkLedgerChanges(ctx context.Context, tx *sql.Tx, id string, seen map[str
 // gap — or, retiring, retires the run in the same compare-and-swap. A run retires only with no attempt open, deferred or
 // blocking.
 func finishLedgerWriteTx(ctx context.Context, tx *sql.Tx, id string, lw *attemptWrite, changes []shadowEdit, full bool) error {
+	if lw.requests != nil {
+		now, err := pendingResolutionsTx(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !sameResolutions(now, lw.requests) {
+			return errResolutionsChanged
+		}
+	}
 	seen := make(map[string]bool, len(lw.ops))
 	for _, op := range lw.ops {
 		if seen[op.node] {
@@ -527,6 +585,14 @@ func finishLedgerWriteTx(ctx context.Context, tx *sql.Tx, id string, lw *attempt
 	}
 	if unfinished != 0 {
 		return fmt.Errorf("%w: workflow %q retires with %d unfinished attempts", ErrValidation, id, unfinished)
+	}
+	var requested int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM attempt_resolutions WHERE workflow_id = ? AND state = ?`,
+		id, ResolutionPending).Scan(&requested); err != nil {
+		return classifyTxErr("attempt ledger retirement", err)
+	}
+	if requested != 0 {
+		return fmt.Errorf("%w: workflow %q retires with %d pending resolution requests", ErrValidation, id, requested)
 	}
 	return execOneRow(ctx, tx, "retire the attempt ledger", `UPDATE attempt_runs SET active = 0,
 		committed_rev = committed_rev + 1
@@ -830,6 +896,7 @@ type ledgerSnapshot struct {
 	rev      int64
 	auth     *ledgerAuthority
 	attempts map[string]attemptRow
+	requests map[string]uint32 // pending resolution requests: node → attempt
 }
 
 // readLedgerSnapshot reads id's journal, binding and attempt ledger in one read transaction and validates them
@@ -866,13 +933,25 @@ func (s *SQLiteStore) readLedgerSnapshot(id, digest string, nodes []attemptNodeP
 	if err != nil {
 		return nil, err
 	}
+	requests, err := pendingResolutionsTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	for node, attempt := range requests {
+		// A pending request exists only for a blocking attempt: the request requires it, and both ways out of it
+		// (resolve, retain) settle the request in the same transaction.
+		if row, ok := attempts[node]; !ok || row.state != AttemptStateIndeterminateBlocking || row.used != attempt {
+			return nil, fmt.Errorf("%w: a pending resolution request of node %q does not match its attempt state",
+				ErrCorruptData, node)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, classifyTxErr("finish attempt ledger read", err)
 	}
 	if sh, serr := shadowFromData(data); serr == nil {
 		s.setShadowLocked(id, sh, rev)
 	}
-	return &ledgerSnapshot{data: data, rev: rev, auth: auth, attempts: attempts}, nil
+	return &ledgerSnapshot{data: data, rev: rev, auth: auth, attempts: attempts, requests: requests}, nil
 }
 
 // readAttemptRowsTx reads every durable node's summary of id and checks each against data's journal shape.

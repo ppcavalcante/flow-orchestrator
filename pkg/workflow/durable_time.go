@@ -146,6 +146,9 @@ func (w *Workflow) durableTickDue(s *SQLiteStore, now time.Time) (bool, error) {
 	l := durableLedger{s: s, auth: snap.auth, rows: snap.attempts, deadlines: make(map[string]time.Time)}
 	base := SystemClock().Now()
 	l.observeDeferrals(now.UnixNano(), now.UnixNano(), base)
+	if len(snap.requests) != 0 {
+		return true, nil // a pending resolution request is the run's durable wake (M26 R4b-3d)
+	}
 	for _, deadline := range l.deadlines {
 		if !deadline.After(base) {
 			return true, nil
@@ -156,13 +159,15 @@ func (w *Workflow) durableTickDue(s *SQLiteStore, now time.Time) (bool, error) {
 
 // RepairDeferred is the maintenance entry of a durable run (M26 R4b-3c): under the drive's lease it reopens the
 // run's existing binding and commits only its reconciliation — reservations a crash left open, a committed stop's
-// cleanup, and the once-per-attempt rebase of a deferral the wall clock contradicts. It invokes no action, reserves
-// no attempt and never binds: an id with no binding is ErrNotFound, a retired one ErrAttemptRunBound. repaired
-// reports whether a write committed.
+// cleanup, the once-per-attempt rebase of a deferral the wall clock contradicts, and the host's pending resolution
+// requests (M26 R4b-3d). It invokes no action or compensation, reserves no attempt and never binds: an id with no
+// binding is ErrNotFound, a retired one ErrAttemptRunBound. repaired reports whether a write committed.
 //
 // DueTimers stays read-only and due-only, so a host services repair independently of it: page AttemptRuns (with
 // wraparound) and call RepairDeferred and Tick for each run periodically, call Execute at startup to recover every
-// run, and call Execute after requesting a resolution or when new work may be runnable.
+// run, and call Execute after requesting a resolution, after a repair that reports repaired, or when new work may be
+// runnable. A repair can consume a pending request — the only wake Tick sees for it — and leave released dependents,
+// a rollback or the run's retirement for the next Execute.
 func (w *Workflow) RepairDeferred(ctx context.Context) (repaired bool, err error) {
 	if err := w.preflightReady(); err != nil {
 		return false, err
