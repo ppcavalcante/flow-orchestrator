@@ -556,3 +556,74 @@ caller reports Unknown while the receipt stands); malformed facts (`Consistent` 
 a trigger without its rollback flag (one enum); wake hints and mailbox delivery
 (`pkg/workflow/ready_child_review_test.go`); mixed-fleet legacy writers (`m26_mixed_fleet_test.go`); a done child
 whose retained result is missing (Go reports `ErrCorruptData`).
+
+## `M26NodeRetry.tla` — M26 R4c durable node retries on a direct drive
+
+This bounded model checks one single-process run with independent siblings. Each has a total attempt budget
+and a fixed positive delay `D`. The process can lose its workers and cached deadlines at any point. A committed
+reservation survives even if its acknowledgement was lost. Each subsequent drive starts with reconciliation.
+The coordinator waits for confirmation before admission. Invocation and an optional external effect are
+separate worker steps. An admitted worker may race a stop.
+
+`durable_drive.go` commits each outcome with the journal transition. A hard failure also closes deferred
+siblings, retains blocking unknowns and supersedes their pending requests. Open siblings drain or are
+reconciled after a crash. A retryable failure on the last attempt remains exhausted during drain.
+`attempt_resolution.go` records a host request separately. Reconciliation applies requests in node order
+through the first hard decision. A request received during work may wait for the next drive. The model
+assumes a lost initial reply and permits same-key replay at each disposition, including after retirement.
+
+`durable_time.go` observes every deferral on entry and on a poll. The handle keeps the earliest of its
+previous deadline and monotonic now plus the remaining wall delay clamped to `[0,D]`. Each live drive
+uses its fixed deadline. A backward jump may require one rebase per attempt, unless the row is already
+due. A rebase cannot extend the cached deadline. A new process starts a new observation interval.
+
+| Positive config | Distinct states | Coverage |
+|---|---:|---|
+| `M26NodeRetry` | 354,931 | Two siblings, two attempts, one hard node, one reversal |
+| `M26NodeRetryOrder` | 154,811 | Three siblings, two hard nodes, one attempt, no clock steps |
+| `M26NodeRetryClock` | 17,682 | One sibling, two attempts, two reversals |
+| `M26NodeRetryForward` | 11,179 | One sibling, three attempts, one independent forward jump |
+| `M26NodeRetryFair` | 122 | Two suspect deferrals after restart, frozen wall, fair recovery |
+
+`ReservationHistory` checks the summary against a separate count of committed reservations. `AtomicHistory`
+checks journal status, retry wait and closing history after every transition, including with siblings in
+flight. This refines the waiting and wake rules of M10’s `WaitingSound` and `WokeOnlyWhenReady` for engine
+retry waits via `AtomicHistory` and `NoEarlyRetry`. `StopCleanup` and `NoAdmissionAfterStop` allow draining.
+`NoBurst` checks that at most one extra reservation fits beyond the ordinary delay budget on a forward jump.
+
+`BoundedEligibility` checks the deadline from the first observation on a handle. `DeadlineStable` checks
+each later observation. Skipping a necessary rebase violates the stored-wall guarantee even when the live
+deadline still works. `Settled` separately checks progress in a fair suffix, following M10’s conditioned
+progress approach. After the last crash the host eventually reconciles both suspect rows. Monotonic time
+advances through their delay, slots are available, and continuously enabled work advances and returns.
+Each remaining attempt eventually finishes, closes under a stop or rests awaiting resolution. This covers
+one run and excludes host paging latency, repeated handle loss and waiting for external decisions.
+
+| Seeded break | Required violation |
+|---|---|
+| `ResetOnRecovery` | `WithinBudget` |
+| `InvokeBeforeConfirm` | `InvokedOnlyReserved` |
+| `SplitOutcome` | `AtomicHistory` |
+| `NoRebase`, `RepeatRebase` | `StoredDelayBound` |
+| `ExtendBound` | `BoundedEligibility` |
+| `InterruptAsFailed` | `NoFailureFromInterruption` |
+| `NoSupersede` | `RequestOnlyWhileBlocking` |
+| `AnyOrder` | `StopBeatsResolution` |
+| `DoubleClose` | `OneOutcomePerNumber` |
+| `EarlyRetire` | `NoRetireWithObligations` |
+| `ReserveAfterStop` | `NoReserveAfterStop` |
+| `EarlyRetry` | `NoEarlyRetry` |
+| `Reapply` | `ResolutionOnce` |
+
+The `W` configs require reachable witnesses. `LostConfirm` loses a committed reservation before invocation.
+`InterruptThenSucceed` loses an effect’s result and succeeds on the next number. `RetryThenSucceed` starts
+with a retryable failure. `Resolved`, `Superseded`, `LostAckReplay`, `Drain` and `RetiredAfterStop` exercise
+host decisions and stops. `RebasedThenSucceed`, `SecondRegressionDue`, `ForwardDue`, `HiddenSuspect` and
+`TwoSuspects` cover recovery and independent clocks. The second regression follows the first rebase on
+the same attempt. The hidden suspect has a later stored wake than an unaffected sibling.
+
+The safety runs allow arbitrary sibling scheduling, quiet yields and worker interruptions. One wall sample
+abstracts entry through the recheck. Go tests cover different Tick and live samples, jitter, SQL compare-and-set
+checks, pending-set races, request key conflicts and mailbox guards. Dependencies and rollback execution belong
+to `M26ReadyNodes`. Queue admission, takeover, cancellation, park and receipt rules, cross-run fairness and
+M20Parked’s occupied-slot count belong to R4d. No other module is composed into this one.
