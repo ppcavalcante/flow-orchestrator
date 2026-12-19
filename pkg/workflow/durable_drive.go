@@ -281,7 +281,59 @@ func (w *Workflow) executeDurableLocked(ctx context.Context, resumable *resumabl
 	if data.IsRollingBack() {
 		return w.finishDurableRollback(data, nil, l)
 	}
-	return w.executeReadyDurable(ctx, data, l, resumable)
+	// The last node may have committed just before a crash. Recover that outcome
+	// before a new caller's cancellation could arm a rollback on a finished run.
+	if failures := readyHardFailures(w.dag, data); len(failures) != 0 {
+		if w.hasCompensations() {
+			return fmt.Errorf("%w: hard saga failure without a rollback marker", ErrCorruptData)
+		}
+		return l.retireHalt(data, newExecutionError(failures))
+	}
+	for name := range w.dag.nodes {
+		if st, _ := data.GetNodeStatus(name); !isTerminalStatus(st) {
+			// A halt or rollback retires at its own exit. Only success falls through.
+			if err := w.executeReadyDurable(ctx, data, l, resumable); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	return l.retire(data)
+}
+
+// retireHalt runs after the non-saga halt drained, or on recovery of that halt.
+// Interrupted siblings may still be Pending or Waiting, but cannot run again.
+func (l *durableLedger) retireHalt(d *WorkflowData, result *ExecutionError) error {
+	var armed []string
+	d.ForEachWait(func(name string, _ int64) { armed = append(armed, name) })
+	for _, name := range armed {
+		d.ClearWait(name)
+	}
+	if err := l.retire(d); err != nil {
+		return errors.Join(result, err)
+	}
+	return result
+}
+
+// retire is called only from a confirmed forward terminal exit or as the
+// authoritative final rollback save. The retirement CAS also checks all
+// durable node shapes and refuses any outstanding ledger work.
+func (l *durableLedger) retire(d *WorkflowData) error {
+	if len(l.pending) != 0 {
+		return fmt.Errorf("%w: retirement with uncommitted attempt operations", ErrCorruptData)
+	}
+	changed, _ := d.drainDeltaCapture()
+	err := l.write(func(lw *attemptWrite) error {
+		lw.retire = true
+		if d.IsRollingBack() {
+			return l.s.saveLedger(d, driveFence{}, lw)
+		}
+		return l.s.saveDeltaLedger(changed, d, driveFence{}, lw)
+	})
+	if err == nil || errors.Is(err, errFullTxCleanup) {
+		return nil
+	}
+	return fmt.Errorf("retire the attempt ledger of %q: %w", l.auth.id, err)
 }
 
 // stopping reports whether d is under a durable stopping decision: a committed hard failure, or the rollback marker.
@@ -504,7 +556,7 @@ func (w *Workflow) executeReadyDurable(ctx context.Context, data *WorkflowData, 
 // undo or final save, and every save is ledger-bearing.
 func (w *Workflow) finishDurableRollback(data *WorkflowData, cause error, l *durableLedger) error {
 	return w.finishRollbackWith(data, cause, l.save, rollbackOpts{
-		isolate: true, strict: true, finalSave: l.save,
+		isolate: true, strict: true, finalSave: l.retire,
 		// Even in SP, a deadline before admission leaves the undo pending.
 		admit: func(ctx context.Context) error { return ctx.Err() },
 	})

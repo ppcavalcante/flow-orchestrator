@@ -662,6 +662,9 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			}
 			return x.w.finishRollback(x.base, execErr, x.save)
 		}
+		if x.ledger != nil {
+			return x.ledger.retireHalt(x.base, execErr)
+		}
 		x.tag(queueEndOutcome, readyHalted, execErr)
 		return execErr
 	}

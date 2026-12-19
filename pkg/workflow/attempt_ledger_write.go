@@ -690,10 +690,11 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 			return err
 		}
 		if bound {
-			if pre <= 0 {
+			// A retired binding is refused first, before its anchor is required: an explicit Delete may have removed it.
+			auth, err = validateLedgerBindingTx(ctx, tx, id, digest, nodes)
+			if err == nil && pre <= 0 {
 				return fmt.Errorf("%w: missing ledger revision for %q", ErrCorruptData, id)
 			}
-			auth, err = validateLedgerBindingTx(ctx, tx, id, digest, nodes)
 			return err
 		}
 		if err := bindAttemptRunTx(ctx, tx, id, false, digest, nodes, unixNanoNow()); err != nil {
@@ -736,17 +737,21 @@ func validateLedgerBindingTx(ctx context.Context, tx *sql.Tx, id, digest string,
 		gen, queued, active, committed, anchor int64
 		bdigest                                string
 	)
+	var hasAnchor int64
 	if err := tx.QueryRowContext(ctx, `SELECT r.generation, r.queued, r.digest, r.active, r.committed_rev,
-		w.attempt_rev FROM attempt_runs r JOIN workflows w ON w.id = r.workflow_id WHERE r.workflow_id = ?`, id).
-		Scan(&gen, &queued, &bdigest, &active, &committed, &anchor); err != nil {
+		COALESCE(w.attempt_rev, 0), w.id IS NOT NULL FROM attempt_runs r LEFT JOIN workflows w ON w.id = r.workflow_id
+		WHERE r.workflow_id = ?`, id).
+		Scan(&gen, &queued, &bdigest, &active, &committed, &anchor, &hasAnchor); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: bound workflow %q has no anchor", ErrCorruptData, id)
+			return nil, fmt.Errorf("%w: workflow %q has no attempt ledger binding", ErrCorruptData, id)
 		}
 		return nil, classifyTxErr("attempt ledger binding", err)
 	}
 	switch {
 	case active != 1:
-		return nil, fmt.Errorf("%w: workflow %q has retired its attempt ledger", ErrAttemptRunBound, id)
+		return nil, fmt.Errorf("%w: workflow %q is retired: start new work under a fresh id", ErrAttemptRunBound, id)
+	case hasAnchor != 1:
+		return nil, fmt.Errorf("%w: bound workflow %q has no anchor", ErrCorruptData, id)
 	case queued != 0:
 		return nil, fmt.Errorf("%w: workflow %q is bound by a queue drive", ErrAttemptRunBound, id)
 	case bdigest != digest:

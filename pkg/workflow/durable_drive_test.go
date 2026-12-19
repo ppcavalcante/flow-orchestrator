@@ -101,7 +101,7 @@ func TestDurableDrive_RetryThenSucceed(t *testing.T) {
 	assert.Equal(t, AttemptStateSucceeded, sum.State)
 	assert.Equal(t, uint32(0), sum.Remaining)
 	assert.Equal(t, Completed, statusNow(s, "b"))
-	require.NoError(t, w.Execute(context.Background()), "a finished run re-drives as a no-op")
+	require.ErrorIs(t, w.Execute(context.Background()), ErrAttemptRunBound, "a finished run is retired (R4b-3b)")
 	assert.Equal(t, int32(3), calls.Load())
 }
 

@@ -271,6 +271,12 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	}
 	defer release()
 
+	// M26 R4b-3b: a retired durable run is refused under the lease, before the no-work return below.
+	if s, ok := w.Store.(*SQLiteStore); ok && s != nil && w.durableDrive() {
+		if err := s.refuseRetiredNow(w.WorkflowID); err != nil {
+			return false, err
+		}
+	}
 	// M26 R3: a ready drive reads the checkpoint on disk, not one a deferring store still holds in memory.
 	if err := w.flushDeferredForReady(); err != nil {
 		return false, err
