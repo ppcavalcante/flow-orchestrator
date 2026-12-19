@@ -18,6 +18,7 @@ Welcome to the Flow Orchestrator Guides section. These guides provide in-depth i
 - [**Work Dispatch**](./dispatch.md) - Competing-consumers job queue over the multi-process SQLite store (M17)
 - [**Scheduling & Concurrency Caps**](./scheduling.md) - Cron/interval/one-shot schedules + "K of type X running at once" caps (M20)
 - [**Dynamic Fan-out**](./fanout.md) - Map a branch action over N runtime-discovered items → N parallel branches → fan-in (M21)
+- [**Durable Node Retries**](./durable-retries.md) - Crash- and clock-safe retry budgets, unknown outcomes, the host loop (M26)
 - [**Error Handling**](./error-handling.md) - Strategies for handling errors in workflows
 - [**Benchmarks**](./benchmarks.md) - Performance benchmarks and analysis
 

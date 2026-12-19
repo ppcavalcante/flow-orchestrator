@@ -182,7 +182,7 @@ func TestDurableRetry_IdentityBindsThePolicy(t *testing.T) {
 	assert.Empty(t, durableIdentityEntries(d.nodes["a"]), "an unconfigured node adds nothing: its digest bytes are unchanged")
 }
 
-// Every drive entry refuses a graph with a durable option before it writes anything.
+// Every direct drive entry refuses a durable graph on a multi-process store (R4d) before it writes anything.
 func TestDurableRetry_DrivesRefusedBeforeAnyEffect(t *testing.T) {
 	graphs := map[string]func(*WorkflowBuilder){
 		"durable retry": func(b *WorkflowBuilder) {
@@ -200,11 +200,11 @@ func TestDurableRetry_DrivesRefusedBeforeAnyEffect(t *testing.T) {
 		}
 		for dname, drive := range drives {
 			t.Run(gname+"/"+dname, func(t *testing.T) {
-				s := readySQLite(t)
+				s, _ := ledgerStore(t, WithMultiProcess())
 				b := readyBuilder()
 				add(b)
 				w := readyWF(t, b, s)
-				require.ErrorIs(t, drive(w), errDurableRetryUnavailable)
+				require.ErrorIs(t, drive(w), ErrValidation)
 				_, err := s.Load(w.WorkflowID)
 				require.ErrorIs(t, err, ErrNotFound, "no journal was written")
 				var signals int

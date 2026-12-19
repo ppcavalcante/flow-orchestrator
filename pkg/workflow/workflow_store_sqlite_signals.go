@@ -22,8 +22,50 @@ var _ SignalStore = (*SQLiteStore)(nil)
 // sig.ID and succeeds regardless of whether the workflow instance exists (no FK — early-signal
 // buffering). The payload is JSON-encoded (the same marshal the file stores use), so the ph90
 // defensive decode tolerates the round-trip.
+//
+// A run whose durable attempt ledger is retired (M26 R4b-3b) is refused with ErrAttemptRunBound, for a new signal
+// and a replacement alike, atomically with the write: it can never drive again. A delivery committed before the
+// retirement may stay buffered.
 func (s *SQLiteStore) DeliverSignal(workflowID string, sig Signal) error {
 	return s.deliverSignal(workflowID, sig, false)
+}
+
+// deliveryGuard is the predicate a mailbox write is conditioned on, evaluated inside its one statement.
+type deliveryGuard struct {
+	kind deliveryKind
+	auth *ledgerAuthority // deliverDurable: the exact active direct binding the drive holds
+}
+
+type deliveryKind uint8
+
+const (
+	// deliverStandalone: a producer's DeliverSignal. Refuses only a retired durable run (a signal may be buffered
+	// before any drive, a binding included).
+	deliverStandalone deliveryKind = iota
+	// deliverCombined: DeliverAndResume of a graph with no durable node. Refuses a queued ready run and any run bound
+	// to an attempt ledger: neither is driven by it.
+	deliverCombined
+	// deliverDurable: DeliverAndResume of a durable graph (M26 R4b-3e), after binding under the drive's locker.
+	// Requires that exact binding — active, direct, the same generation and definition digest — and no queue
+	// ownership, ready_runs or work_queue (marked or not), so a caller with another definition can neither add nor
+	// replace a signal.
+	deliverDurable
+)
+
+// sql is the guard's condition and its arguments.
+func (g deliveryGuard) sql(id string) (string, []any) {
+	switch g.kind {
+	case deliverCombined:
+		return `NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?)
+		     AND NOT EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ?)`, []any{id, id}
+	case deliverDurable:
+		return `EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ? AND active = 1 AND queued = 0
+		                AND generation = ? AND digest = ?)
+		     AND NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?)
+		     AND NOT EXISTS (SELECT 1 FROM work_queue WHERE workflow_id = ?)`,
+			[]any{id, int64(g.auth.generation), g.auth.digest, id, id} //nolint:gosec // G115: a generation is a positive SQLite integer
+	}
+	return `NOT EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ? AND active = 0)`, []any{id}
 }
 
 // deliverSignal is DeliverSignal; refuseManaged makes the delivery itself refuse a queued ready run (M26 R3d-2a):
@@ -31,17 +73,48 @@ func (s *SQLiteStore) DeliverSignal(workflowID string, sig Signal) error {
 // with nothing written. A delivery that commits before the run is bound stands (a same-id replacement included), even
 // when DeliverAndResume's drive is then refused — delivery and drive are independent steps.
 func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged bool) error {
-	if err := validateWorkflowID(workflowID); err != nil {
-		return err
-	}
-	if err := validateSignalID(sig.ID); err != nil {
-		return err
-	}
-	payloadStr, err := marshalSignalPayload(sig.Payload)
+	payloadStr, err := prepareSignal(workflowID, sig)
 	if err != nil {
 		return err
 	}
+	g := deliveryGuard{kind: deliverStandalone}
+	if refuseManaged {
+		g.kind = deliverCombined
+	}
+	return s.writeSignal(workflowID, sig, payloadStr, g)
+}
 
+// prepareSignal validates a delivery and encodes its payload: outside every lock, as encoding runs the caller's
+// marshalers.
+func prepareSignal(workflowID string, sig Signal) (string, error) {
+	if err := validateWorkflowID(workflowID); err != nil {
+		return "", err
+	}
+	if err := validateSignalID(sig.ID); err != nil {
+		return "", err
+	}
+	return marshalSignalPayload(sig.Payload)
+}
+
+// The mailbox write's statement around its guard (writeSignal).
+const (
+	signalInsertHead = `INSERT INTO signals(workflow_id, sig_id, name, payload, enqueued_at)
+		 SELECT ?, ?, ?, ?, ?
+		 WHERE (EXISTS (SELECT 1 FROM signals WHERE workflow_id = ? AND sig_id = ?)
+		    OR (SELECT COUNT(*) FROM signals WHERE workflow_id = ?) < ?)
+		   AND `
+	signalInsertTail = `
+		 ON CONFLICT(workflow_id, sig_id)
+		 DO UPDATE SET name=excluded.name, payload=excluded.payload, enqueued_at=excluded.enqueued_at`
+)
+
+// writeSignal is the mailbox write of a prepared delivery, conditioned on g.
+func (s *SQLiteStore) writeSignal(workflowID string, sig Signal, payloadStr string, g deliveryGuard) error {
+	// Separate runs of one definition can share both the digest and the generation.
+	// Match the authority to the target, then check the live binding in the write.
+	if g.kind == deliverDurable && (g.auth == nil || g.auth.id != workflowID) {
+		return fmt.Errorf("%w: signal delivery lacks authority for workflow %q", ErrJournalChanged, workflowID)
+	}
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -86,26 +159,17 @@ func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged
 	//
 	// The SELECT carries a WHERE clause deliberately: SQLite cannot parse an UPSERT attached to an
 	// INSERT...SELECT without one (the "ON" would be ambiguous with a join's ON).
-	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO signals(workflow_id, sig_id, name, payload, enqueued_at)
-		 SELECT ?, ?, ?, ?, ?
-		 WHERE (EXISTS (SELECT 1 FROM signals WHERE workflow_id = ? AND sig_id = ?)
-		    OR (SELECT COUNT(*) FROM signals WHERE workflow_id = ?) < ?)
-		   AND (? = 0 OR (NOT EXISTS (SELECT 1 FROM ready_runs WHERE workflow_id = ?)
-		                  AND NOT EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ?)))
-		 ON CONFLICT(workflow_id, sig_id)
-		 DO UPDATE SET name=excluded.name, payload=excluded.payload, enqueued_at=excluded.enqueued_at`,
-		workflowID, sig.ID, sig.Name, payloadStr, time.Now().UnixNano(),
+	guard, guardArgs := g.sql(workflowID)
+	args := append([]any{workflowID, sig.ID, sig.Name, payloadStr, time.Now().UnixNano(),
 		workflowID, sig.ID,
-		workflowID, signalMailboxCap,
-		boolToInt(refuseManaged), workflowID, workflowID,
-	)
+		workflowID, signalMailboxCap}, guardArgs...)
+	query := signalInsertHead + guard + signalInsertTail //nolint:gosec // G202: guard is one of deliveryGuard.sql's fixed, placeholder-only fragments
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("%w: cannot persist signal: %w", ErrIO, err)
 	}
-	// Zero rows affected means the WHERE refused it: not an existing id, and the mailbox is already
-	// at or above the cap. Re-read the count only to name it in the error — the refusal already
-	// happened atomically above, so this read cannot re-open the race it reports on.
+	// Either the guard or the cap can refuse a delivery. Later reads only diagnose the refusal.
+	// The guarded write above is authoritative.
 	//
 	// RowsAffected's own error is surfaced rather than folded into the zero-check. Unreachable
 	// with the current driver (mattn/go-sqlite3 returns a cached value and a nil error), but the
@@ -116,7 +180,12 @@ func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged
 	if rerr != nil {
 		return fmt.Errorf("%w: cannot confirm signal delivery: %w", ErrIO, rerr)
 	}
-	if n == 0 && refuseManaged {
+	if n == 0 {
+		if err := s.refusedDeliveryReason(ctx, workflowID, g); err != nil {
+			return err
+		}
+	}
+	if n == 0 && g.kind == deliverCombined {
 		// Membership is sticky (a ready_runs row is never deleted): a run managed at the write is managed now. The
 		// converse does not hold — a full mailbox may have refused a delivery just before a concurrent bind — and
 		// reporting the managed refusal then is still safe, as nothing was written either way.
@@ -281,6 +350,39 @@ func (s *SQLiteStore) AckSignals(workflowID string, ids []string) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("ack signals commit", err)
+	}
+	return nil
+}
+
+// refusedDeliveryReason reports a current reason for refusing delivery after a zero-row write.
+// For example, a full mailbox can refuse the write just before retirement. The diagnostic may then
+// report retirement. In either case no signal was written. A nil result leaves further checks to the caller.
+func (s *SQLiteStore) refusedDeliveryReason(ctx context.Context, id string, g deliveryGuard) error {
+	var retired int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ? AND active = 0)`,
+		id).Scan(&retired); err != nil {
+		return fmt.Errorf("%w: cannot read the attempt ledger: %w", ErrIO, err)
+	}
+	if retired == 1 {
+		return fmt.Errorf("%w: workflow %q is retired: start new work under a fresh id", ErrAttemptRunBound, id)
+	}
+	if g.kind != deliverDurable {
+		return nil
+	}
+	if err := s.refuseReadyManagedNow("deliver and resume", id); err != nil {
+		return err
+	}
+	var queued, same int
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_queue WHERE workflow_id = ?),
+		EXISTS (SELECT 1 FROM attempt_runs WHERE workflow_id = ? AND active = 1 AND queued = 0 AND generation = ?
+		        AND digest = ?)`, id, id, int64(g.auth.generation), g.auth.digest).Scan(&queued, &same); err != nil { //nolint:gosec // G115: as in sql
+		return fmt.Errorf("%w: cannot read the attempt ledger: %w", ErrIO, err)
+	}
+	if queued == 1 {
+		return fmt.Errorf("%w: workflow %q has a work queue item: its queue drive consumes its signals", ErrValidation, id)
+	}
+	if same == 0 {
+		return fmt.Errorf("%w: workflow %q is no longer bound as this drive bound it", ErrJournalChanged, id)
 	}
 	return nil
 }

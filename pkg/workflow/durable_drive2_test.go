@@ -27,7 +27,6 @@ func TestDurableDrive_TelemetryCarriesNoErrorText(t *testing.T) {
 		return errors.New(ddSecret)
 	}).WithDurableRetry(p)
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	err := ddDrive(t, w)
 	require.Error(t, err)
 	var spans []*recordedSpan
@@ -70,7 +69,6 @@ func TestDurableDrive_SagaRollbackOverADurableSuccess(t *testing.T) {
 	}))
 	b.AddNode("bad").WithActionFunc(func(context.Context, *WorkflowData) error { return errors.New("hard") }).DependsOn("a")
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	require.Error(t, w.Execute(context.Background()))
 	assert.Equal(t, int32(1), undone.Load())
 	assert.Equal(t, Compensated, statusNow(s, "a"))
@@ -101,7 +99,6 @@ func TestDurableDrive_SagaCancelClosesAPendingRetry(t *testing.T) {
 		return ctx.Err()
 	}).DependsOn("c")
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	ctx, cancel := context.WithCancel(context.Background())
 	sawDeferred := make(chan bool, 1)
 	go func() {
@@ -150,6 +147,5 @@ func TestDurableDrive_StoreAndOptionRefusals(t *testing.T) {
 	b.AddNode("a").WithAction(readyNoop()).WithDurableRetry(ddPolicy(2)).
 		WithCompensation(readyNoop()).WithCompensationRetries(1)
 	w = readyWF(t, b, readySQLite(t))
-	w.durableOptIn = true
 	require.NoError(t, w.Execute(context.Background()))
 }

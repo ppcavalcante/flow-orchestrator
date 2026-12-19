@@ -30,7 +30,6 @@ func ddWorkflow(t *testing.T, s *SQLiteStore, p DurableRetryPolicy, fn func(cont
 		more(b)
 	}
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	return w
 }
 
@@ -64,16 +63,6 @@ func ddDrive(t *testing.T, w *Workflow) error {
 	}
 	t.Fatal("the run kept parking")
 	return nil
-}
-
-func TestDurableDrive_RefusedWithoutOptIn(t *testing.T) {
-	s := readySQLite(t)
-	w := ddWorkflow(t, s, ddPolicy(2), func(context.Context, *WorkflowData) error { return nil }, nil)
-	w.durableOptIn = false
-	require.ErrorIs(t, w.Execute(context.Background()), errDurableRetryUnavailable)
-	w.durableOptIn = true
-	require.ErrorIs(t, w.DeliverAndResume(context.Background(), Signal{ID: "x", Name: "n"}), errDurableRetryUnavailable,
-		"combined delivery waits for R4b-3")
 }
 
 func TestDurableDrive_RetryThenSucceed(t *testing.T) {

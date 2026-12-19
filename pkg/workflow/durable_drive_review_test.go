@@ -146,7 +146,6 @@ func TestReviewR4b2_StrictUndoDeadline(t *testing.T) {
 		b.AddNode("late").WithAction(readyNoop()).DependsOn("early").WithCompensationFunc(func(ctx context.Context, _ *WorkflowData) error { <-ctx.Done(); return ctx.Err() })
 		b.AddNode("bad").WithActionFunc(func(context.Context, *WorkflowData) error { return errors.New("stop") }).DependsOn("late")
 		w := readyWF(t, b, s).WithRollbackTimeout(time.Second)
-		w.durableOptIn = true
 		require.Error(t, w.Execute(t.Context()))
 		require.Zero(t, early.Load())
 		require.Equal(t, Completed, statusNow(s, "early"), "an undo that never started must stay recoverable")
@@ -169,7 +168,6 @@ func TestReviewR4b2_RollbackPersistence(t *testing.T) {
 			b.AddNode("late").WithAction(readyNoop()).DependsOn("early").WithCompensationFunc(func(context.Context, *WorkflowData) error { late.Add(1); return nil })
 			b.AddNode("bad").WithActionFunc(func(context.Context, *WorkflowData) error { return errors.New("stop") }).DependsOn("late")
 			w := readyWF(t, b, s)
-			w.durableOptIn = true
 			if cleanup {
 				fullTxRestoreHook = func(ctx context.Context, c *sql.Conn) error {
 					if late.Load() > 0 {
@@ -299,7 +297,6 @@ func TestReviewR4b2_Saturation(t *testing.T) {
 			return nil
 		})
 		w := readyWF(t, b, s)
-		w.durableOptIn = true
 		require.NoError(t, w.Execute(t.Context()))
 		require.Equal(t, int32(2), calls.Load())
 	})
@@ -322,7 +319,6 @@ func TestReviewR4b2_MarkerBoundary(t *testing.T) {
 			b.AddNode("first").WithAction(readyNoop()).WithCompensationFunc(func(context.Context, *WorkflowData) error { undo.Add(1); return nil })
 			b.AddNode("a").WithActionFunc(func(ctx context.Context, _ *WorkflowData) error { cancel(); return ctx.Err() }).DependsOn("first").WithDurableRetry(p)
 			w := readyWF(t, b, s)
-			w.durableOptIn = true
 			if after {
 				fullTxRestoreHook = func(ctx context.Context, c *sql.Conn) error {
 					var n int
@@ -408,7 +404,6 @@ func TestReviewR4b2_OwnTimeout(t *testing.T) {
 		b := readyBuilder()
 		b.AddNode("a").WithActionFunc(func(ctx context.Context, _ *WorkflowData) error { <-ctx.Done(); return ctx.Err() }).WithTimeout(time.Second).WithDurableRetry(ddPolicy(1))
 		w := readyWF(t, b, s)
-		w.durableOptIn = true
 		var ee *ExecutionError
 		require.ErrorAs(t, w.Execute(t.Context()), &ee)
 		require.Equal(t, AttemptStateExhausted, ddSummary(t, s, "a").State)

@@ -182,16 +182,21 @@ func (w *Workflow) DeliverSignal(sig Signal) error {
 // react in one call (D37-03). The two steps are distinct: the deliver is durable
 // on its own, and a crash between them just means the signal is buffered for the
 // next drive (no loss). NO background scheduler is involved.
+//
+// For a graph with a durable node (M26 R4b-3e) the delivery is conditional: the drive's lease is taken first, the run
+// is bound (or its binding validated), and the mailbox write requires that exact binding, so a caller with another
+// definition, a retired run or a queue-owned run adds and replaces nothing. Binding, delivery and drive commit
+// separately. A full mailbox can refuse delivery after a fresh binding has committed. In that case the active
+// run is visible through AttemptRuns even though this call started no actions.
 func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
-	// M26 R4b-2: a durable graph's combined delivery needs a conditional mailbox write (R4b-3); refused before delivery.
-	if err := refuseDurableRetry(w.dag); err != nil {
-		return err
-	}
 	if err := w.preflightReady(); err != nil { // M26 R3: before delivering or claiming anything
 		return err
 	}
 	if err := refuseManagedDrive(w); err != nil { // M26 R3d-2a: its queue drive consumes its signals
 		return err
+	}
+	if w.durableDrive() {
+		return w.deliverAndResumeDurable(ctx, sig)
 	}
 	// Deliver first WITHOUT the drive lease (the mailbox write is independently
 	// safe under the store's own lock; delivery is decoupled from the drive).
@@ -214,5 +219,27 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
 		return err
 	}
 	defer release()
+	return w.executeLocked(ctx)
+}
+
+// deliverAndResumeDurable is DeliverAndResume of a durable graph: the payload is encoded before any lock, then under
+// the drive's lease (taken once) the run is bound and the delivery is conditioned on that binding.
+func (w *Workflow) deliverAndResumeDurable(ctx context.Context, sig Signal) error {
+	payload, err := prepareSignal(w.WorkflowID, sig)
+	if err != nil {
+		return err
+	}
+	ctx, release, err := w.acquireDrive(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	s, auth, err := w.bindDurable()
+	if err != nil {
+		return err
+	}
+	if err := s.writeSignal(w.WorkflowID, sig, payload, deliveryGuard{kind: deliverDurable, auth: auth}); err != nil {
+		return err
+	}
 	return w.executeLocked(ctx)
 }

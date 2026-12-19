@@ -155,7 +155,6 @@ func TestDurableTime_RebasedRetryRunsInTheSameDrive(t *testing.T) {
 			return nil
 		}).WithDurableRetry(ps)
 		w := readyWF(t, b, s)
-		w.durableOptIn = true
 		clk := NewFakeClock(dtEpoch)
 		w.Clock = clk
 		require.ErrorIs(t, w.Execute(context.Background()), ErrSuspended)

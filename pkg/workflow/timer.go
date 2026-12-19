@@ -255,6 +255,13 @@ func (w *Workflow) runHasHardFailure(data *WorkflowData) bool {
 // wasted resume). When a timer is due, Tick re-enters with the clock pinned to now
 // so the fire decision uses exactly the host-supplied now.
 //
+// A graph with a durable node (M26 R4b-3e) widens what is due. Tick first validates the run's binding (definition,
+// policies, shape; a retired run is ErrAttemptRunBound), then fires when a timer is due at now, a deferred retry is
+// due at now or on this store handle's monotonic deadline for it (which a wall-clock regression cannot postpone), or
+// a resolution request is pending. For retries, now decides initial eligibility and the workflow's own clock
+// supplies subsequent decisions. Timer actions keep the pinned instant. fired=false is a no-op that wrote nothing. A run with none of these but still unfinished
+// (a tolerated resolution applied by RepairDeferred, say) is not due for Tick: Execute it.
+//
 // Tick is idempotent under the M9 at-least-once contract: a Tick that fires a
 // timer and crashes before the checkpoint leaves the timer armed, so the next
 // Tick re-fires it (and downstream side effects dedupe on the (workflowID,

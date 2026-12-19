@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a later ratification.
 
 **Changed:**
+- **A finished durable run is retired** (M26 R4b-3b). When a run with a durable node finishes (success, a halt, or a
+  finished rollback), its final write retires it. Its drives then return `ErrAttemptRunBound` instead of `nil`,
+  because a finished durable run may have failed. Start new work under a fresh ID; the journal, `AttemptSummary`,
+  `AttemptEvents` and resolution replay stay readable. `DeliverSignal` refuses a retired run. `DeliverAndResume` of
+  a durable graph binds first and writes the mailbox only for that exact binding.
 - **`DurableReadyNodes` compensations are isolated** (M26 R3d-2b). Each compensation attempt — each retry too — runs
   on its own copy of the workflow state, and what it writes there (data keys, outputs, waits, any node's status) is
   discarded; only the engine records the node as `Compensated` or `CompensationFailed`, as ready mode already did for
@@ -29,19 +34,39 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
-- **Durable retry options and the attempt ledger's storage** (M26 R4a; not executed yet). `NodeBuilder.WithDurableRetry`
+- **Durable node retries run on direct drives** (M26 R4b). A `DurableReadyNodes` graph with `WithDurableRetry` nodes
+  now runs on a single-process `*SQLiteStore` through `Execute`, `ExecuteResumable`, `Tick` and `DeliverAndResume`.
+  Each attempt is recorded before its action runs, and its outcome commits with the node's transition. Siblings
+  can proceed during backoff. The run parks when only waits remain. A lost attempt consumes its number. On forward
+  recovery the node retries with remaining budget or waits for resolution on the last attempt
+  (`*IndeterminateError`, `ErrAttemptIndeterminate`). Keep external effect keys stable across attempts.
+  Queue drives, queued sub-workflows and multi-process stores still refuse to run such a graph. See
+  `docs/guides/durable-retries.md`, which includes the host loop.
+- **Time repair with `Workflow.RepairDeferred` and a durable `Tick`** (M26 R4b-3c). If the wall clock reads
+  before the retry decision, reconciliation can rebase a future retry once per attempt (a `Rebased` event).
+  Each store handle keeps a monotonic deadline. `RepairDeferred` also reconciles open reservations and pending
+  resolution requests without invoking actions or compensations. A durable `Tick` validates the run's binding before
+  reporting that nothing is due. It fires on a due retry, a pending resolution request or a due timer.
+- **`SQLiteStore.RequestAttemptResolution`** (M26 R4b-3d). It records a host's `ResolveFailed` decision about an
+  attempt whose outcome is unknown, idempotent by key (`ResolutionRecord`; a different key or decision is
+  `ErrConflict`). The next drive applies it in the same transaction as the rest of its reconciliation. A stop that
+  committed first supersedes it.
+- **Compensation retries run** (M26 R4b-3a). `WithCompensationRetries` applies to every `DurableReadyNodes` graph,
+  queued ones included. A durable node's compensation without it is tried once.
+- **Durable retry options and the attempt ledger's storage** (M26 R4a). `NodeBuilder.WithDurableRetry`
   takes a `DurableRetryPolicy` (attempt budget, bounded exponential backoff with jitter, an optional `Classify`, and a
   `PolicyVersion`), and `WithCompensationRetries` sets a compensation's retry count. Both are `DurableReadyNodes` only,
   validated at `Build`, and part of the definition identity (a graph without them keeps its digest). A durable node
-  cannot also use `WithRetries` or a `RetryableAction`, nor be a wait, a control-flow node, a fan-out or a
-  sub-workflow. This release refuses to run such a graph: every drive entry returns a validation error before any
-  effect, a queued child using them is refused before it is enqueued, and a queued run is left claimed with nothing
-  run. On `SQLiteStore`, the attempt ledger records per-node attempt state and an append-only attempt history; the
-  readers `AttemptSummary`, `AttemptEvents` (paged, reporting removed history as `Truncated`) and `AttemptRuns` (the
-  active runs a host drives after a restart) are available. A workflow bound to a ledger is written only by its
-  durable drive: other drives, `Save`, checkpoints, `Delete`, `Claim`, `Enqueue` and `DeliverAndResume` of its id fail
-  with `ErrAttemptRunBound`, and database triggers refuse the same writes from older engines. Inside a durable
-  action, `CurrentAttempt(ctx)` reports the attempt number and the attempts left.
+  cannot also use a positive `WithRetries` count or a `RetryableAction`, nor be a wait, a control-flow node, a fan-out or a
+  sub-workflow. A new queued child with durable forward retries is refused before enqueue. An unmarked queued run
+  with that option is left claimed without running. A managed run whose factory changes to this definition follows
+  its unavailable-definition settlement rules. On `SQLiteStore`, the ledger records per-node attempt state and
+  an append-only attempt history. The readers `AttemptSummary`, `AttemptEvents` (paged, reporting removed history as `Truncated`) and `AttemptRuns` (the
+  active runs a host drives after a restart) are available. On a ledger-bound ID the engine refuses other drives,
+  public saves and checkpoints, deletion before retirement, queue admission, claims and ordinary combined delivery.
+  Quiesce older writers before binding. Journal triggers cannot prevent an old worker from invoking actions.
+  Upgrade all workers before enqueueing compensation-only policies. Inside a durable action, `CurrentAttempt(ctx)`
+  reports the attempt number and the attempts left.
 - **Formal models of queued ready-run settlement** (M26 R3e-2). `specs/M26ReadyQueue.tla` checks the settlement
   table against adversarial drive outcomes and forged proofs, with two workers, takeovers, holds, the proving save
   and its confirmation, probes and the cancellation redirect. Its invariants: cancellation beats success, a halt is

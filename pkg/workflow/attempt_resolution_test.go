@@ -65,7 +65,6 @@ func rsWorkflow(t *testing.T, s *SQLiteStore, calls *atomic.Int32, specs ...rsSp
 		}
 	}
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	return w
 }
 

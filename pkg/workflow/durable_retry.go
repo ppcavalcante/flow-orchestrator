@@ -12,8 +12,8 @@ import (
 // retryable failure waits a persisted, jittered delay before the next attempt. The attempt history records kinds,
 // numeric codes and timings only — never error text, inputs, outputs or stacks.
 //
-// This release (R4a) defines the surface, validates it at Build, binds it into the definition identity and stores the
-// attempt ledger; drives of a graph with a durable node are refused until the coordinator lands.
+// Direct drives on a single-process *SQLiteStore support durable forward retries.
+// Queued runs, children and multi-process drives refuse them.
 
 // Durable retry bounds.
 const (
@@ -216,9 +216,9 @@ type AttemptRun struct {
 // of a retired id. It wraps ErrValidation.
 var ErrAttemptRunBound = fmt.Errorf("%w: the workflow is bound to a durable attempt ledger", ErrValidation)
 
-// errDurableRetryUnavailable refuses a drive of a graph with a durable node in this release.
-var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry) "+
-	"are not executed by this release", ErrValidation)
+// errDurableRetryUnavailable refuses a queue, child or multi-process drive of a graph with a durable node (M26 R4d).
+var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry) run only on a direct drive "+
+	"(Execute, ExecuteResumable, Tick, DeliverAndResume) of a single-process *SQLiteStore in this release", ErrValidation)
 
 type currentAttemptKey struct{}
 
@@ -245,8 +245,10 @@ func withoutCurrentAttempt(ctx context.Context) context.Context {
 	return context.WithValue(ctx, currentAttemptKey{}, nil)
 }
 
-// WithDurableRetry gives the node a durable retry policy (DurableReadyNodes graphs only). The policy is validated at
-// Build; it cannot be combined with WithRetries, a RetryableAction, or a suspendable, routing, merge, fan-out or
+// WithDurableRetry gives a DurableReadyNodes node a durable retry policy. Drive the workflow directly on a
+// single-process *SQLiteStore. Keep IdempotencyKey(data, nodeName) stable across retries because a prior
+// attempt may already have produced its external effect. CurrentAttempt is diagnostic.
+// Build rejects a positive WithRetries count, a RetryableAction, or a suspendable, routing, merge, fan-out or
 // sub-workflow node. Retry wrappers hidden inside an ActionFunc (the retry middlewares) cannot be detected: do not
 // wrap a durable node's action in one.
 func (n *NodeBuilder) WithDurableRetry(p DurableRetryPolicy) *NodeBuilder {

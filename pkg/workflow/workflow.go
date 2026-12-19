@@ -114,10 +114,6 @@ type Workflow struct {
 	// definition-digest mismatch on resume instead of the default hard reject: the
 	// handler may accept the changed graph, transform the loaded state, or reject.
 	migration DefinitionMigration
-
-	// durableOptIn admits this workflow's durable drive (M26 R4b-2). Set only by tests until R4b-3 enables durable
-	// drives with repair and resolution.
-	durableOptIn bool
 }
 
 // ErrWorkflowNoDAG is returned when a *Workflow is driven with no graph at all.

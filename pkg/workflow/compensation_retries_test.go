@@ -80,7 +80,6 @@ func TestCompensationRetries_DurableNode(t *testing.T) {
 			var undo atomic.Int32
 			s := readySQLite(t)
 			w := readyWF(t, crSaga(&undo, 1, tc.opt), s)
-			w.durableOptIn = true
 			require.Error(t, w.Execute(context.Background()))
 			assert.Equal(t, tc.wantCalls, undo.Load())
 			assert.Equal(t, tc.want, crStatus(t, s, w.WorkflowID, "a"))

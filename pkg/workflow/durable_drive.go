@@ -17,8 +17,9 @@ import (
 
 // The durable direct drive (M26 R4b-2): a ready drive of a graph with durable nodes on a single-process *SQLiteStore.
 // The run is bound to the attempt ledger, every journal write is ledger-bearing (attempt_ledger_write.go), each attempt
-// is reserved and committed before its action runs, and its outcome commits with the node's transition. Drives stay
-// refused publicly until R4b-3 (repair and resolution); a test opts a workflow in with durableOptIn.
+// is reserved and committed before its action runs, and its outcome commits with the node's transition. Public since
+// M26 R4b-3e, with time repair (durable_time.go), resolution (attempt_resolution.go) and retirement. Queue, child and
+// multi-process drives of a durable graph stay refused (R4d).
 
 // ErrAttemptIndeterminate reports a durable node whose last attempt's outcome is unknown: the run cannot go on past it
 // until a host resolves it.
@@ -52,14 +53,13 @@ func hasDurableNodes(d *DAG) bool {
 	return false
 }
 
-// durableDrive reports whether this workflow's drives take the durable path: a durable graph opted in (R4b-2: tests
-// only).
+// durableDrive reports whether this workflow's drives take the durable path: a ready graph with a durable node.
 func (w *Workflow) durableDrive() bool {
-	return w.durableOptIn && w.dag != nil && w.dag.mode == DurableReadyNodes && hasDurableNodes(w.dag)
+	return w.dag != nil && w.dag.mode == DurableReadyNodes && hasDurableNodes(w.dag)
 }
 
-// refuseDurableDrive is preflight's durable check: a graph with a durable forward node is refused unless it opted in,
-// and an opted-in one needs the single-process *SQLiteStore itself.
+// refuseDurableDrive is preflight's durable check: a direct drive of a graph with a durable forward node needs the
+// single-process *SQLiteStore itself as Workflow.Store.
 func (w *Workflow) refuseDurableDrive() error {
 	err := refuseDurableRetry(w.dag)
 	if err == nil || !w.durableDrive() {
@@ -236,52 +236,13 @@ type openedDurable struct {
 // openDurable binds or reopens the run and reads its validated snapshot. Caller holds the drive's locker and ends the
 // returned data's delta capture.
 func (w *Workflow) openDurable(tick Clock) (*openedDurable, error) {
-	s, ok := w.Store.(*SQLiteStore)
-	if !ok || s == nil || s.dur.mp {
-		return nil, fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore in this release", ErrValidation)
-	}
-	if !w.dag.built {
-		return nil, fmt.Errorf("%w: workflow %q", ErrDAGNotBuilt, w.WorkflowID)
-	}
-	if err := w.dag.Validate(); err != nil {
-		return nil, fmt.Errorf("workflow validation failed: %w", err)
-	}
-	id := w.WorkflowID
-	rev, err := s.journalRevision(id)
+	s, auth, err := w.bindDurable()
 	if err != nil {
-		return nil, fmt.Errorf("read the journal revision of %q: %w", id, err)
-	}
-	if err := s.prepareDrive(id, driveFence{}); err != nil {
 		return nil, err
 	}
-	// A binding is permanent. Validate a pre-existing, unbound seed first.
-	// bindLedgerRun checks the revision from before the load in its own transaction.
-	if rev > 0 {
-		bound, err := isAttemptBound(context.Background(), s.db, id)
-		if err != nil {
-			return nil, err
-		}
-		if !bound {
-			seed, err := s.Load(id)
-			if err != nil && !errors.Is(err, ErrNotFound) {
-				return nil, err
-			}
-			if err == nil {
-				if err := w.checkGraphIdentity(seed); err != nil {
-					return nil, err
-				}
-				if err := readyNormalizeBase(seed); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
+	id := w.WorkflowID
 	policies, byName := durablePolicies(w.dag)
 	digest := w.dag.DefinitionDigest()
-	auth, err := s.bindLedgerRun(driveFence{}, id, rev, digest, policies)
-	if err != nil {
-		return nil, fmt.Errorf("bind %q to its attempt ledger: %w", id, err)
-	}
 	snap, err := s.readLedgerSnapshot(id, digest, policies)
 	if err != nil {
 		return nil, fmt.Errorf("read the attempt ledger of %q: %w", id, err)
@@ -314,6 +275,59 @@ func (w *Workflow) openDurable(tick Clock) (*openedDurable, error) {
 	rebase := l.observeDeferrals(start, now, SystemClock().Now())
 	data.beginDeltaCapture()
 	return &openedDurable{data: data, l: l, rebase: rebase}, nil
+}
+
+// bindDurable binds w's run to its attempt ledger, or validates the binding it has (a binding is permanent, so a
+// pre-existing unbound seed is checked first), and returns the store and the run's authority. Caller holds the drive's
+// locker.
+func (w *Workflow) bindDurable() (*SQLiteStore, *ledgerAuthority, error) {
+	s, ok := w.Store.(*SQLiteStore)
+	if !ok || s == nil || s.dur.mp {
+		return nil, nil, fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore in this release", ErrValidation)
+	}
+	if !w.dag.built {
+		return nil, nil, fmt.Errorf("%w: workflow %q", ErrDAGNotBuilt, w.WorkflowID)
+	}
+	if err := w.dag.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("workflow validation failed: %w", err)
+	}
+	id := w.WorkflowID
+	rev, err := s.journalRevision(id)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the journal revision of %q: %w", id, err)
+	}
+	if err := s.prepareDrive(id, driveFence{}); err != nil {
+		return nil, nil, err
+	}
+	// A binding is permanent. Validate a pre-existing, unbound seed first.
+	// bindLedgerRun checks the revision from before the load in its own transaction.
+	if rev > 0 {
+		bound, err := isAttemptBound(context.Background(), s.db, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !bound {
+			seed, err := s.Load(id)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return nil, nil, err
+			}
+			if err == nil {
+				if err := w.checkGraphIdentity(seed); err != nil {
+					return nil, nil, err
+				}
+				if err := readyNormalizeBase(seed); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+	policies, _ := durablePolicies(w.dag)
+	digest := w.dag.DefinitionDigest()
+	auth, err := s.bindLedgerRun(driveFence{}, id, rev, digest, policies)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bind %q to its attempt ledger: %w", id, err)
+	}
+	return s, auth, nil
 }
 
 // driveDurable reconciles an opened run, then drives it forward or rolls it back, retiring it at a final exit.

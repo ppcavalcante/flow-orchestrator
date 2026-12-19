@@ -36,7 +36,6 @@ func TestReviewR4b3b_HaltWithSibling(t *testing.T) {
 				n.WithCompensation(readyNoop())
 			}
 			w := readyWF(t, b, s)
-			w.durableOptIn = true
 			var exec *ExecutionError
 			require.ErrorAs(t, w.Execute(context.Background()), &exec)
 			if !drRetired(t, s) {
@@ -61,7 +60,6 @@ func TestReviewR4b3b_CancelledSagaWithPending(t *testing.T) {
 	b.AddNode("a").WithDurableRetry(ddPolicy(1)).WithActionFunc(func(context.Context, *WorkflowData) error { cancel(); return nil }).WithCompensationFunc(func(context.Context, *WorkflowData) error { undone.Add(1); return nil })
 	b.AddNode("pending").WithAction(readyNoop()).DependsOn("a")
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	require.ErrorIs(t, w.Execute(ctx), ErrRolledBack)
 	require.EqualValues(t, 1, undone.Load())
 	require.True(t, drRetired(t, s), "finished cancellation with never-launched dependent")
@@ -100,7 +98,6 @@ func TestReviewR4b3b_FailedFinalRollbackSave(t *testing.T) {
 			})
 			b.AddNode("bad").WithActionFunc(func(context.Context, *WorkflowData) error { return errors.New("stop") }).DependsOn("a")
 			w := readyWF(t, b, s)
-			w.durableOptIn = true
 			// The last level save persisted the undo. Only the authoritative full save replaces that row again.
 			_, err := s.db.Exec(`CREATE TRIGGER stop_final BEFORE DELETE ON nodes WHEN OLD.node_name='a' AND OLD.status IN ('compensated','compensation_failed')
     BEGIN SELECT RAISE(ABORT,'final save refused'); END`)
@@ -123,7 +120,6 @@ func TestReviewR4b3b_SuccessRecoveryCannotUndo(t *testing.T) {
 	b := readyBuilder()
 	b.AddNode("a").WithDurableRetry(ddPolicy(1)).WithAction(readyNoop()).WithCompensationFunc(func(context.Context, *WorkflowData) error { undos.Add(1); return nil })
 	w := readyWF(t, b, s)
-	w.durableOptIn = true
 	_, err := s.db.Exec(`CREATE TRIGGER stop_retire BEFORE UPDATE ON attempt_runs WHEN NEW.active=0 BEGIN SELECT RAISE(ABORT,'retire refused'); END`)
 	require.NoError(t, err)
 	require.ErrorContains(t, w.Execute(context.Background()), "retire refused")
