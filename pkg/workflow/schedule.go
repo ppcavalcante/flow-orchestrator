@@ -543,6 +543,9 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 	}
 	switch {
 	case winner != "":
+		if err := refuseDirect(ctx, tx, winner); err != nil {
+			return false, err
+		}
 		d.Reason, d.WorkflowID = SlotJoined, winner
 	case !admit && exhausts:
 		// RETAIN a cap-blocked one-shot (DEC-P101-ONESHOT-AT-CAP-RETAIN): a one-shot has no next slot to skip to, so

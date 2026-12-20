@@ -369,6 +369,9 @@ func (w *Workflow) Execute(ctx context.Context) (err error) {
 	if err := w.preflightReady(); err != nil { // M26 R3: before the locker can claim anything
 		return err
 	}
+	if err := w.reserveRawStart(ctx); err != nil {
+		return err
+	}
 	// Single-writer lease (M10 ph37, D37-07b): serialize concurrent drives of this
 	// WorkflowID for the WHOLE load→run→checkpoint→save→ack span. The lease is
 	// acquired at every PUBLIC drive entry (Execute, Tick, DeliverAndResume), each

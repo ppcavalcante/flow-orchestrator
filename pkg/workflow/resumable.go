@@ -59,6 +59,9 @@ func (w *Workflow) ExecuteResumable(ctx context.Context) (err error) {
 	if err := w.preflightReadyFor(queueOffered(ctx, w)); err != nil {
 		return err
 	}
+	if err := w.reserveRawStart(ctx); err != nil {
+		return err
+	}
 	inv := &resumableInvocation{w: w}
 	dctx, release, err := w.acquireDrive(ctx)
 	if err != nil {

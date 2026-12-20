@@ -68,6 +68,12 @@ func isBusy(err error) bool {
 // retryable), else ErrIO (opaque). The %w chain preserves the raw driver error for diagnosis while
 // making the class errors.Is-reachable at the Execute return.
 func classifyTxErr(op string, err error) error {
+	if strings.Contains(err.Error(), sqlDirectBound) {
+		return fmt.Errorf("%w: %s: %w", errDirectDriveBound, op, err)
+	}
+	if strings.Contains(err.Error(), "invalid direct writer step") || strings.Contains(err.Error(), "invalid direct lease step") {
+		return fmt.Errorf("%w: %s: %w", errDirectCorrupt, op, err)
+	}
 	if isBusy(err) {
 		return fmt.Errorf("%w: %s: %w", ErrBusy, op, err)
 	}
@@ -454,7 +460,7 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token, lease_rev, ready_rev) VALUES (?,?,?,?,1,?)`,
 			workflowID, ownerID, expiry, int64(token), readyBump); err != nil {
-			return 0, fmt.Errorf("%w: claim insert: %w", ErrIO, err)
+			return 0, classifyTxErr("claim insert", err)
 		}
 		return token, nil
 	case scanErr != nil:
@@ -494,6 +500,9 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 // BEGIN IMMEDIATE txn (mp DSN), so N contenders SERIALIZE on the write lock and exactly one wins
 // (the z4 arbiter — the atomic INSERT-or-CAS, not a read-then-write race). Requires mp mode.
 func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (FencingToken, error) {
+	if err := refuseDirect(ctx, s.db, workflowID); err != nil {
+		return 0, err
+	}
 	if !s.dur.mp {
 		return 0, fmt.Errorf("%w: Claim requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -559,6 +568,9 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 // Renew implements ClaimStore: bump the lease expiry under the held token. ErrFencedOut if a
 // re-claim superseded it (0 rows matched the token). Liveness; expiry read through the clock.
 func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return err
+	}
 	if !s.dur.mp {
 		return fmt.Errorf("%w: Renew requires a multi-process store", ErrValidation)
 	}
@@ -600,6 +612,9 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 // guard against the NEW owner. A released lease keeps its token (an empty owner_id and expiry=0 mark it
 // released), so the next claim takes the lapsed path and bumps the token past every earlier holder.
 func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return err
+	}
 	if !s.dur.mp {
 		return fmt.Errorf("%w: Release requires a multi-process store", ErrValidation)
 	}

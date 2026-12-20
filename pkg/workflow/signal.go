@@ -195,6 +195,9 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) (err error)
 	if err := refuseManagedDrive(w); err != nil { // M26 R3d-2a: its queue drive consumes its signals
 		return err
 	}
+	if err := w.reserveRawStart(ctx); err != nil {
+		return err
+	}
 	if w.durableDrive() {
 		return w.deliverAndResumeDurable(ctx, sig)
 	}

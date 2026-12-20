@@ -87,6 +87,9 @@ type ResolutionRecord struct {
 // an action that may still be running and evidence of a success arriving later.
 func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node string, attempt uint32,
 	d AttemptResolution, key string) (ResolutionRecord, error) {
+	if err := refuseDirect(ctx, s.db, id); err != nil {
+		return ResolutionRecord{}, err
+	}
 	if err := validateWorkflowID(id); err != nil {
 		return ResolutionRecord{}, err
 	}

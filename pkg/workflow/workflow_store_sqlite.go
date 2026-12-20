@@ -481,6 +481,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: attempt queue schema: %w", ErrIO, err)
 	}
+	if err := installDirectSchema(ctx, db); err != nil {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on failed open
+		return nil, fmt.Errorf("%w: direct drive schema: %w", ErrIO, err)
+	}
 	// M16 (ph75): resolve the lease-liveness clock + TTL (defaults when unset). Lease liveness only.
 	clock := dur.clock
 	if clock == nil {
@@ -522,6 +526,11 @@ func (s *SQLiteStore) Close() error { return s.db.Close() }
 // both the coherence TOCTOU and any lock-inversion deadlock. The single DB conn already
 // serializes the SQL, so mu adds ~zero contention.
 func (s *SQLiteStore) Save(data *WorkflowData) error {
+	if data != nil {
+		if err := refuseDirect(context.Background(), s.db, data.GetWorkflowID()); err != nil {
+			return err
+		}
+	}
 	return s.save(data, nil, driveFence{})
 }
 
@@ -563,6 +572,9 @@ func (s *SQLiteStore) saveIfIdentity(data *WorkflowData, rev int64) error {
 // saveIfIdentityBound is saveIfIdentity fenced by the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) saveIfIdentityBound(data *WorkflowData, rev int64, f driveFence) error {
 	id := data.GetWorkflowID()
+	if err := refuseDirect(context.Background(), s.db, id); err != nil {
+		return err
+	}
 	return s.recheckFenceAfter(s.save(data, func(ctx context.Context, tx *sql.Tx) error {
 		if s.dur.mp && s.fenceTokenLocked(id, f) == 0 {
 			// checkFencingLocked does not fence a handle holding no claim; an identity write must not go around an owner.
@@ -659,6 +671,9 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		}
 		//nolint:gosec // G202: table/id-col are hardcoded literals, not user input; the only user value is the ?-bound id
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl+" WHERE "+idCol(tbl)+" = ?", id); err != nil {
+			if strings.Contains(err.Error(), sqlDirectBound) {
+				return classifyTxErr("clear journal", err)
+			}
 			return fmt.Errorf("%w: clear %s: %w", ErrIO, tbl, err)
 		}
 	}
@@ -738,6 +753,11 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 // after a reopen before any Load) writes every row (the diff baseline is empty) —
 // degenerating to a correct full write.
 func (s *SQLiteStore) SaveCheckpoint(data *WorkflowData) error {
+	if data != nil {
+		if err := refuseDirect(context.Background(), s.db, data.GetWorkflowID()); err != nil {
+			return err
+		}
+	}
 	return retryForeignWrite(func() error { return s.saveIncremental(data, driveFence{}) })
 }
 
@@ -862,6 +882,9 @@ func (s *SQLiteStore) ListWorkflows() ([]string, error) {
 // Delete removes a workflow and all its decomposed rows in one transaction.
 // A missing workflow → ErrNotFound.
 func (s *SQLiteStore) Delete(workflowID string) error {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	if err := validateWorkflowID(workflowID); err != nil {
 		return err
@@ -899,12 +922,12 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 	// check + committing it below (even on the ErrNotFound path) means an early-buffered mailbox is
 	// never orphaned. (F-P93-R1.)
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signals WHERE workflow_id = ?`, workflowID); err != nil {
-		return fmt.Errorf("%w: delete signals: %w", ErrIO, err)
+		return classifyTxErr("delete signals", err)
 	}
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM workflows WHERE id = ?`, workflowID)
 	if err != nil {
-		return fmt.Errorf("%w: delete workflow: %w", ErrIO, err)
+		return classifyTxErr("delete workflow", err)
 	}
 	n, raErr := res.RowsAffected()
 	if raErr != nil {
@@ -944,7 +967,7 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 
 // writeFullRowsTx writes the subordinate rows of a full save (nodes, outputs, data_kv, waits) in tx, after the caller
 // cleared them. Shared by the ordinary full save and the ledger-bearing one.
-func writeFullRowsTx(ctx context.Context, tx *sql.Tx, id string, data *WorkflowData) error {
+func writeFullRowsTx(ctx context.Context, tx sqlExecer, id string, data *WorkflowData) error {
 	// node rows (status + output). Output is encoded the SAME way the FB store does
 	// (a string passes through; anything else is JSON-marshalled) so the reloaded
 	// output is byte-identical.

@@ -84,7 +84,7 @@ const (
 
 // knownEngineFeatures is every engine_features name this binary implements.
 var knownEngineFeatures = map[string]bool{featureBusinessKey: true, featureChildVersion: true, featureScheduleDecisions: true,
-	featureReadyQueue: true, featureAttemptLedger: true, featureAttemptQueue: true}
+	featureReadyQueue: true, featureAttemptLedger: true, featureAttemptQueue: true, featureDirectDrive: true}
 
 // admissionSchema runs AFTER the additive ALTERs (the index and triggers reference business_key, which an
 // existing database only gains there). Every statement is IF NOT EXISTS → idempotent on every open.
@@ -377,12 +377,18 @@ func (s *SQLiteStore) EnqueueOrJoin(ctx context.Context, a Admission) (Admission
 		return AdmissionResult{}, classifyTxErr("admission receipt lookup", err)
 	}
 
+	if err := refuseDirect(ctx, tx, a.WorkflowID); err != nil {
+		return AdmissionResult{}, err
+	}
 	// 2. The key's active winner, if any.
 	winner, err := activeKeyWinnerTx(ctx, tx, key)
 	if err != nil {
 		return AdmissionResult{}, err
 	}
 
+	if err := refuseDirect(ctx, tx, winner); err != nil {
+		return AdmissionResult{}, err
+	}
 	// 3. Workflow-id collision: the proposed id may only already exist as THIS key's active winner.
 	if a.WorkflowID != winner {
 		var n int

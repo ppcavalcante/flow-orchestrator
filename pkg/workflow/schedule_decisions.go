@@ -355,7 +355,7 @@ func recordSlotDecisionTx(ctx context.Context, tx *sql.Tx, d *SlotDecision) (rec
 
 // execOneRow runs a write that must change exactly one row; any other count means a write was skipped or the row
 // moved, and the caller's transaction must not commit.
-func execOneRow(ctx context.Context, tx *sql.Tx, what, query string, args ...any) error {
+func execOneRow(ctx context.Context, tx sqlExecer, what, query string, args ...any) error {
 	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return classifyTxErr(what, err)

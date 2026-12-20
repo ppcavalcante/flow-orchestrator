@@ -175,6 +175,9 @@ func (w *Workflow) RepairDeferred(ctx context.Context) (repaired bool, err error
 	if !w.durableDrive() {
 		return false, fmt.Errorf("%w: RepairDeferred needs a graph with a durable node", ErrValidation)
 	}
+	if err := w.reserveRawStart(ctx); err != nil {
+		return false, err
+	}
 	ctx, release, err := w.acquireDrive(ctx)
 	if err != nil {
 		return false, err

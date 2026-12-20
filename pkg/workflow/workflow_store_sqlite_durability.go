@@ -429,10 +429,10 @@ func (s *SQLiteStore) Sync(workflowID string) error {
 // or updates, so zero means the write did not happen (a trigger's RAISE(IGNORE), a tampered schema): the checkpoint
 // must fail and roll back rather than commit a node's status without its data. The error is classified here (a SQL
 // failure is ErrIO, a skipped write ErrCorruptData, which is not retryable); the caller adds only the operation.
-func journalWrite(ctx context.Context, tx *sql.Tx, query string, args ...any) error {
+func journalWrite(ctx context.Context, tx sqlExecer, query string, args ...any) error {
 	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
-		if strings.Contains(err.Error(), sqlReadyMarkerMsg) || strings.Contains(err.Error(), sqlReadyRunManagedMsg) ||
+		if strings.Contains(err.Error(), sqlDirectBound) || strings.Contains(err.Error(), sqlReadyMarkerMsg) || strings.Contains(err.Error(), sqlReadyRunManagedMsg) ||
 			isAttemptBoundErr(err) {
 			return classifyTxErr("journal write", err) // a ready-run guard refused it (M26 R3d-2a): a caller error, not IO
 		}

@@ -21,7 +21,6 @@ package workflow
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 )
 
@@ -63,6 +62,11 @@ func (e shadowEdit) applyTo(sh *shadowState) {
 // per-level touched keys; d is the current WorkflowData (the store re-reads each key's
 // value). One transaction; shadow advanced post-commit for cross-path coherence.
 func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) error {
+	if d != nil {
+		if err := refuseDirect(context.Background(), s.db, d.GetWorkflowID()); err != nil {
+			return err
+		}
+	}
 	return s.saveDeltaBound(changed, d, driveFence{})
 }
 
@@ -213,7 +217,7 @@ func encNodeFromData(d *WorkflowData, node string) (encNodeRow, bool, error) {
 
 // writeDeltaRowsTx writes the subordinate rows of a delta checkpoint (nodes, data_kv, waits) in tx and returns the shadow
 // edits to apply once it commits. Shared by the ordinary delta write and the ledger-bearing one.
-func writeDeltaRowsTx(ctx context.Context, tx *sql.Tx, id string, changed ChangeSet, d *WorkflowData) ([]shadowEdit, error) {
+func writeDeltaRowsTx(ctx context.Context, tx sqlExecer, id string, changed ChangeSet, d *WorkflowData) ([]shadowEdit, error) {
 	var pending []shadowEdit
 	// nodes: for each reported node, re-read its status + output from d. A node with NEITHER
 	// a status entry NOR an output is gone ⇒ DELETE; otherwise UPSERT the encoded row

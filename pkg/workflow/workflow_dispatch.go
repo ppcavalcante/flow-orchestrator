@@ -259,6 +259,9 @@ func settleAndRelease(store *SQLiteStore, workflowID string, c claimRef, want Di
 }
 
 func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, wantID string, maxAttempts int) (DispatchResult, error) {
+	if err := refuseDirect(ctx, store.db, wantID); err != nil {
+		return DispatchResult{}, err
+	}
 	types := reg.Types()
 	if len(types) == 0 {
 		// EMPTY REGISTRY (review ph81-F1): an empty type filter would make ClaimNext claim ANY pending

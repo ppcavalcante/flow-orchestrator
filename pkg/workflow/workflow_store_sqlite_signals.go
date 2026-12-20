@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -166,6 +167,9 @@ func (s *SQLiteStore) writeSignal(workflowID string, sig Signal, payloadStr stri
 	query := signalInsertHead + guard + signalInsertTail //nolint:gosec // G202: guard is one of deliveryGuard.sql's fixed, placeholder-only fragments
 	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
+		if strings.Contains(err.Error(), sqlDirectBound) {
+			return errDirectDriveBound
+		}
 		return fmt.Errorf("%w: cannot persist signal: %w", ErrIO, err)
 	}
 	// Either the guard or the cap can refuse a delivery. Later reads only diagnose the refusal.
@@ -319,6 +323,9 @@ func (s *SQLiteStore) ackSignalsBound(workflowID string, ids []string, f driveFe
 // an absent ID is a 0-row delete, not an error. Called ONLY after the consuming node's Completed
 // status is durably checkpointed (the take→apply→Completed→checkpoint→ack ordering, D37-04).
 func (s *SQLiteStore) AckSignals(workflowID string, ids []string) error {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return err
+	}
 	if err := validateWorkflowID(workflowID); err != nil {
 		return err
 	}

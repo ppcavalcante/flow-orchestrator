@@ -62,6 +62,9 @@ type WorkItem struct {
 // or a terminal done/failed/cancelled) is a VISIBLE no-op — queued=false, the existing row byte-
 // unchanged (a `failed` id stays `failed`) — never a silent black hole. input may be nil.
 func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool, err error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: Enqueue requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -107,6 +110,12 @@ func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, pare
 // binary that cannot check pins refuses to open the store from then on.
 func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int,
 	childVersion string, conds []fenceCond, ready bool, gate func() error) (queued bool, err error) {
+	if err := refuseDirect(context.Background(), s.db, childID); err != nil {
+		return false, err
+	}
+	if err := refuseDirect(context.Background(), s.db, parentID); err != nil {
+		return false, err
+	}
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueSubWorkflow requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -187,6 +196,9 @@ func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, pare
 // dispatch (same shared caps, same-store token-bound execution/checkpoints, cancellation, bounded retries and
 // durable terminal/recovery semantics). Requires mp mode.
 func (s *SQLiteStore) EnqueueForHost(workflowID, typ string, input []byte, host string) (queued bool, err error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueForHost requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -392,6 +404,9 @@ func (s *SQLiteStore) ClaimSpecific(ownerID, workflowID string) (WorkItem, error
 // The raw public claims pass readyCapNone. A managed run that is claimed is claimed under the ready discriminator and
 // never takes the factory-free cancel shortcut: its cancellation is decided by its queue drive.
 func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []string, readyCap int) (WorkItem, error) {
+	if err := refuseDirect(context.Background(), s.db, wantID); err != nil {
+		return WorkItem{}, err
+	}
 	if !s.dur.mp {
 		return WorkItem{}, fmt.Errorf("%w: ClaimNext requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -474,7 +489,9 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		excludeClause, excludeArgs := buildNotInFilter(tried)
 		scanSQL := `SELECT workflow_id, type, input, state, parent_id, parent_signal, depth, parked, cancel_requested, child_version, park_reason IS NOT NULL,
 		                   EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id) FROM work_queue
-		            WHERE ((state='pending' AND park_reason IS NULL)
+		            WHERE (workflow_id NOT GLOB 'wf-drive-*' OR NOT EXISTS
+                      (SELECT 1 FROM drive_namespace n WHERE n.workflow_id=work_queue.workflow_id AND n.kind=2))
+                    AND ((state='pending' AND park_reason IS NULL)
 		                   OR (state='claimed' AND park_reason IS NULL
 		                       AND EXISTS (SELECT 1 FROM leases l
 		                                   WHERE l.workflow_id = work_queue.workflow_id AND l.expiry < ?
@@ -859,12 +876,18 @@ func (s *SQLiteStore) flipState(workflowID, from, to string) (flipped bool, err 
 // M17 ph82 (ph80-F1): on a successful flip it ALSO Releases the M16 lease under the held token, so a
 // successor need not wait out the TTL (also serves graceful drain).
 func (s *SQLiteStore) MarkDone(workflowID string) (bool, error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	return s.flipTerminalAndRelease(workflowID, wqDone)
 }
 
 // MarkFailed flips a claimed work item to `failed` (CAS-guarded: only from `claimed`). Also Releases the
 // lease on a successful flip (ph80-F1) — same rationale as MarkDone.
 func (s *SQLiteStore) MarkFailed(workflowID string) (bool, error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	return s.flipTerminalAndRelease(workflowID, wqFailed)
 }
 
@@ -960,6 +983,9 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 // not requeued twice. On requeue we ALSO Release the lease under the held token so a sibling re-claims
 // immediately rather than waiting out the TTL (same rationale as the terminal transitions, ph80-F1).
 func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued bool, err error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: MarkForRetry requires a multi-process store", ErrValidation)
 	}
@@ -991,6 +1017,9 @@ func (s *SQLiteStore) MarkForRetry(workflowID string, maxAttempts int) (requeued
 // before its compensation finishes (trg_wq_pending_rollback_not_cancelled); it is claimed again and settled
 // when its rollback completes.
 func (s *SQLiteStore) CancelPending(workflowID string) (bool, error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	return s.flipState(workflowID, wqPending, wqCancelled)
 }
 
@@ -1051,6 +1080,9 @@ func (s *SQLiteStore) markWorkQueueParked(workflowID string) (marked bool, err e
 // still NULL and the row is non-terminal (pending|claimed), so a double-cancel or a cancel-of-terminal is a
 // detectable 0-row no-op. Returns requested=true iff this call set the flag.
 func (s *SQLiteStore) CancelRunning(workflowID string) (requested bool, err error) {
+	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+		return false, err
+	}
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: CancelRunning requires a multi-process store", ErrValidation)
 	}
