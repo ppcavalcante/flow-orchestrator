@@ -46,6 +46,11 @@ func NewCompositeAction(actions ...Action) *CompositeAction {
 // If any action returns an error, execution stops and the error is returned.
 func (c *CompositeAction) Execute(ctx context.Context, data *WorkflowData) error {
 	for i, action := range c.actions {
+		if i > 0 && ctx != nil {
+			if err := admitGuards(ctx); err != nil {
+				return err
+			}
+		}
 		if err := action.Execute(ctx, data); err != nil {
 			return fmt.Errorf("action %d failed: %w", i, err)
 		}

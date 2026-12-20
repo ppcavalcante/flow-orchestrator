@@ -144,6 +144,11 @@ func RetryMiddleware(maxRetries int, backoff time.Duration) Middleware {
 					}
 				}
 
+				if attempt > 0 && ctx != nil {
+					if err := admitGuards(ctx); err != nil {
+						return err
+					}
+				}
 				err := next.Execute(ctx, data)
 				if err == nil {
 					return nil // Success
@@ -191,6 +196,11 @@ func NoDelayRetryMiddleware(maxRetries int, verbose ...bool) Middleware {
 				}
 
 				// Execute the action
+				if attempt > 0 && ctx != nil {
+					if err := admitGuards(ctx); err != nil {
+						return err
+					}
+				}
 				err := next.Execute(ctx, data)
 
 				// If successful, return immediately
@@ -227,7 +237,12 @@ func ValidationMiddleware(validator func(*WorkflowData) error) Middleware {
 				return fmt.Errorf("validation failed: %w", err)
 			}
 
-			// Execute the wrapped action
+			// The validator may have blocked across a takeover.
+			if ctx != nil {
+				if err := admitGuards(ctx); err != nil {
+					return err
+				}
+			}
 			return next.Execute(ctx, data)
 		})
 	}
@@ -252,6 +267,11 @@ func ConditionalRetryMiddleware(maxRetries int, backoff time.Duration, predicate
 				}
 
 				// Execute the action
+				if attempt > 0 && ctx != nil {
+					if err := admitGuards(ctx); err != nil {
+						return err
+					}
+				}
 				err := next.Execute(ctx, data)
 				if err == nil {
 					return nil // Success!

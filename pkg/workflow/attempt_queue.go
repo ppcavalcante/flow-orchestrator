@@ -141,7 +141,7 @@ func (s *SQLiteStore) bindQueuedDurable(id string, c claimRef, capability int, d
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out queuedBinding
-	err := s.fullTxLocked(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.fullTxGuardedLocked(ctx, c.guard.check, func(ctx context.Context, tx *sql.Tx) error { // M26 R5a-2: authorized last
 		if err := checkExactClaimLocked(ctx, tx, id, c); err != nil {
 			return err
 		}

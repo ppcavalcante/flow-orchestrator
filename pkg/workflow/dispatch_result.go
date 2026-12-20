@@ -157,6 +157,9 @@ var errNotSettled = errors.New("the claimed item did not take the transition")
 type claimRef struct {
 	token FencingToken
 	seq   uint64
+	// guard is the lease guard of this claim's drive on a store with one (M26 R5a-2; nil: none). Every settlement under
+	// the claim is authorized by it, last, immediately before COMMIT.
+	guard *leaseGuard
 }
 
 // handleClaim is this handle's current claim of workflowID: its token and, for a queue claim, its receipt sequence.
@@ -229,8 +232,16 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 			return DispositionUnknown, err
 		}
 	}
+	if g := c.guard; g != nil && rs == nil {
+		// M26 R5a-2: a level settlement ends the drive's renewal first, outside the locks; its cutoff still holds.
+		g.stopAndJoin()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := c.guard.check(); err != nil {
+		// A lost claim writes nothing. Only a read-only observation of its own receipt can prove a supersession.
+		return s.observeLostClaimLocked(ctx, workflowID, c, err)
+	}
 	// M26 R4d (S6): a queued durable run settles in one FULL transaction (its terminal settlement retires the binding).
 	// The pre-read picks the runner; the body rechecks it in its own transaction.
 	full := rs != nil && !rs.probe && s.retryRunLocked(ctx, workflowID)
@@ -248,14 +259,20 @@ func (s *SQLiteStore) settle(workflowID string, c claimRef, want Disposition, ma
 		}
 		return err
 	}
-	err := s.settleRunLocked(ctx, full, run)
+	authorize := c.guard.check // nil-safe: no guard authorizes everything
+	err := s.settleRunLocked(ctx, full, run, authorize)
 	if errors.Is(err, errSettleNeedsFull) && !full {
 		full = true
-		err = s.settleRunLocked(ctx, full, run)
+		err = s.settleRunLocked(ctx, full, run, authorize)
 	}
 	if err != nil {
+		if errors.Is(err, errLeaseAssuranceLost) {
+			return s.observeLostClaimLocked(ctx, workflowID, c, err)
+		}
 		return DispositionUnknown, err
 	}
+	// A confirmed disposition ends this grant even if the lease is left to lapse.
+	c.guard.close()
 	if rs != nil && got == DispositionParked && !rs.pollDeadline.IsZero() {
 		s.bounds.note(pollKey(workflowID, int64(c.token)), rs.pollDeadline)
 	}
@@ -282,10 +299,11 @@ func (s *SQLiteStore) retryRunLocked(ctx context.Context, workflowID string) boo
 }
 
 // settleRunLocked runs one settlement transaction: FULL (pinned, synchronous FULL; a commit whose mode restore failed
-// is still a confirmed commit) or plain.
-func (s *SQLiteStore) settleRunLocked(ctx context.Context, full bool, fn func(context.Context, *sql.Tx) error) error {
+// is still a confirmed commit) or plain. authorize is the last check before COMMIT (M26 R5a-2).
+func (s *SQLiteStore) settleRunLocked(ctx context.Context, full bool, fn func(context.Context, *sql.Tx) error,
+	authorize func() error) error {
 	if full {
-		err := s.fullTxLocked(ctx, fn)
+		err := s.fullTxAuthorizedLocked(ctx, fn, authorize)
 		if errors.Is(err, errFullTxCleanup) {
 			return nil // committed and confirmed; the next FULL transaction sets the mode again
 		}
@@ -299,16 +317,51 @@ func (s *SQLiteStore) settleRunLocked(ctx context.Context, full bool, fn func(co
 	if err := fn(ctx, tx); err != nil {
 		return err
 	}
+	if err := authorize(); err != nil { // nothing between it and COMMIT
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("settle commit", err)
 	}
 	return nil
 }
 
+// observeLostClaimLocked reports the settlement of a claim whose drive lost assurance of its lease (M26 R5a-2). Nothing
+// is written: only c's own receipt, read in a read-only transaction, can prove that a newer claim superseded it.
+// Anything else is unknown, with the loss as its diagnostic. Caller holds mu.
+func (s *SQLiteStore) observeLostClaimLocked(ctx context.Context, workflowID string, c claimRef, loss error) (Disposition, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return DispositionUnknown, loss
+	}
+	defer tx.Rollback() //nolint:errcheck // read-only
+	var disp int
+	if err := tx.QueryRowContext(ctx, `SELECT disposition FROM dispatch_receipts WHERE claim_seq = ? AND workflow_id = ? AND token = ?`,
+		int64(c.seq), workflowID, int64(c.token)).Scan(&disp); err != nil { //nolint:gosec // a claim sequence fits int64
+		return DispositionUnknown, loss
+	}
+	if disp == int(DispositionSuperseded) {
+		return DispositionSuperseded, nil
+	}
+	return DispositionUnknown, loss
+}
+
 // settleTx is settle's transaction body: it returns the settled disposition and whether the claim's lease was
 // released. Any error leaves the transaction to be rolled back.
 func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, want Disposition,
 	maxAttempts int, executed bool, rs *readySettle, full bool) (Disposition, bool, error) {
+
+	// A takeover may first be visible here, after the drive's final check.
+	// Refuse before the legacy superseded executed mark or released-owner
+	// fallback. settle rolls back, then reads only this receipt.
+	if g := c.guard; g != nil {
+		if err := checkExactClaimLocked(ctx, tx, workflowID, c); err != nil {
+			if errors.Is(err, ErrFencedOut) {
+				return DispositionUnknown, false, g.lose(g.refusedGrant(tx))
+			}
+			return DispositionUnknown, false, g.lose(fmt.Errorf("%w: %w", errLeaseUncertain, err))
+		}
+	}
 
 	// M26 R3d-2a: a queued ready run settles only through its queue drive's settleReadyClaim, and only it. Read in
 	// this transaction, before anything is written.
@@ -465,8 +518,15 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, false, err
 		}
+		expiry, err := s.checkedExpiry(s.clock.Now())
+		if err != nil {
+			if c.guard != nil {
+				err = c.guard.lose(fmt.Errorf("%w: %w", errLeaseUncertain, err))
+			}
+			return DispositionUnknown, false, err
+		}
 		if err := execOneRow(ctx, tx, "settle hold lease", `UPDATE leases SET expiry=?, lease_rev=lease_rev+1, ready_rev=ready_rev+1
-			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, s.leaseExpiryNanos(), workflowID, int64(c.token)); err != nil {
+			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, expiry, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, false, err
 		}
 	}

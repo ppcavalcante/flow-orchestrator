@@ -21,10 +21,11 @@ package workflow
 //     still land after the deadline passes — SQLite's writer lock orders it before any competitor's claim — but no
 //     owner operation follows a loss.
 //
-// The guard is private in R5a-1 (withLeaseGuard); queue drives keep their own heartbeats until R5a-2.
+// Dispatch hands the same grant to the queue drive after binding.
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -48,6 +49,8 @@ var (
 	errLeaseClosed = fmt.Errorf("%w: the lease grant ended", ErrFencedOut)
 	// errRenewBusy: a renewal found the database busy before it changed anything (safe to retry within budget).
 	errRenewBusy = errors.New("lease renewal: database busy before any write")
+	// errRenewQuiesced: the queue drive's authority settled; its renewals end without a loss (M26 R5a-2).
+	errRenewQuiesced = errors.New("lease renewal: the drive settled")
 )
 
 // leaseGuardBusyHookForTest observes a busy renewal attempt that is retried. Tests only.
@@ -126,11 +129,23 @@ type leaseGuard struct {
 	cancel context.CancelCauseFunc // the drive's context; called once, on loss
 	renew  func(ctx context.Context, g *leaseGuard, budget time.Duration) error
 
+	// M26 R5a-2: a dispatch's grant renews by mode. renewMu serializes each renewal attempt with a handoff (a first
+	// bind turning the run managed, the queue drive attaching its authority); the mode fields are read under it.
+	seq     uint64 // the claim's receipt (a dispatch's grant; 0 otherwise)
+	renewMu sync.Mutex
+	managed bool
+	qa      *queueAuthority
+	qf      driveFence
+
 	wake     chan struct{} // re-arm the watchdog (deadline advanced)
 	lostCh   chan struct{} // closed once, when the guard is lost
 	stop     chan struct{}
 	stopOnce sync.Once
-	wg       sync.WaitGroup
+	// Only the dispatch/drive goroutine starts and joins renewal workers.
+	// Each worker owns a fresh stop channel. The watchdog spans redirects.
+	renewStop chan struct{}
+	renewDone chan struct{}
+	wg        sync.WaitGroup
 }
 
 func newLeaseGuard(s *SQLiteStore, id, owner string, token FencingToken, anchor time.Time,
@@ -155,9 +170,37 @@ func (g *leaseGuard) remaining(st *guardState) time.Duration {
 
 // start runs the watchdog and the renewer from the anchor.
 func (g *leaseGuard) start(anchor time.Time) {
-	g.wg.Add(2)
+	g.wg.Add(1)
 	go g.watchdog()
-	go g.renewer(anchor)
+	g.startRenewal(anchor)
+}
+
+func (g *leaseGuard) startRenewal(anchor time.Time) {
+	g.renewStop, g.renewDone = make(chan struct{}), make(chan struct{})
+	go g.renewer(anchor, g.renewStop, g.renewDone)
+}
+
+// pauseRenewal joins the whole attempt, including publication of its result.
+// Called outside both the store and authority locks.
+func (g *leaseGuard) pauseRenewal() {
+	if g == nil || g.renewStop == nil {
+		return
+	}
+	close(g.renewStop)
+	<-g.renewDone
+	g.renewStop, g.renewDone = nil, nil
+}
+
+func (g *leaseGuard) resumeRenewal() error {
+	if g == nil {
+		return nil
+	}
+	if err := g.check(); err != nil {
+		return err
+	}
+	// The redirect itself bought no time. A missed tick runs immediately.
+	g.startRenewal(g.st.Load().anchor)
+	return nil
 }
 
 // check reports whether the drive may still act as the owner. Past the deadline it latches the loss itself (an
@@ -251,6 +294,9 @@ func (g *leaseGuard) advance(anchor time.Time) error {
 // close ends a live grant (its release was authorized): later checks fail with errLeaseClosed and no timer can turn
 // it live again. A lost guard stays lost.
 func (g *leaseGuard) close() {
+	if g == nil {
+		return
+	}
 	for {
 		cur := g.st.Load()
 		if cur.phase != guardLive {
@@ -265,7 +311,10 @@ func (g *leaseGuard) close() {
 // stopAndJoin stops the watchdog and the renewer and waits for both: after it returns, no renewal of this guard can
 // commit. Never call it while holding s.mu (a renewal may be waiting for it).
 func (g *leaseGuard) stopAndJoin() {
-	g.stopOnce.Do(func() { close(g.stop) })
+	g.stopOnce.Do(func() {
+		close(g.stop)
+		g.pauseRenewal()
+	})
 	g.wg.Wait()
 }
 
@@ -301,8 +350,8 @@ func (g *leaseGuard) watchdog() {
 }
 
 // renewer renews every `every` from the anchor (a missed tick runs at once) until stopped or lost.
-func (g *leaseGuard) renewer(anchor time.Time) {
-	defer g.wg.Done()
+func (g *leaseGuard) renewer(anchor time.Time, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	next := anchor
@@ -316,13 +365,13 @@ func (g *leaseGuard) renewer(anchor time.Time) {
 			}
 			t.Reset(d)
 			select {
-			case <-g.stop:
+			case <-stop:
 				return
 			case <-t.C:
 			}
 		} else {
 			select {
-			case <-g.stop:
+			case <-stop:
 				return
 			default:
 			}
@@ -331,9 +380,12 @@ func (g *leaseGuard) renewer(anchor time.Time) {
 			return
 		}
 		t0 := g.now()
-		if err := g.renewWithin(); err != nil {
+		if err := g.renewWithin(stop); err != nil {
 			if errors.Is(err, errRenewBusy) {
 				continue // the window is spent; check() latches the expiry on the next pass
+			}
+			if errors.Is(err, errRenewQuiesced) {
+				return // the drive's authority settled: an orderly end, not a loss
 			}
 			_ = g.lose(err) //nolint:errcheck // the loss is published (and the drive cancelled); the renewer ends
 			return
@@ -355,7 +407,7 @@ func (g *leaseGuard) renewBudget() time.Duration {
 }
 
 // renewWithin renews once, retrying a positively side-effect-free busy start while the window allows it.
-func (g *leaseGuard) renewWithin() error {
+func (g *leaseGuard) renewWithin(stop <-chan struct{}) error {
 	for {
 		budget := g.renewBudget()
 		if budget <= 0 {
@@ -363,7 +415,7 @@ func (g *leaseGuard) renewWithin() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		select {
-		case <-g.stop:
+		case <-stop:
 			cancel()
 			return errRenewBusy
 		default:
@@ -385,7 +437,7 @@ func (g *leaseGuard) renewWithin() error {
 			return errRenewBusy
 		}
 		select {
-		case <-g.stop:
+		case <-stop:
 			return errRenewBusy
 		case <-time.After(pause):
 		}
@@ -394,7 +446,101 @@ func (g *leaseGuard) renewWithin() error {
 
 // renewDirectGuarded holds the store mutex through loss publication. Retry only
 // typed BEGIN contention or a spent local attempt budget before publication.
-func (s *SQLiteStore) renewDirectGuarded(ctx context.Context, g *leaseGuard, budget time.Duration) (ret error) {
+func (s *SQLiteStore) renewDirectGuarded(ctx context.Context, g *leaseGuard, budget time.Duration) error {
+	return s.renewGuardedTx(ctx, g, budget, func(ctx context.Context, tx *sql.Tx) error {
+		expiry, err := s.checkedExpiry(s.clock.Now())
+		if err != nil {
+			return fmt.Errorf("%w: %w", errLeaseUncertain, err)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1
+  WHERE workflow_id = ? AND fencing_token = ? AND owner_id = ?`, expiry, g.id, int64(g.token), g.owner)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errRenewBusy
+			}
+			return fmt.Errorf("%w: guarded renew: %w", errLeaseUncertain, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("%w: guarded renew count: %w", errLeaseUncertain, err)
+		}
+		if n != 1 {
+			return g.refusedGrant(tx)
+		}
+		return nil
+	})
+}
+
+// renewManagedGuarded renews the lease of a managed (queued ready) run under g's exact claim, before its queue drive
+// has an authority (M26 R5a-2): the claim must be the run's latest open receipt, under a lease at exactly g's token and
+// owner, and the renewal bumps the ready revision as every authorized change of a managed run must.
+func (s *SQLiteStore) renewManagedGuarded(ctx context.Context, g *leaseGuard, budget time.Duration) error {
+	return s.renewGuardedTx(ctx, g, budget, func(ctx context.Context, tx *sql.Tx) error {
+		if err := checkExactClaimLocked(ctx, tx, g.id, claimRef{token: g.token, seq: g.seq, guard: g}); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded {
+				return errRenewBusy
+			}
+			if errors.Is(err, ErrFencedOut) {
+				return g.refusedGrant(tx)
+			}
+			return fmt.Errorf("%w: managed renew: %w", errLeaseUncertain, err)
+		}
+		expiry, err := s.checkedExpiry(s.clock.Now())
+		if err != nil {
+			return fmt.Errorf("%w: %w", errLeaseUncertain, err)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
+  WHERE workflow_id = ? AND fencing_token = ? AND owner_id = ?`, expiry, g.id, int64(g.token), g.owner)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return errRenewBusy
+			}
+			return fmt.Errorf("%w: managed renew: %w", errLeaseUncertain, err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return g.refusedGrant(tx)
+		}
+		return nil
+	})
+}
+
+// renewQueuedGuarded renews a queue drive's claim under its authority (M26 R5a-2): serialized with the settlement by
+// the authority's mutex (a final settlement closes it: the renewal then stops without a loss), through the queue
+// drive's own fence check (exact claim, managed predicate, owner), authorized by g last. A renewal that fails latches
+// the authority's loss too.
+func (s *SQLiteStore) renewQueuedGuarded(ctx context.Context, a *queueAuthority, f driveFence, g *leaseGuard, budget time.Duration) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return errRenewQuiesced
+	}
+	if a.lost.Load() {
+		return g.lose(fmt.Errorf("%w: the queue claim was lost", errLeaseUncertain))
+	}
+	id := f.conds[len(f.conds)-1].id
+	err := s.renewGuardedTx(ctx, g, budget, func(ctx context.Context, tx *sql.Tx) error {
+		err := s.checkFencingLocked(ctx, tx, id, f)
+		switch {
+		case err == nil, errors.Is(err, errRenewBusy), errors.Is(err, errLeaseAssuranceLost):
+			return err
+		case errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded:
+			return errRenewBusy
+		case errors.Is(err, ErrFencedOut):
+			return g.refusedGrant(tx)
+		}
+		return fmt.Errorf("%w: queue renew: %w", errLeaseUncertain, err)
+	})
+	if err != nil && !errors.Is(err, errRenewBusy) {
+		a.lost.Store(true)
+	}
+	return err
+}
+
+// renewGuardedTx is one guarded renewal: under the store mutex, on a pinned connection whose busy budget is the
+// attempt's, body runs in a writer transaction authorized by g immediately before COMMIT. Only a typed busy BEGIN or the
+// attempt's own budget spent before COMMIT is retryable (errRenewBusy); every other failure latches the loss.
+func (s *SQLiteStore) renewGuardedTx(ctx context.Context, g *leaseGuard, budget time.Duration,
+	body func(context.Context, *sql.Tx) error) (ret error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer func() {
@@ -472,24 +618,8 @@ func (s *SQLiteStore) renewDirectGuarded(ctx context.Context, g *leaseGuard, bud
 	if ctx.Err() != nil {
 		return errRenewBusy
 	}
-	expiry, err := s.checkedExpiry(s.clock.Now())
-	if err != nil {
-		return fmt.Errorf("%w: %w", errLeaseUncertain, err)
-	}
-	res, err := tx.ExecContext(ctx, `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1
-  WHERE workflow_id = ? AND fencing_token = ? AND owner_id = ?`, expiry, g.id, int64(g.token), g.owner)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return errRenewBusy
-		}
-		return fmt.Errorf("%w: guarded renew: %w", errLeaseUncertain, err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("%w: guarded renew count: %w", errLeaseUncertain, err)
-	}
-	if n != 1 {
-		return g.refusedGrant(tx)
+	if err := body(ctx, tx); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return errRenewBusy
@@ -543,6 +673,66 @@ func (s *SQLiteStore) releaseGuarded(g *leaseGuard) {
 	if tx.Commit() == nil {
 		g.close()
 	}
+}
+
+// startClaimGuard starts the lease guard of a claim this handle was just granted by a dispatch (M26 R5a-2), its budget
+// anchored before the claim's transaction. The returned context is cancelled, with the cause, on loss. A claim that
+// spent its whole budget grants nothing: it is forgotten and left to lapse.
+func (s *SQLiteStore) startClaimGuard(ctx context.Context, id, owner string, c claimRef, managed bool, anchor time.Time) (context.Context, *leaseGuard, error) {
+	token := c.token
+	gctx, cancel := context.WithCancelCause(ctx)
+	g := newLeaseGuard(s, id, owner, token, anchor, cancel, func(ctx context.Context, lg *leaseGuard, budget time.Duration) error {
+		lg.renewMu.Lock()
+		defer lg.renewMu.Unlock()
+		switch {
+		case lg.qa != nil:
+			return s.renewQueuedGuarded(ctx, lg.qa, lg.qf, lg, budget)
+		case lg.managed:
+			return s.renewManagedGuarded(ctx, lg, budget)
+		}
+		return s.renewDirectGuarded(ctx, lg, budget)
+	})
+	g.seq, g.managed = c.seq, managed
+	if err := g.check(); err != nil {
+		s.forgetToken(id, token)
+		cancel(err)
+		return ctx, nil, err
+	}
+	g.start(anchor)
+	return gctx, g, nil
+}
+
+// handoff runs fn (a first bind) with no renewal in flight; once fn's commit is confirmed the grant renews as a managed
+// run's. Nil-safe: without a guard it only runs fn.
+func (g *leaseGuard) handoff(fn func() error) error {
+	if g == nil {
+		return fn()
+	}
+	g.renewMu.Lock()
+	defer g.renewMu.Unlock()
+	err := fn()
+	if err == nil {
+		g.managed = true
+	}
+	return err
+}
+
+// attachQueue hands the grant's renewal to the queue drive's authority a, under fence f (M26 R5a-2).
+func (g *leaseGuard) attachQueue(a *queueAuthority, f driveFence) {
+	g.renewMu.Lock()
+	defer g.renewMu.Unlock()
+	g.qa, g.qf, g.managed = a, f, true
+}
+
+// endClaimGuard ends a dispatch's grant on every return: no renewal commits after it, a grant still live is closed
+// (its settlement released it, or it is left to lapse: a park), and a lost one is forgotten by this handle.
+func (s *SQLiteStore) endClaimGuard(g *leaseGuard) {
+	g.stopAndJoin()
+	if g.st.Load().phase == guardLost {
+		s.forgetToken(g.id, g.token)
+	}
+	g.close()
+	g.cancel(nil)
 }
 
 // ownershipGate reports whether every claimed drive running in ctx (this one and the engine drives it runs inside)
@@ -676,6 +866,16 @@ func (g *leaseGuard) verifyGrant() error {
 	defer g.s.mu.Unlock()
 	if err := g.check(); err != nil {
 		return err
+	}
+	if g.seq != 0 {
+		c := claimRef{token: g.token, seq: g.seq, guard: g}
+		if err := checkExactClaimLocked(context.Background(), g.s.db, g.id, c); err != nil {
+			if errors.Is(err, ErrFencedOut) {
+				return g.lose(g.refusedGrant(g.s.db))
+			}
+			return g.lose(fmt.Errorf("%w: verify dispatch claim: %w", errLeaseUncertain, err))
+		}
+		return g.check()
 	}
 	var current bool
 	if err := g.s.db.QueryRowContext(context.Background(),

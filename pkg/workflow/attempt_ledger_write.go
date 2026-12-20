@@ -702,7 +702,7 @@ func (s *SQLiteStore) saveDeltaLedger(changed ChangeSet, d *WorkflowData, f driv
 		pending []shadowEdit
 		rev     int64
 	)
-	err := s.fullTxLocked(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.fullTxGuardedLocked(ctx, f.checkGuards, func(ctx context.Context, tx *sql.Tx) error { // M26 R5a-2: authorized last
 		pre, err := beginLedgerWriteTx(ctx, tx, lw)
 		if err != nil {
 			return err
@@ -756,7 +756,7 @@ func (s *SQLiteStore) saveLedger(d *WorkflowData, f driveFence, lw *attemptWrite
 	}
 	id := lw.auth.id
 	var rev int64
-	err := s.fullTxLocked(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.fullTxGuardedLocked(ctx, f.checkGuards, func(ctx context.Context, tx *sql.Tx) error { // M26 R5a-2: authorized last
 		pre, err := beginLedgerWriteTx(ctx, tx, lw)
 		if err != nil {
 			return err
@@ -843,7 +843,7 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 		wrote bool
 		rev   int64
 	)
-	err := s.fullTxLocked(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.fullTxGuardedLocked(ctx, f.checkGuards, func(ctx context.Context, tx *sql.Tx) error { // M26 R5a-2: authorized last
 		if err := s.directLedgerFence(ctx, tx, id, f); err != nil {
 			return err
 		}

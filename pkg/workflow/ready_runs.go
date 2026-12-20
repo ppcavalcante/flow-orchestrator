@@ -174,11 +174,15 @@ type queueAuthority struct {
 
 	// run is the queue drive this authority serves (nil for an authority made only to write, as tests do).
 	run *queueRun
+
+	// guard is the lease guard of the dispatch that owns this claim (M26 R5a-2; nil: none). Its loss makes the
+	// authority unusable, exactly like the lost latch.
+	guard *leaseGuard
 }
 
 // usable reports whether a write under a may still be made: the claim is not known lost and settlement is not final.
 // Only the lost latch is read without mu; closed is read under it by the writers that take mu.
-func (a *queueAuthority) usable() bool { return !a.lost.Load() }
+func (a *queueAuthority) usable() bool { return !a.lost.Load() && a.guard.check() == nil }
 
 // checkExactClaimLocked refuses (ErrFencedOut) unless c is workflowID's current claim: the latest receipt, still
 // open, under a lease at exactly c's token with an owner, on a claimed row. An expired lease that nobody has taken
@@ -206,6 +210,8 @@ func checkExactClaimLocked(ctx context.Context, q rowQuerier, workflowID string,
 		!disp.Valid || disp.Int64 != int64(DispositionUnknown),
 		!leaseToken.Valid || leaseToken.Int64 != int64(c.token),
 		!owner.Valid || owner.String == "",
+		c.guard != nil && (c.guard.owner != owner.String || c.guard.id != workflowID ||
+			c.guard.token != c.token || c.guard.seq != c.seq),
 		!state.Valid || state.String != wqClaimed:
 		return fmt.Errorf("%w: %q: claim %d is not the current open claim", ErrFencedOut, workflowID, c.seq)
 	}
@@ -233,15 +239,35 @@ func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx,
 	}
 	// R3d-2b: a write that cannot confirm the claim latches its loss — a drive learns it from its own write, never
 	// from an error an action returned.
-	if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
-		f.queue.lost.Store(true)
-		return err
+	err := checkCondsLocked(ctx, tx, f.conds)
+	if err == nil {
+		err = checkExactClaimLocked(ctx, tx, workflowID, f.queue.claim)
 	}
-	if err := checkExactClaimLocked(ctx, tx, workflowID, f.queue.claim); err != nil {
-		f.queue.lost.Store(true)
-		return err
+	if err != nil {
+		// The guarded renewal has a local read budget. Its transaction
+		// must roll back successfully before the renewer can retry.
+		if f.guard != nil && ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		return f.latchOnFail(err)
 	}
-	if err := execOneRow(ctx, tx, "ready lease renewal", `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
+	if g := f.queue.guard; g != nil {
+		// M26 R5a-2: a guarded claim renews only under its exact owner, at a checked expiry; zero rows is decided by the
+		// grant itself, never assumed a takeover.
+		expiry, err := s.checkedExpiry(s.clock.Now())
+		if err != nil {
+			return g.lose(fmt.Errorf("%w: %w", errLeaseUncertain, err))
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
+		WHERE workflow_id = ? AND fencing_token = ? AND owner_id = ?`, expiry, workflowID, int64(f.token), g.owner)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			f.queue.lost.Store(true)
+			return g.lose(g.refusedGrant(tx))
+		}
+	} else if err := execOneRow(ctx, tx, "ready lease renewal", `UPDATE leases SET expiry = ?, lease_rev = lease_rev + 1, ready_rev = ready_rev + 1
 		WHERE workflow_id = ? AND fencing_token = ? AND owner_id <> ''`,
 		s.leaseExpiryNanos(), workflowID, int64(f.token)); err != nil {
 		return err
@@ -354,6 +380,9 @@ func (s *SQLiteStore) bindReadyForDispatch(workflowID string, c claimRef) error 
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
 	if err := bindReadyRunClaimed(ctx, tx, workflowID, c, readyCapQueue); err != nil {
+		return err
+	}
+	if err := c.guard.check(); err != nil { // M26 R5a-2: the last authorization before COMMIT
 		return err
 	}
 	if err := tx.Commit(); err != nil {

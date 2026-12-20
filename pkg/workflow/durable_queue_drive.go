@@ -223,7 +223,7 @@ func (s *SQLiteStore) admitQueuedDurable(id string, f driveFence) (cancel bool, 
 	// Publish loss before another local worker can pass its gate or checkpoint.
 	defer func() {
 		if err != nil {
-			f.queue.lost.Store(true)
+			err = f.latchOnFail(err)
 		}
 	}()
 	if !f.queue.usable() {

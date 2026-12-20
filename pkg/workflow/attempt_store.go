@@ -219,6 +219,18 @@ var fullTxRestoreHook func(context.Context, *sql.Conn) error
 // errFullTxCleanup. A failed BEGIN, callback or COMMIT returns its error with the transaction rolled back (an error
 // from COMMIT leaves the outcome to be read back, never retried blindly). Caller holds s.mu.
 func (s *SQLiteStore) fullTxLocked(ctx context.Context, fn func(context.Context, *sql.Tx) error) (err error) {
+	return s.fullTxAuthorizedLocked(ctx, fn, nil)
+}
+
+// fullTxGuardedLocked is fullTxAuthorizedLocked with the authorization first, so a call site's body stays last.
+func (s *SQLiteStore) fullTxGuardedLocked(ctx context.Context, authorize func() error, fn func(context.Context, *sql.Tx) error) error {
+	return s.fullTxAuthorizedLocked(ctx, fn, authorize)
+}
+
+// fullTxAuthorizedLocked is fullTxLocked with authorize, when set, as the last check before COMMIT: after the body
+// and after any owed barrier (M26 R5a-2).
+func (s *SQLiteStore) fullTxAuthorizedLocked(ctx context.Context, fn func(context.Context, *sql.Tx) error,
+	authorize func() error) (err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return classifyTxErr("attempt ledger", err)
@@ -259,6 +271,11 @@ func (s *SQLiteStore) fullTxLocked(ctx context.Context, fn func(context.Context,
 	if s.barrierOwed {
 		if err := execOneRow(ctx, tx, "attempt ledger barrier",
 			`INSERT INTO durability_barrier(id,n) VALUES (1,1) ON CONFLICT(id) DO UPDATE SET n=n+1`); err != nil {
+			return err
+		}
+	}
+	if authorize != nil {
+		if err := authorize(); err != nil { // nothing between it and COMMIT
 			return err
 		}
 	}

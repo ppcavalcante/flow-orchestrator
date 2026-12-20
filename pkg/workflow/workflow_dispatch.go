@@ -279,6 +279,18 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	claim := claimRef{token: item.Token, seq: item.claimSeq} // every settlement is THIS claim's, never the handle's latest
 	// M26 R3d-2c: a queued ready run is its queue drive's from here on — never the level ladder below (its
 	// cancellation, construction failures and every settlement are decided by the ready table).
+	// M26 R5a-2: a drive on a guarded store keeps its claim under a lease guard from the grant to its settlement:
+	// lookup, factory, bind, seed, the drive and every settlement are covered, and a loss cancels ctx. A managed run's
+	// grant renews as a managed run's from the start; a first bind hands it over (handoff), and the queue drive's
+	// authority takes it over once the drive starts (attachQueue).
+	if store.guardEvery > 0 {
+		gctx, g, gerr := store.startClaimGuard(ctx, item.WorkflowID, ownerID, claim, item.managed, item.guardAnchor)
+		if gerr != nil { // nothing ran and nothing was written: the claim is left to lapse
+			return settled(res, DispositionUnknown, gerr, nil, nil)
+		}
+		defer store.endClaimGuard(g)
+		ctx, claim.guard = gctx, g
+	}
 	if item.managed {
 		return dispatchReady(ctx, store, reg, res, item, claim, maxAttempts)
 	}
@@ -368,6 +380,7 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// M26 R3: every write of this run — the input seed and the whole drive — is fenced by exactly the claim taken
 	// above; a re-claim of the same handle meanwhile (e.g. while the factory built the graph) fences it out.
 	claimFence := claimedFence(item.WorkflowID, item.Token, nil)
+	claimFence.guard = claim.guard // M26 R5a-2: the dispatcher owns this grant; the drive and its writes check it
 	if len(item.Input) > 0 {
 		if _, lerr := store.Load(item.WorkflowID); errors.Is(lerr, ErrNotFound) {
 			// FRESH run — no prior journal → safe to seed the input.
@@ -410,6 +423,9 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
+		if claim.guard != nil {
+			return // M26 R5a-2: the claim's lease guard renews it
+		}
 		leaseHeartbeat(cancel, done, store, item.WorkflowID, item.Token, heartbeatEvery)
 	}()
 
@@ -529,6 +545,21 @@ func deliverSubWorkflowCompletion(store *SQLiteStore, item WorkItem) error {
 	}
 	if state != wqDone && state != wqFailed && state != wqCancelled {
 		return nil // not terminal (leave-claimed) → a reclaim will re-run + fire.
+	}
+	// Even after a lost acknowledgement we can credit this claim's own
+	// terminal receipt. A successor's terminal state cannot authorize a
+	// late second notification from a guarded predecessor.
+	if store.guardEvery > 0 {
+		var mine bool
+		if err := store.db.QueryRowContext(context.Background(), `SELECT EXISTS(
+			SELECT 1 FROM dispatch_receipts WHERE workflow_id=? AND token=? AND claim_seq=?
+			AND disposition IN (?,?,?))`, item.WorkflowID, item.Token, item.claimSeq,
+			int(DispositionDone), int(DispositionFailed), int(DispositionCancelled)).Scan(&mine); err != nil {
+			return fmt.Errorf("%w: read child receipt %q: %w", ErrParentNotification, item.WorkflowID, err)
+		}
+		if !mine {
+			return nil
+		}
 	}
 	sigID := "subworkflow-complete:" + item.WorkflowID // deterministic → idempotent by sig.ID
 	if err := store.DeliverSignal(item.ParentID, Signal{ID: sigID, Name: item.ParentSignal}); err != nil {
@@ -822,9 +853,12 @@ func (s *SQLiteStore) mustFinishRollback(ctx context.Context, workflowID string)
 // a bind whose outcome is unknown seeds and drives nothing and reports the settlement as unknown.
 func dispatchFirstReady(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
 	claim claimRef, maxAttempts int, dag *DAG) (DispatchResult, error) {
-	err := store.bindReadyForDispatch(item.WorkflowID, claim)
+	err := claim.guard.handoff(func() error { return store.bindReadyForDispatch(item.WorkflowID, claim) })
 	switch {
 	case err == nil:
+		if h := readyBoundHookForTest; h != nil {
+			h()
+		}
 		return driveReadyDispatch(ctx, store, reg, res, item, claim, maxAttempts, dag)
 	case errors.Is(err, ErrValidation):
 		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false)
@@ -843,13 +877,16 @@ func dispatchFirstReady(ctx context.Context, store *SQLiteStore, reg *Registry, 
 	}
 }
 
+// readyBoundHookForTest (tests only) runs after a first ready dispatch's bind is confirmed, before its drive.
+var readyBoundHookForTest func()
+
 // dispatchFirstDurable binds a top-level queued run whose graph has durable nodes to the queue and its attempt ledger
 // under its claim, with its input as the seed, then drives it (M26 R4d-3). Bad input or a preflight failure
 // fails the unmanaged run. A bind refusal leaves the claim in place. Loss allows only a probe, and an
 // unknown bind outcome drives nothing.
 func dispatchFirstDurable(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
 	claim claimRef, maxAttempts int, dag *DAG) (DispatchResult, error) {
-	err := prepareQueuedDurable(store, dag, item.WorkflowID, claim, item.Input)
+	err := claim.guard.handoff(func() error { return prepareQueuedDurable(store, dag, item.WorkflowID, claim, item.Input) })
 	switch {
 	case err == nil:
 		return driveReadyDispatch(ctx, store, reg, res, item, claim, maxAttempts, dag)
@@ -920,6 +957,7 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 // settleReadyUnavailable settles a queued ready run that has no runnable definition, without running anything.
 func settleReadyUnavailable(store *SQLiteStore, res DispatchResult, item WorkItem, claim claimRef, maxAttempts int,
 	cause error) (DispatchResult, error) {
+	claim.guard.pauseRenewal()
 	d, err := store.settleReadyClaim(item.WorkflowID, claim, readySettle{outcome: readyUnavailable, maxAttempts: maxAttempts}, false)
 	if errors.Is(err, ErrFencedOut) {
 		d, err = store.settleReadyClaim(item.WorkflowID, claim, readySettle{probe: true}, false)

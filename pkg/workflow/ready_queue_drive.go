@@ -163,8 +163,7 @@ func (r *queueRun) admit(ctx context.Context) error {
 		return fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, r.id)
 	}
 	if err := r.s.verifyOwnershipBound(r.id, r.fence); err != nil {
-		r.a.lost.Store(true)
-		return err
+		return r.fence.latchOnFail(err)
 	}
 	if !r.a.usable() {
 		return fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, r.id)
@@ -262,13 +261,11 @@ func (s *SQLiteStore) readQueuedFacts(workflowID string, a *queueAuthority) (rea
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		a.lost.Store(true)
-		return readyFacts{}, classifyTxErr("queue drive facts begin", err)
+		return readyFacts{}, (driveFence{queue: a, guard: a.guard}).latchOnFail(classifyTxErr("queue drive facts begin", err))
 	}
 	defer tx.Rollback() //nolint:errcheck // read-only
 	if err := checkExactClaimLocked(ctx, tx, workflowID, a.claim); err != nil {
-		a.lost.Store(true)
-		return readyFacts{}, err
+		return readyFacts{}, (driveFence{queue: a, guard: a.guard}).latchOnFail(err)
 	}
 	f, ok, err := readReadyFacts(ctx, tx, workflowID)
 	switch {
@@ -363,8 +360,14 @@ func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimR
 	a := &queueAuthority{claim: c, factsOf: func(d *WorkflowData) (bool, bool) { return readyFactsOf(w.dag, d) },
 		durable: w.durableDrive()}
 	f.queue = a
+	if g := c.guard; g != nil { // M26 R5a-2: the dispatch's lease guard covers this drive and renews under a
+		a.guard, f.guard = g, g
+	}
 	run := &queueRun{s: s, id: id, a: a, fence: f}
 	a.run = run
+	if g := c.guard; g != nil {
+		g.attachQueue(a, f)
+	}
 	runCtx, interrupt := context.WithCancelCause(ctx) // the forward drive's context only
 	run.interrupt = interrupt
 	stop := make(chan struct{})
@@ -377,17 +380,19 @@ func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimR
 		helpers.Wait()
 		interrupt(nil)
 	}()
-	if err := s.renewQueued(a, f); err != nil {
-		if !a.usable() {
-			return w.probeQueued(run, err)
+	if a.guard == nil { // a guarded drive's grant has been renewed since its claim; its guard renews it
+		if err := s.renewQueued(a, f); err != nil {
+			if !a.usable() {
+				return w.probeQueued(run, err)
+			}
+			return queueDriveResult{Err: err}, err
 		}
-		return queueDriveResult{Err: err}, err
 	}
 	hbEvery, pollEvery := leaseHeartbeatIntervalForTest, cancelPollIntervalForTest // read on this goroutine
 	if hbEvery <= 0 {
 		hbEvery = s.leaseTTL / 3
 	}
-	if hbEvery > 0 { // a lease too short to divide has no heartbeat; every fenced write still renews it
+	if hbEvery > 0 && a.guard == nil { // a lease too short to divide has no heartbeat; every fenced write still renews it
 		helpers.Add(1)
 		go func() {
 			defer helpers.Done()
@@ -551,6 +556,11 @@ var errQueueMigrationRefused = fmt.Errorf("%w: a queued ready run's migration ma
 // probeQueued is the exit of a drive that lost (or could not verify) its claim: learn whether it was superseded,
 // write at most this claim's own executed mark, and otherwise report Unknown.
 func (w *Workflow) probeQueued(run *queueRun, diag error) (queueDriveResult, error) {
+	if g := run.a.guard; g != nil {
+		// M26 R5a-2: a guarded drive that lost its claim writes nothing more, not even its executed mark: its probe is a
+		// read-only observation of its own receipt.
+		_ = g.lose(fmt.Errorf("%w: the queue claim was lost", errLeaseUncertain)) //nolint:errcheck // recorded on the guard
+	}
 	executed := run.executed.Load()
 	d, err := run.s.settleReadyClaim(run.id, run.a.claim, readySettle{probe: true}, executed)
 	if err != nil {
@@ -602,6 +612,9 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 				continue
 			}
 			redirected = true
+			if err := run.a.guard.resumeRenewal(); err != nil {
+				return w.probeQueued(run, err)
+			}
 			// One cancellation pass under the same claim and latch, from a fresh durable load.
 			run.reset(true)
 			w.runQueuedDrive(ctx, run)
@@ -616,6 +629,7 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 // Every other result is final, so the authority is closed before the mutex is released: a heartbeat waiting on it
 // cannot renew after a settlement attempt (one that failed to commit included).
 func (w *Workflow) settleUnder(run *queueRun, rs readySettle) (Disposition, error) {
+	run.a.guard.pauseRenewal()
 	run.a.mu.Lock()
 	defer run.a.mu.Unlock()
 	if !run.a.usable() {
@@ -781,6 +795,15 @@ func (w *Workflow) queueRollback(qr *queueRun, data *WorkflowData, cause error, 
 		qr.mu.Unlock()
 		return nil
 	}}
+	// Compensation gets a fresh context. Keep it independent of the forward
+	// cancellation, but propagate loss to running undo, retries and child work.
+	// qr.admit still verifies the exact open receipt before each invocation.
+	if g := qr.a.guard; g != nil {
+		opts.owner = &leaseOwnership{
+			scope: &driveScope{store: qr.s, conds: qr.fence.conds, guards: []*leaseGuard{g}},
+			admit: g.check, check: g.check, lost: g.lostCh,
+		}
+	}
 	err := w.finishRollbackWith(data, cause, save, opts)
 	qr.mu.Lock()
 	proven := qr.proof != nil

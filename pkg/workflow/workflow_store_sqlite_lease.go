@@ -674,10 +674,7 @@ func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) erro
 		if err == nil {
 			err = checkExactClaimLocked(context.Background(), s.db, workflowID, f.queue.claim)
 		}
-		if err != nil {
-			f.queue.lost.Store(true) // R3d-2b: unverifiable ownership latches the loss
-		}
-		return err
+		return f.latchOnFail(err)
 	}
 	held := s.heldTokenLocked(workflowID)
 	if held == 0 {
