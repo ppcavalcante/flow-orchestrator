@@ -207,9 +207,8 @@ jobs:
     # durable crash-resume algorithm) on every PR against a PINNED tools jar
     # verified by SHA-256. It needs only a JRE — no Go build, no FlatBuffers.
     #
-    # Scope is the "No error has been found" capstones, NOT the `*Break` mutation
-    # configs (which INVERT the pass condition — TLC is expected to find a
-    # violation there); grading those needs per-config expected-outcome metadata.
+    # The harness also runs the registered negative controls. Each must
+    # violate its named property, including the inverted witness checks.
     # See scripts/formal/run_tlc.sh.
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

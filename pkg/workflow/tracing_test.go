@@ -29,6 +29,7 @@ type recordedSpan struct {
 	statusCode codes.Code
 	statusDesc string
 	errs       []error
+	events     []string
 	parentID   uint64
 	spanID     uint64
 	ended      bool
@@ -102,7 +103,7 @@ type recordingTracer struct {
 // the SDK); a uint64 in context is enough to assert parent/child linkage.
 type spanIDKey struct{}
 
-func (t *recordingTracer) Start(ctx context.Context, name string, _ ...trace.SpanStartOption) (context.Context, trace.Span) {
+func (t *recordingTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	t.p.mu.Lock()
 	t.p.nextID++
 	id := t.p.nextID
@@ -115,6 +116,10 @@ func (t *recordingTracer) Start(ctx context.Context, name string, _ ...trace.Spa
 		attrs:    make(map[string]attribute.Value),
 		spanID:   id,
 		parentID: parent,
+	}
+	cfg := trace.NewSpanStartConfig(opts...)
+	for _, a := range cfg.Attributes() {
+		rs.attrs[string(a.Key)] = a.Value
 	}
 	t.p.spans = append(t.p.spans, rs)
 	t.p.mu.Unlock()
@@ -156,10 +161,21 @@ func (h *recordingSpanHandle) SetStatus(code codes.Code, desc string) {
 	h.rs.statusDesc = desc
 }
 
-func (h *recordingSpanHandle) RecordError(err error, _ ...trace.EventOption) {
+func (h *recordingSpanHandle) AddEvent(name string, opts ...trace.EventOption) {
+	cfg := trace.NewEventConfig(opts...)
+	h.p.mu.Lock()
+	defer h.p.mu.Unlock()
+	h.rs.events = append(h.rs.events, name)
+	for _, a := range cfg.Attributes() {
+		h.rs.events = append(h.rs.events, string(a.Key), a.Value.String())
+	}
+}
+
+func (h *recordingSpanHandle) RecordError(err error, opts ...trace.EventOption) {
 	if err == nil {
 		return
 	}
+	h.AddEvent("exception", opts...)
 	h.p.mu.Lock()
 	defer h.p.mu.Unlock()
 	h.rs.errs = append(h.rs.errs, err)
@@ -186,6 +202,10 @@ func (p *recordingProvider) allRecordedText() string {
 				b.WriteString(v.String())
 			}
 			b.WriteByte('\n')
+		}
+		for _, e := range s.events {
+			b.WriteString(e)
+			b.WriteByte(10)
 		}
 		for _, e := range s.errs {
 			b.WriteString(e.Error())

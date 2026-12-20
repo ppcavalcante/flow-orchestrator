@@ -8,12 +8,8 @@
 # durable crash-resume algorithm — from CI, against a PINNED tools jar verified
 # by SHA-256 (a floating `releases/latest` jar makes a green non-reproducible).
 #
-# Scope (deliberate, documented): this runs the "No error has been found"
-# capstones that back the durability claims — NOT the `*Break` mutation configs,
-# which INVERT the pass condition (TLC is EXPECTED to report a violation there).
-# Grading those correctly needs per-config expected-outcome metadata that lives
-# in specs/README.md prose, not in the files; wiring that up is a documented
-# follow-on. Adding a capstone here is one line in CAPSTONES below.
+# CAPSTONES must pass. NEGATIVES must violate the named property, including
+# deliberately inverted witness checks. Unregistered configs are outside this run.
 #
 # Env:
 #   JAVA               java binary (default: `java` on PATH; must be 17+)
