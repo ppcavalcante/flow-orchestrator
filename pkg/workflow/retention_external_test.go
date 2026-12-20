@@ -410,6 +410,9 @@ func TestRetentionAPI_Crash(t *testing.T) {
 		workflow.SetRetentionFixture(s, h.wall, h.mono, func(after bool) {
 			if !after {
 				require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+				// Self-delivery can lag under load: never let this goroutine reach
+				// the COMMIT the hook is meant to precede.
+				time.Sleep(time.Hour)
 			}
 		})
 		_, err = s.PruneTerminal(ctx, o)

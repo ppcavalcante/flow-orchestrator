@@ -149,6 +149,9 @@ func TestPrune_Kill(t *testing.T) {
 		s.pruneHook = func(after bool) {
 			if after == (os.Getenv("R7_EDGE") == "after") {
 				require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGKILL))
+				// Self-delivery can lag under load: never let this goroutine reach
+				// the COMMIT the hook is meant to precede.
+				time.Sleep(time.Hour)
 			}
 		}
 		_, err := s.pruneFamilies(ctx, c.opts(), nil)
