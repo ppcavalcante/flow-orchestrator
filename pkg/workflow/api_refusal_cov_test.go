@@ -114,14 +114,20 @@ func TestCov_SQLite_QueueArgumentRefusals(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, page.Items, "no refused call queued anything")
 
-	// An over-large page limit is clamped to the maximum, not refused.
-	for i := 0; i < 3; i++ {
-		_, err := s.Enqueue("wf-"+string(rune('a'+i)), "typ", nil)
-		require.NoError(t, err)
-	}
+	// An over-large page limit is clamped to the maximum, not refused: with MaxSubmissionPageLimit+1
+	// submissions, a request for that many returns exactly the maximum and a cursor to the rest.
+	_, err = s.Enqueue("wf-seed", "typ", nil)
+	require.NoError(t, err)
+	_, err = s.db.ExecContext(context.Background(), `
+		WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < ?)
+		INSERT INTO work_queue(workflow_id, type, input, enqueued_at, state, attempts, updated_at)
+		SELECT printf('wf-%05d', x), type, input, enqueued_at, state, attempts, updated_at
+		FROM work_queue, c WHERE workflow_id = 'wf-seed'`, MaxSubmissionPageLimit)
+	require.NoError(t, err)
 	page, err = s.ListSubmissions(nil, MaxSubmissionPageLimit+1, nil)
 	require.NoError(t, err)
-	require.Len(t, page.Items, 3)
+	require.Len(t, page.Items, MaxSubmissionPageLimit, "the limit is clamped to the maximum")
+	require.NotNil(t, page.Next, "the clamped page points at the remaining submission")
 }
 
 // A lease TTL so large that its expiry arithmetic could overflow is refused before the store

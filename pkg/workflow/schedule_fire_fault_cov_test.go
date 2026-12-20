@@ -78,7 +78,7 @@ func TestCov_ScheduleFire_AnyStepFailureRollsTheWholeFireBack(t *testing.T) {
 		{kind: "exec", sqlSubstr: "UPDATE schedules SET next_fire_time", err: errFaultInjected},
 	} {
 		n := len(ff.reported)
-		disarm := armFault(p)
+		disarm := armFaultFor(t, p)
 		ff.tick()
 		disarm()
 		require.Len(t, ff.reported, n+1, "the failed fire (%s %q) is reported", p.kind, p.sqlSubstr)
@@ -141,7 +141,7 @@ func TestCov_ScheduleFire_CorruptRowIsRefusedOrQuarantined(t *testing.T) {
 		{kind: "exec", sqlSubstr: "UPDATE schedules SET paused=?", err: errFaultInjected},
 	} {
 		n := len(ff.reported)
-		disarm := armFault(p)
+		disarm := armFaultFor(t, p)
 		ff.tick()
 		disarm()
 		require.Len(t, ff.reported, n+1)
@@ -177,7 +177,7 @@ func TestCov_ScheduleFire_OneshotDeleteFailureKeepsTheSlot(t *testing.T) {
 	require.True(t, created)
 	ff := newFireFix(t, "poller", f)
 
-	disarm := armFault(&faultPlan{kind: "exec", sqlSubstr: "DELETE FROM schedules WHERE id=? AND generation", err: errFaultInjected})
+	disarm := armFaultFor(t, &faultPlan{kind: "exec", sqlSubstr: "DELETE FROM schedules WHERE id=? AND generation", err: errFaultInjected})
 	ff.tick()
 	disarm()
 	require.Len(t, ff.reported, 1)

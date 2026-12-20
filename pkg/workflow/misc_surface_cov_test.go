@@ -193,7 +193,7 @@ func TestCov_SchedulePoller_ScanAndCutoverFailuresAreReportedAndFireNothing(t *t
 	require.Equal(t, 0, queued())
 
 	// The cutover fails to begin: reported, retried next tick, nothing scanned.
-	disarm := armFault(&faultPlan{kind: "begin", err: errFaultInjected})
+	disarm := armFaultFor(t, &faultPlan{kind: "begin", err: errFaultInjected})
 	p.tick(context.Background(), &cutover)
 	disarm()
 	require.False(t, cutover, "the cutover is not marked done when it failed")
@@ -202,7 +202,7 @@ func TestCov_SchedulePoller_ScanAndCutoverFailuresAreReportedAndFireNothing(t *t
 	require.Equal(t, 0, queued())
 
 	// The due scan fails: reported, nothing fired.
-	disarm = armFault(&faultPlan{kind: "query", sqlSubstr: "SELECT id FROM (", err: errFaultInjected})
+	disarm = armFaultFor(t, &faultPlan{kind: "query", sqlSubstr: "SELECT id FROM (", err: errFaultInjected})
 	p.tick(context.Background(), &cutover)
 	disarm()
 	require.True(t, cutover, "the cutover committed before the scan failed")
@@ -301,11 +301,16 @@ func TestCov_SQLiteQuery_ListRollingBackSince(t *testing.T) {
 	d := NewWorkflowData("rb")
 	d.SetNodeStatus("n", Failed)
 	require.NoError(t, s.Save(d))
-	_, err := s.db.ExecContext(context.Background(), `UPDATE workflows SET rolling_back=1 WHERE id='rb'`)
+	// Pin updated_at so the cut-off boundary is exact: since is inclusive (updated_at >= since).
+	const at = int64(1_000_000)
+	_, err := s.db.ExecContext(context.Background(), `UPDATE workflows SET rolling_back=1, updated_at=? WHERE id='rb'`, at)
 	require.NoError(t, err)
-	ids, err := s.ListRollingBack(1)
+	ids, err := s.ListRollingBack(at)
 	require.NoError(t, err)
-	require.Equal(t, []string{"rb"}, ids, "updated after the cut-off")
+	require.Equal(t, []string{"rb"}, ids, "a workflow updated exactly at the cut-off is included")
+	ids, err = s.ListRollingBack(at + 1)
+	require.NoError(t, err)
+	require.Empty(t, ids, "nothing updated after a later cut-off")
 	ids, err = s.ListRollingBack(math.MaxInt64)
 	require.NoError(t, err)
 	require.Empty(t, ids, "nothing updated after a future cut-off")

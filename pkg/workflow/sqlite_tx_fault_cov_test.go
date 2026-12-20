@@ -7,10 +7,12 @@ package workflow
 //   - NOTHING it would have written is durable.
 //
 // A BEGIN or statement fault rolls back in place, so the state is re-read on the same handle. The fault
-// driver's COMMIT fault reports failure WITHOUT ending the real transaction (the outcome a caller sees on
-// an uncertain commit), which leaves that handle's connection inside it — so a commit case closes the
+// driver's COMMIT fault is a SIMULATED PRE-COMMIT failure: it returns an error without calling the real
+// Commit, which leaves that handle's connection inside the transaction — so a commit case closes the
 // handle (SQLite rolls the unfinished transaction back) and re-reads through a fresh handle on the same
-// file: the failed commit is not durable.
+// file. That the write is absent afterwards is guaranteed by the driver, not proven of the store: the
+// assertion that bites in a commit case is the typed ErrIO. A real failed COMMIT is ambiguous (the write
+// may have landed — see DispositionUnknown); these tests do not model that case.
 
 import (
 	"context"
@@ -26,6 +28,15 @@ func requireInjected(t *testing.T, err error) {
 	t.Helper()
 	require.ErrorIs(t, err, ErrIO, "a driver failure surfaces as ErrIO")
 	require.ErrorIs(t, err, errFaultInjected, "the driver error is wrapped, not replaced")
+}
+
+// armFaultFor arms p and disarms it at test cleanup too, so a test that aborts mid-fault cannot leave
+// the plan armed for whichever test runs next. The returned disarm is idempotent.
+func armFaultFor(t *testing.T, p *faultPlan) func() {
+	t.Helper()
+	disarm := armFault(p)
+	t.Cleanup(disarm)
+	return disarm
 }
 
 // withFault runs call with exactly one fault armed and returns its error.
@@ -93,7 +104,7 @@ func TestCov_TxFault_CreatePauseDeleteSchedule(t *testing.T) {
 	}
 	requireInjected(t, withFault(&faultPlan{kind: "commit", err: errFaultInjected}, create))
 	f.reopen(WithMultiProcess())
-	require.Equal(t, 0, schedules(), "a create whose COMMIT failed is not durable")
+	require.Equal(t, 0, schedules(), "a create under a simulated pre-commit failure leaves nothing durable")
 	require.NoError(t, create())
 	require.Equal(t, 1, schedules())
 
@@ -125,7 +136,7 @@ func TestCov_TxFault_CreatePauseDeleteSchedule(t *testing.T) {
 	}
 	requireInjected(t, withFault(&faultPlan{kind: "commit", err: errFaultInjected}, del))
 	f.reopen(WithMultiProcess())
-	require.Equal(t, 1, schedules(), "a delete whose COMMIT failed is not durable")
+	require.Equal(t, 1, schedules(), "a delete under a simulated pre-commit failure leaves nothing durable")
 	deleted, err := f.s.DeleteSchedule("sch")
 	require.NoError(t, err)
 	require.True(t, deleted)
@@ -144,7 +155,7 @@ func TestCov_TxFault_AdmissionAndBusinessKeyPolicy(t *testing.T) {
 	requireInjected(t, withFault(&faultPlan{kind: "commit", err: errFaultInjected}, admit))
 	f.reopen(WithMultiProcess())
 	_, err = f.s.InspectSubmission("wf-1")
-	require.ErrorIs(t, err, ErrNotFound, "an admission whose COMMIT failed is not durable")
+	require.ErrorIs(t, err, ErrNotFound, "an admission under a simulated pre-commit failure leaves nothing durable")
 	// The failed attempts recorded no decision: the retry of the same request id is a fresh create.
 	res, err := f.s.EnqueueOrJoin(ctx, a)
 	require.NoError(t, err)
@@ -238,7 +249,7 @@ func TestCov_TxFault_AckSignalsKeepsTheMailbox(t *testing.T) {
 	}
 	requireInjected(t, withFault(&faultPlan{kind: "commit", err: errFaultInjected}, ack))
 	f.reopen(WithMultiProcess())
-	require.Equal(t, 1, pending(), "an ack whose COMMIT failed is not durable")
+	require.Equal(t, 1, pending(), "an ack under a simulated pre-commit failure leaves nothing durable")
 	require.NoError(t, ack())
 	require.Equal(t, 0, pending())
 }
@@ -282,7 +293,7 @@ func TestCov_TxFault_QueueSnapshotClaimAndChildEnqueue(t *testing.T) {
 	requireInjected(t, withFault(&faultPlan{kind: "commit", err: errFaultInjected}, child))
 	f.reopen(WithMultiProcess())
 	_, err = f.s.InspectSubmission("child")
-	require.ErrorIs(t, err, ErrNotFound, "a child enqueue whose COMMIT failed is not durable")
+	require.ErrorIs(t, err, ErrNotFound, "a child enqueue under a simulated pre-commit failure leaves nothing durable")
 	queued, err = f.s.EnqueueSubWorkflow("child", "typ", nil, "wf", "done", 1)
 	require.NoError(t, err)
 	require.True(t, queued)

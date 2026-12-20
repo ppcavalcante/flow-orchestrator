@@ -53,7 +53,7 @@ func TestCov_SQLiteOpen_SchemaStepFailureIsErrIOAndRecoverable(t *testing.T) {
 	for _, st := range steps {
 		t.Run(st.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "open.db")
-			disarm := armFault(&faultPlan{kind: "exec", sqlSubstr: st.sqlSubstr, err: errFaultInjected})
+			disarm := armFaultFor(t, &faultPlan{kind: "exec", sqlSubstr: st.sqlSubstr, err: errFaultInjected})
 			s, err := NewSQLiteStore(path, withSQLiteDriverName(drv), WithMultiProcess())
 			disarm()
 			if s != nil {
