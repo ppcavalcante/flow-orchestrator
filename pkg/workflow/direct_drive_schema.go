@@ -160,15 +160,52 @@ CREATE TRIGGER IF NOT EXISTS trg_direct_step_keep BEFORE UPDATE ON direct_lease_
 // Ordinary stores get only the control tables and their own invariants.
 // SQLite compiles the trigger programs into every affected write, even
 // when a WHEN clause would skip the trigger at execution time.
+//
+// Every open runs this, while other handles may be claiming. An installed
+// schema needs only reads: CREATE ... IF NOT EXISTS on an existing object
+// takes no write lock. So a DEFERRED attempt runs first, and an open never
+// queues behind busy writers. An uncontended open that must create something
+// upgrades in place. One that loses the upgrade gets SQLITE_BUSY at once: in
+// WAL a read transaction's upgrade skips the busy handler, so there is no wait
+// cycle (the C1 deadlock concern). It then retries under IMMEDIATE and waits.
 func installDirectSchema(ctx context.Context, db *sql.DB) error {
-	tx, err := db.BeginTx(ctx, nil)
+	err := directSchemaTx(ctx, db, "BEGIN DEFERRED")
+	if isBusy(err) {
+		err = directSchemaTx(ctx, db, "BEGIN IMMEDIATE")
+	}
+	return err
+}
+
+func directSchemaTx(ctx context.Context, db *sql.DB, begin string) error {
+	c, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op after commit
-	if _, err = tx.ExecContext(ctx, directSchema+directLeaseSchema); err != nil {
+	defer c.Close() //nolint:errcheck // returns the connection to the pool
+	if _, err = c.ExecContext(ctx, begin); err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = c.ExecContext(context.Background(), "ROLLBACK") //nolint:errcheck // best-effort on a failed open
+		}
+	}()
+	if err = installDirectSchemaIn(ctx, c); err != nil {
+		return err
+	}
+	if _, err = c.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func installDirectSchemaIn(ctx context.Context, tx *sql.Conn) error {
+	if _, err := tx.ExecContext(ctx, directSchema+directLeaseSchema); err != nil {
+		return err
+	}
+	var err error
 	var enabled, bound bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine_features WHERE name=?),
  EXISTS(SELECT 1 FROM direct_drives)`, featureDirectDrive).Scan(&enabled, &bound); err != nil {
@@ -182,7 +219,7 @@ func installDirectSchema(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // The first Prepare installs these persistent guards under the same writer
