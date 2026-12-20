@@ -258,6 +258,11 @@ launchLoop:
 
 	for ne := range failChan {
 		failures = append(failures, ne)
+		if childObligation(ne.Err, data.ID, ne.NodeName) {
+			// M26 R5: recorded here, after the join, so no scalar of data changes while the level runs; the level's
+			// stop and every later save carry it.
+			data.setSagaDebt(sagaDebtChild, true)
+		}
 	}
 	for name := range parkChan {
 		parkedNodes = append(parkedNodes, name)

@@ -335,8 +335,8 @@ func (n *Node) execute(ctx context.Context, data *WorkflowData) error {
 			return fmt.Errorf("node %s returned ErrSuspended but is not a declared suspension node", n.name)
 		}
 		if childObligation(err, data.ID, n.name) {
-			// M26 R5: the inline child owes its rollback — the node stays pending, the run records the debt.
-			data.setSagaDebt(sagaDebtChild, true)
+			// M26 R5: the inline child owes its rollback — the node stays pending. The level executor records the debt
+			// after its join: siblings copy data's scalar fields into their sealed views while the level runs.
 			data.SetNodeStatus(n.name, Pending)
 			return fmt.Errorf("node %s: %w", n.name, err)
 		}
