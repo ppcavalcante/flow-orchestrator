@@ -266,6 +266,7 @@ func TestDirectStorage_FreshOnly(t *testing.T) {
 		require.NoError(t, err)
 	}
 	for name, query := range map[string]string{
+		"pin":       `INSERT INTO direct_pin_receipts VALUES (?,1,randomblob(16))`,
 		"journal":   `INSERT INTO workflows(id) VALUES (?)`,
 		"revision":  `INSERT INTO journal_revs VALUES (?,3)`,
 		"node":      `INSERT INTO nodes(workflow_id,node_name,status) VALUES (?,'n','pending')`,

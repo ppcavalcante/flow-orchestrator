@@ -38,7 +38,7 @@ const (
 	directParked
 	directInterrupted
 	directCancelling
-	directRollingBack
+	directStopping // hard halt or rollback: only the journal marker authorizes undo
 	directSettled
 )
 
@@ -70,15 +70,22 @@ func (r driveRef) validate() error {
 }
 
 // directDB deliberately omits transaction control from the writer callbacks.
-type directDB interface {
-	rowQuerier
+type directSQL interface {
+	sqliteWorkflowQueryer
 	sqlExecer
+}
+
+// Each writer is scoped to a single ID. The only two paths that open
+// authorizations check this scope before issuing any DML.
+type directDB struct {
+	directSQL
+	id string
 }
 
 // directImmediate takes the writer on SP as well as MP before reading any
 // authority. No callback runs without the lock. A failed COMMIT is ambiguous.
 // Never return a connection with an outstanding transaction to the pool.
-func (s *SQLiteStore) directImmediate(ctx context.Context, authorize func() error, fn func(directDB) error) (err error) {
+func (s *SQLiteStore) directImmediate(ctx context.Context, id string, authorize func() error, fn func(directDB) error) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c, err := s.db.Conn(ctx)
@@ -115,14 +122,14 @@ func (s *SQLiteStore) directImmediate(ctx context.Context, authorize func() erro
 			}
 		}
 	}()
-	if err = fn(c); err != nil {
+	if err = fn(directDB{directSQL: c, id: id}); err != nil {
 		return err
 	}
 	// Even a callback that ignored a failed write cannot publish its gap.
 	// Both operations must have consumed their authorization before commit.
 	var open bool
-	if err = c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM direct_drives WHERE w_open=1)
- OR EXISTS(SELECT 1 FROM direct_lease_steps)`).Scan(&open); err != nil {
+	if err = c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM direct_drives WHERE workflow_id=?1 AND w_open=1)
+ OR EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=?1)`, id).Scan(&open); err != nil {
 		return classifyTxErr("verify closed direct writers", err)
 	}
 	if open {
@@ -170,7 +177,7 @@ func (w *Workflow) reserveRawStart(ctx context.Context) error {
 	if err := validateWorkflowID(id); err != nil {
 		return err
 	}
-	err := s.directImmediate(ctx, nil, func(q directDB) error {
+	err := s.directImmediate(ctx, id, nil, func(q directDB) error {
 		kind, e := directKind(ctx, q, id)
 		if e != nil {
 			return e
@@ -228,7 +235,8 @@ const directPriorUse = `SELECT
  OR EXISTS(SELECT 1 FROM attempt_events WHERE workflow_id=?1) OR EXISTS(SELECT 1 FROM attempt_resolutions WHERE workflow_id=?1)
  OR EXISTS(SELECT 1 FROM ready_runs WHERE workflow_id=?1) OR EXISTS(SELECT 1 FROM work_queue WHERE workflow_id=?1 OR parent_id=?1)
  OR EXISTS(SELECT 1 FROM dispatch_receipts WHERE workflow_id=?1) OR EXISTS(SELECT 1 FROM admission_receipts WHERE workflow_id=?1)
- OR EXISTS(SELECT 1 FROM schedule_decisions WHERE workflow_id=?1)`
+ OR EXISTS(SELECT 1 FROM schedule_decisions WHERE workflow_id=?1)
+ OR EXISTS(SELECT 1 FROM direct_pin_receipts WHERE workflow_id=?1)`
 
 // Issue the singleton exactly once. Never repair missing identity underneath
 // an existing generation. The caller holds the writer through publication.
@@ -278,7 +286,7 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 		return driveRef{}, err
 	}
 	var ref driveRef
-	err := s.directImmediate(ctx, nil, func(q directDB) error {
+	err := s.directImmediate(ctx, id, nil, func(q directDB) error {
 		kind, e := directKind(ctx, q, id)
 		if e != nil {
 			return e
@@ -382,10 +390,10 @@ func scanDirectStatus(row directScanner, discovery bool) (directStatus, error) {
 	}
 	if !valid || len(sid) != 16 || at.Valid != reason.Valid || reason.Int64 < 0 || reason.Int64 > math.MaxUint16 ||
 		st.State < directPrepared || st.State > directSettled ||
-		(st.Active && st.State != directActive && st.State != directCancelling && st.State != directRollingBack) ||
+		(st.Active && st.State != directActive && st.State != directCancelling && st.State != directStopping) ||
 		((st.State == directParked || st.State == directInterrupted) && st.Epoch == 0) ||
 		(st.State == directActive && !st.Active) ||
-		(at.Valid && (!stop.Valid || (st.State != directCancelling && st.State != directRollingBack && st.State != directSettled))) ||
+		(at.Valid && (!stop.Valid || (st.State != directCancelling && st.State != directStopping && st.State != directSettled))) ||
 		(st.State == directCancelling && !at.Valid) || (st.State == directSettled) != outcome.Valid ||
 		(drained.Valid && (!at.Valid || drained.Int64 != st.Epoch || !outcome.Valid)) {
 		return invalid()
@@ -443,7 +451,7 @@ func (s *SQLiteStore) requestCancel(ctx context.Context, r driveRef, reason uint
 		return directStatus{}, err
 	}
 	var st directStatus
-	err := s.directImmediate(ctx, nil, func(q directDB) error {
+	err := s.directImmediate(ctx, r.WorkflowID, nil, func(q directDB) error {
 		var e error
 		st, e = readDirectStatus(ctx, q, r.WorkflowID)
 		if e != nil {

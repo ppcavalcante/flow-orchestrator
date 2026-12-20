@@ -17,7 +17,7 @@ func TestDirectStorage_Upgrade(t *testing.T) {
 	old := directTestStore(t, path, WithMultiProcess())
 	var drop string
 	require.NoError(t, old.db.QueryRow(`SELECT group_concat('DROP TRIGGER ' || name || ';','') FROM sqlite_schema WHERE type='trigger' AND name GLOB 'trg_direct_*'`).Scan(&drop))
-	_, err := old.db.Exec(drop + `DROP TABLE direct_lease_steps; DROP TABLE direct_drives; DROP TABLE store_identity; DROP TABLE drive_namespace;`) //nolint:gosec // test-only schema
+	_, err := old.db.Exec(drop + `DROP TABLE direct_pin_receipts; DROP TABLE direct_lease_steps; DROP TABLE direct_drives; DROP TABLE store_identity; DROP TABLE drive_namespace;`) //nolint:gosec // test-only schema
 	require.NoError(t, err)
 	const legacyID = "wf-drive-old"
 	// Use the previous writer's SQL, without the new membership preflight.
@@ -102,7 +102,7 @@ func TestDirectStorage_IntentOrder(t *testing.T) {
 	require.NoError(t, err)
 	st, err := s.requestCancel(ctx, a.ref, 65535)
 	require.NoError(t, err)
-	require.Equal(t, directRollingBack, st.State)
+	require.Equal(t, directStopping, st.State)
 	require.EqualValues(t, 1, st.StopTrigger)
 	require.EqualValues(t, 65535, st.Reason)
 	require.False(t, st.Drained)
@@ -212,11 +212,11 @@ func TestDirectStorage_LeaseChecks(t *testing.T) {
 	for _, op := range []directLeaseOp{directRenew, directRelease} {
 		stale := a
 		stale.owner = "other"
-		require.ErrorIs(t, s.directImmediate(ctx, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, stale, op) }), ErrFencedOut)
+		require.ErrorIs(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, stale, op) }), ErrFencedOut)
 	}
 	_, err := s.db.Exec(`CREATE TRIGGER skip_lease BEFORE UPDATE ON leases BEGIN SELECT RAISE(IGNORE); END`)
 	require.NoError(t, err)
-	require.ErrorIs(t, s.directImmediate(ctx, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }), ErrCorruptData)
+	require.ErrorIs(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }), ErrCorruptData)
 	st, err := s.driveStatus(ctx, a.ref)
 	require.NoError(t, err)
 	require.True(t, st.LastRenewal.IsZero())
@@ -233,11 +233,11 @@ func TestDirectStorage_Takeover(t *testing.T) {
 	clock := NewFakeClock(time.Unix(100, 0))
 	s := directTestStore(t, filepath.Join(t.TempDir(), "takeover.db"), WithMultiProcess(), withSQLiteClock(clock), WithLeaseTTL(time.Second))
 	a := directTestPin(t, s, preparedID)
-	require.NoError(t, s.directImmediate(ctx, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }))
+	require.NoError(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }))
 	b := a
 	b.epoch, b.owner, b.token = 2, "B", 2
 	takeover := func() error {
-		return s.directImmediate(ctx, nil, func(q directDB) error {
+		return s.directImmediate(ctx, preparedID, nil, func(q directDB) error {
 			if e := execOneRow(ctx, q, "take over", `UPDATE direct_drives SET epoch=2,active_epoch=2,
  active_owner='B',active_token=2,predecessor_unknown=1,last_renewal=NULL,renewal_epoch=NULL,renewal_token=NULL
  WHERE workflow_id=? AND active_epoch=1`, preparedID); e != nil {
@@ -259,7 +259,7 @@ func TestDirectStorage_Takeover(t *testing.T) {
 	require.EqualValues(t, 2, st.Epoch)
 	require.True(t, st.PredecessorUnknown)
 	require.True(t, st.LastRenewal.IsZero())
-	require.ErrorIs(t, s.directImmediate(ctx, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRelease) }), ErrFencedOut)
+	require.ErrorIs(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRelease) }), ErrFencedOut)
 	w := directWrite{op: directFull, data: NewWorkflowData(preparedID)}
 	require.ErrorIs(t, s.writeDirect(ctx, a, w), ErrFencedOut)
 	require.NoError(t, s.writeDirect(ctx, b, w))

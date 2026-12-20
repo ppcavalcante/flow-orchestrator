@@ -23,7 +23,7 @@ func TestDirectStorage_NoLeakedAuthorization(t *testing.T) {
 	d.SetNodeStatus("step", Pending)
 	for _, op := range []string{"journal", "lease"} {
 		var inner error
-		err = s.directImmediate(ctx, nil, func(q directDB) error {
+		err = s.directImmediate(ctx, preparedID, nil, func(q directDB) error {
 			if op == "journal" {
 				inner = s.writeDirectTx(ctx, q, a, directWrite{op: directFull, data: d})
 			} else {
@@ -160,7 +160,7 @@ func TestDirectStorage_GuardsInsideOpen(t *testing.T) {
 		`UPDATE nodes SET workflow_id=? WHERE workflow_id='other-src'`, // a rekey INTO the open journal
 	} {
 		var refusal error
-		err := s.directImmediate(ctx, nil, func(q directDB) error {
+		err := s.directImmediate(ctx, preparedID, nil, func(q directDB) error {
 			if e := s.openDirectWriter(ctx, q, a, directFull, directRevision{1, 1}); e != nil {
 				return e
 			}
@@ -181,7 +181,7 @@ func TestDirectStorage_OpenNeedsBothGrants(t *testing.T) {
 	// A split pin and lease must be rejected by the opening UPDATE itself.
 	for _, set := range []string{"active_owner='B'", "active_token=2"} {
 		var refusal error
-		err = s.directImmediate(ctx, nil, func(q directDB) error {
+		err = s.directImmediate(ctx, preparedID, nil, func(q directDB) error {
 			if _, e := q.ExecContext(ctx, "UPDATE direct_drives SET "+set); e != nil {
 				return e
 			} //nolint:gosec // test constants

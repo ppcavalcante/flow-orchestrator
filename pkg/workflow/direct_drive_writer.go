@@ -36,6 +36,9 @@ const (
 // which are installing a *new* token. Journal operations additionally
 // require that this token already owns the lease.
 func checkDirectPin(ctx context.Context, q directDB, a directAuthority, mp bool) error {
+	if q.id != a.ref.WorkflowID {
+		return errDirectCorrupt
+	}
 	if err := a.ref.validate(); err != nil {
 		return err
 	}
@@ -110,7 +113,7 @@ func (s *SQLiteStore) writeDirect(ctx context.Context, a directAuthority, w dire
 	if a.guard != nil && a.guard.s != s {
 		return ErrFencedOut
 	}
-	return s.directImmediate(ctx, a.guard.check, func(q directDB) error {
+	return s.directImmediate(ctx, a.ref.WorkflowID, a.guard.check, func(q directDB) error {
 		return s.writeDirectTx(ctx, q, a, w)
 	})
 }
@@ -206,6 +209,9 @@ func (s *SQLiteStore) writeDirectTx(ctx context.Context, q directDB, a directAut
 // a stale pin nor a matching lease on its own can open a journal gap.
 func (s *SQLiteStore) openDirectWriter(ctx context.Context, q directDB, a directAuthority, op directOperation, pre directRevision) error {
 	id := a.ref.WorkflowID
+	if q.id != id {
+		return errDirectCorrupt
+	}
 	res, err := q.ExecContext(ctx, `UPDATE direct_drives SET w_open=1,w_rev=w_rev+1,w_op=?1,w_journal_rev=?2
    WHERE workflow_id=?3 AND store_id=?4 AND generation=?5 AND active_epoch=?6 AND w_rev=?7 AND w_open=0
     AND state<>7 AND def_digest=?8 AND mode=?9

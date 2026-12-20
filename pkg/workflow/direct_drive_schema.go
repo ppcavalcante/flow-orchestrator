@@ -136,6 +136,12 @@ CREATE TRIGGER IF NOT EXISTS trg_direct_writer BEFORE UPDATE OF w_open,w_rev,w_o
 // alone would also authorize an old public Renew using the same token.
 // Its expected target is consumed by exactly one lease transition.
 const directLeaseSchema = `
+-- Retain only the last grant nonce. It disambiguates a lost COMMIT
+-- response from another claimant publishing the same predicted counters.
+CREATE TABLE IF NOT EXISTS direct_pin_receipts(
+ workflow_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>0),
+ nonce BLOB NOT NULL CHECK(length(nonce)=16)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS direct_lease_steps(
  workflow_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
  owner TEXT NOT NULL, token INTEGER NOT NULL CHECK(token>0),
@@ -183,7 +189,7 @@ func installDirectSchema(ctx context.Context, db *sql.DB) error {
 // lock as freshness, the feature bit and membership. Old connections see
 // SQLite's schema change before they can write. Check the actual definition,
 // since IF NOT EXISTS accepts a same-name trigger with a different body.
-func installDirectGuards(ctx context.Context, q directDB) error {
+func installDirectGuards(ctx context.Context, q directSQL) error {
 	for _, ddl := range directGuards() {
 		if _, err := q.ExecContext(ctx, ddl); err != nil {
 			return classifyTxErr("install direct guard", err)

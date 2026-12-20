@@ -27,7 +27,7 @@ type faultPlan struct {
 	beforeQuery func() error // one shot, after matching and outside the plan mutex
 	mu          sync.Mutex
 	sqlSubstr   string // match statements containing this (case-insensitive); "" = match any
-	kind        string // "exec" | "query" | "commit"
+	kind        string // "exec" | "afterExec" | "query" | "commit"
 	skip        int    // let this many matching calls succeed first
 	err         error  // the error to inject once armed
 	fired       bool   // set true once injected (one-shot)
@@ -151,6 +151,12 @@ func (c *faultConn) ExecContext(ctx context.Context, query string, args []driver
 	}
 	if ec, ok := c.real.(driver.ExecerContext); ok {
 		r, err := ec.ExecContext(ctx, query, args)
+		// Lose only the acknowledgement of a successful explicit COMMIT.
+		if err == nil && query == "COMMIT" {
+			if p := currentPlan(); p != nil && p.shouldFire("afterExec", query) {
+				return nil, p.err
+			}
+		}
 		if err == nil && strings.Contains(query, "INSERT INTO attempt_events ") && len(args) > 4 && args[4].Value == int64(AttemptStarted) {
 			c.reserved = true
 		}

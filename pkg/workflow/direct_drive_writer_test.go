@@ -20,7 +20,7 @@ func directTestPin(t *testing.T, s *SQLiteStore, id string) directAuthority {
 		a.owner = "A"
 		a.token = 1
 	}
-	err = s.directImmediate(ctx, nil, func(q directDB) error {
+	err = s.directImmediate(ctx, id, nil, func(q directDB) error {
 		if e := execOneRow(ctx, q, "pin", `UPDATE direct_drives SET epoch=1,active_epoch=1,mode=?,state=2,
     active_owner=NULLIF(?,''),active_token=NULLIF(?,0),def_digest=? WHERE workflow_id=?`,
 			1+boolToInt(s.dur.mp), a.owner, a.token, []byte(a.digest), id); e != nil {
@@ -153,11 +153,11 @@ func TestDirectStorage_RejectOldWriters(t *testing.T) {
 		_, err = old.db.Exec(stmt, preparedID)
 		require.ErrorContains(t, err, sqlDirectBound, stmt)
 	}
-	require.NoError(t, s.directImmediate(ctx, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }))
+	require.NoError(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error { return s.directLeaseTx(ctx, q, a, directRenew) }))
 	st, err := s.driveStatus(ctx, a.ref)
 	require.NoError(t, err)
 	require.False(t, st.LastRenewal.IsZero())
-	require.NoError(t, s.directImmediate(ctx, nil, func(q directDB) error {
+	require.NoError(t, s.directImmediate(ctx, preparedID, nil, func(q directDB) error {
 		if e := s.directLeaseTx(ctx, q, a, directRelease); e != nil {
 			return e
 		}
