@@ -86,6 +86,8 @@ CAPSTONES=(
   # M16 multi-process fencing (was only in specs/run_mp_fencing.sh) and M26 R5a's lease heartbeat arm.
   "MPFencing.cfg                        MPFencing           2809"
   "MPFencingHeartbeat.cfg               MPFencingHeartbeat  4609"
+  # M26 R5b-F the prepared direct drive (DriveRef): intent, pin, admission, drain, takeover.
+  "DirectDrive.cfg                      DirectDrive         202314"
 )
 
 # --- seeded-break negative controls (cfg -> model -> property that MUST be violated) ---
@@ -93,6 +95,17 @@ CAPSTONES=(
 # property violated. Any other outcome — no error, a parse error, a different property — fails,
 # so a guard that stops mattering (or a model that stops parsing) cannot pass silently.
 NEGATIVES=(
+  # M26 R5b-F: one guard off each; W* are negated reachability witnesses.
+  "DirectDriveBreakAdmit.cfg              DirectDrive NoResumeAfterCancel"
+  "DirectDriveBreakSettle.cfg             DirectDrive NoSuccessOverIntent"
+  "DirectDriveBreakStale.cfg              DirectDrive NoStaleOwnerWrite"
+  "DirectDriveBreakIntentLost.cfg         DirectDrive IntentDurable"
+  "DirectDriveBreakEarlyDrain.cfg         DirectDrive DrainHonest"
+  "DirectDriveWLateSuccessUndone.cfg      DirectDrive NotLateSuccessUndone"
+  "DirectDriveWTerminalFirst.cfg          DirectDrive NotTerminalFirst"
+  "DirectDriveWIntentAfterAllResults.cfg  DirectDrive NotIntentAfterAllResults"
+  "DirectDriveWRecoveryDrain.cfg          DirectDrive NotRecoveryDrain"
+  "DirectDriveWSuccessorDrainUnknown.cfg  DirectDrive NotSuccessorDrainUnknown"
   "M26KeyedAdmissionBreakSplit.cfg     MCM26KeyedAdmission AtMostOneActivePerKey"
   "M26KeyedAdmissionBreakLapse.cfg     MCM26KeyedAdmission AtMostOneActivePerKey"
   "M26KeyedAdmissionBreakReplay.cfg    MCM26KeyedAdmission ReceiptsStable"

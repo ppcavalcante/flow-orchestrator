@@ -755,3 +755,30 @@ write; `NoStaleRenewal` does. Negative controls (each must violate exactly the n
 | `MPFencingHeartbeatCutoff` | witness: a live lease's owner cuts off locally | `NoLiveCutoff` |
 
 Both `MPFencing` configurations and every row above run in `scripts/formal/run_tlc.sh`.
+
+## `DirectDrive.tla` — M26 R5b prepared direct drive (DriveRef)
+
+The direct-drive cancellation protocol, in a separate module so `WorkQueue`'s configurations, its cancel-reclaim
+oracle and its `NoResumeAfterCancel` stay unchanged. The store holds the persisted intent, the execution epoch and the
+active pin, the recorded results (`done`), the rollback marker, undo, the outcome, the scoped drain and the sticky
+`predUnknown`. A process holds only the epoch it believes is active. An admitted forward call is tracked
+independently of the process that admitted it: it can return late, after its process crashed, lost the pin or saw
+intent, and the external `effect` oracle records its return. A takeover is a pin while another epoch is still
+active. Time is abstract.
+
+| Config | Distinct states | Checks |
+|---|---|---|
+| `DirectDrive` | 202,314 | `NoResumeAfterCancel` (no forward admission after committed intent), `NoStaleOwnerWrite`, `NoSuccessOverIntent` (the forward terminal CAS loses to intent), `IntentDurable`, `DrainHonest` (a drain names an incarnation with no outstanding admitted call), `CancelledUndoesKnownEffects`, `OnePin` (at most one process holds the active pin; the active pin is the latest epoch) |
+
+| Config | Fault or witness | Violates |
+|---|---|---|
+| `DirectDriveBreakAdmit` | admission ignores intent | `NoResumeAfterCancel` |
+| `DirectDriveBreakSettle` | the forward terminal CAS ignores intent | `NoSuccessOverIntent` |
+| `DirectDriveBreakStale` | owner writes skip the epoch check | `NoStaleOwnerWrite` |
+| `DirectDriveBreakIntentLost` | recovery drops the persisted intent | `IntentDurable` |
+| `DirectDriveBreakEarlyDrain` | marker and drain acknowledged without the join | `DrainHonest` |
+| `DirectDriveWLateSuccessUndone` | witness: a call admitted before intent returns after it and is undone | `NotLateSuccessUndone` |
+| `DirectDriveWTerminalFirst` | witness: completion first, a later request changes nothing | `NotTerminalFirst` |
+| `DirectDriveWIntentAfterAllResults` | witness: intent after every result was recorded; all undone | `NotIntentAfterAllResults` |
+| `DirectDriveWRecoveryDrain` | witness: the incarnation that saw intent is lost; a later one drains | `NotRecoveryDrain` |
+| `DirectDriveWSuccessorDrainUnknown` | witness: a successor drains with the predecessor unknown | `NotSuccessorDrainUnknown` |
