@@ -34,7 +34,6 @@ func qdWorkflow(t *testing.T, s *SQLiteStore, p DurableRetryPolicy, fn func(cont
 
 func newQD(t *testing.T) *aqFix {
 	t.Helper()
-	openRetryDispatch(t)
 	return newAQ(t)
 }
 
@@ -206,7 +205,6 @@ func TestQueuedDurable_AnInvocationAfterACancellationIsAbandoned(t *testing.T) {
 }
 
 func TestQueuedDurable_ThroughDispatchParksThenRunsWhenDue(t *testing.T) {
-	openRetryDispatch(t)
 	clk := NewFakeClock(time.Unix(1000, 0))
 	h := openSharedLeaseStores(t, 2, clk)
 	reg := NewRegistry()

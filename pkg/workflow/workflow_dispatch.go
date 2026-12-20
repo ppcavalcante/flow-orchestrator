@@ -170,13 +170,12 @@ func RunNextForHost(ctx context.Context, store *SQLiteStore, reg *Registry, owne
 	return runNext(ctx, store, reg, ownerID, host, "", defaultMaxAttempts)
 }
 
-// RunSpecificForHost claims + drives the SPECIFICALLY REQUESTED run `workflowID` bound to `host`, and nothing
-// else (M25 §14.B2, B2-SEC-1): it drives the requested row through the SAME atomic host-bound, capped, fenced
-// dispatch lifecycle, and returns ran=false (ErrNoWork's outcome) with NO fallback to other work when the
-// requested run is absent, terminal, not bound to `host`, claimed-live elsewhere, over a shared cap, or of a
-// type this worker has not registered. `host` and `workflowID` must be non-empty.
-// A run refused ONLY by a cap instead returns a typed *CapacityError (errors.Is ErrAtCapacity)
-// naming the cap scope, limit and the runs holding the slots — backpressure, the run stays pending.
+// RunSpecificForHost claims and drives only the requested run bound to host. It never falls back to another run.
+// An empty registry returns false, nil. With a matching host and registered type, a queued durable run parked
+// until a future wake returns false and a *RunRefusedError matching ErrRunNotDue. Retry once it is due.
+// Other refusal reasons include an absent or terminal run, a host mismatch, a live claim and an unregistered
+// type. A run refused only by a shared cap returns a *CapacityError matching ErrAtCapacity.
+// Both host and workflowID must be non-empty.
 func RunSpecificForHost(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, workflowID string) (ran bool, err error) {
 	if store == nil {
 		return false, fmt.Errorf("%w: RunSpecificForHost requires a non-nil store", ErrValidation)
@@ -193,20 +192,12 @@ func RunSpecificForHost(ctx context.Context, store *SQLiteStore, reg *Registry, 
 	return runNext(ctx, store, reg, ownerID, host, workflowID, defaultMaxAttempts)
 }
 
-// RunSpecific claims + drives the SPECIFICALLY REQUESTED GENERIC (unbound) run `workflowID`, and nothing else —
-// the generic counterpart of RunSpecificForHost, completing the drive matrix (generic/host × oldest/specific).
-// It drives ONLY an unbound row (owner_host IS NULL) with that id through the SAME atomic, capped, fenced
-// dispatch lifecycle, and returns ran=false (ErrNoWork's outcome) with NO fallback to other work when the
-// requested run is absent, terminal, HOST-BOUND (use RunSpecificForHost for those), claimed-live elsewhere,
-// over a shared cap, or of a type this worker has not registered. `workflowID` must be non-empty.
-// A run refused ONLY by a cap instead returns a typed *CapacityError (errors.Is ErrAtCapacity)
-// naming the cap scope, limit and the runs holding the slots — backpressure, the run stays pending.
-//
-// This lets an authorization-aware worker drive exactly the pending generic rows it admitted (e.g. after
-// comparing a frozen per-run policy in the row's input against the graph it can build) and leave the rest
-// pending+untouched for another worker — WITHOUT the RunNext-claims-oldest-then-MarkForRetry churn that would
-// bump `attempts` on correctly-held work and busy-loop. Every fired schedule is a generic row, so this is also
-// the intended way to selectively drive scheduled runs.
+// RunSpecific claims and drives only the requested generic (unbound) run. It never falls back to another run.
+// An empty registry returns false, nil. With a matching host and registered type, a queued durable run parked
+// until a future wake returns false and a *RunRefusedError matching ErrRunNotDue. Retry once it is due.
+// Other refusal reasons include an absent or terminal run, a host mismatch, a live claim and an unregistered
+// type. A run refused only by a shared cap returns a *CapacityError matching ErrAtCapacity.
+// workflowID must be non-empty. Use RunSpecificForHost for host-bound runs.
 func RunSpecific(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, workflowID string) (ran bool, err error) {
 	if store == nil {
 		return false, fmt.Errorf("%w: RunSpecific requires a non-nil store", ErrValidation)
@@ -340,12 +331,11 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// their enqueue) stays closed: refused before any bind, seed or drive, and left claimed (no terminal write, no
 	// parent wake) for a worker that can run it, with its journal intact.
 	if dag.mode == DurableReadyNodes {
-		// M26 R4a: a graph with durable retries is not run from the queue yet. Refused like an unmarked ready child —
-		// before any bind, seed or drive, and left claimed with nothing executed (no terminal write, no parent wake),
-		// for a worker that can run it.
+		// M26 R4d-3: a top-level graph with durable retries is bound to its attempt ledger at this first dispatch and
+		// driven by the queued durable coordinator. A child with durable retries stays refused like an unmarked ready
+		// child: before any bind, seed or drive, left claimed with nothing executed (no terminal write, no parent wake).
 		if rerr := refuseDurableRetry(dag); rerr != nil {
-			if queuedRetryDispatch && item.ParentID == "" {
-				// M26 R4d-3: a top-level queued durable run, bound to its attempt ledger at this first dispatch.
+			if item.ParentID == "" {
 				return dispatchFirstDurable(ctx, store, reg, res, item, claim, maxAttempts, dag)
 			}
 			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
@@ -910,9 +900,9 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 		// M26 R3d-2d: a pinned child whose registry builds another version runs nothing (whatever its mode).
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts, &ChildVersionMismatchError{ChildID: item.WorkflowID,
 			Type: item.Type, Expected: item.childVersion, Actual: dag.DefinitionVersion()})
-	case retryRow && (refuseDurableRetry(dag) == nil || item.ParentID != "" || !queuedRetryDispatch):
-		// M26 R4d-3: a queued durable run whose factory no longer builds durable nodes (or that this worker may not
-		// drive) runs nothing: the ready table decides, never the ordinary path.
+	case retryRow && (refuseDurableRetry(dag) == nil || item.ParentID != ""):
+		// M26 R4d-3: a queued durable run whose factory no longer builds durable nodes (or a child, which cannot be
+		// one) runs nothing: the ready table decides, never the ordinary path.
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
 			fmt.Errorf("%w: queued durable run %q: %w", ErrValidation, item.WorkflowID, errDurableRetryUnavailable))
 	case !retryRow && refuseDurableRetry(dag) != nil:

@@ -210,20 +210,18 @@ func TestAttemptQueue_OldClaimRollsBackWhole(t *testing.T) {
 	assert.Equal(t, before, snapshotQueue(t, f.b, "rq"))
 }
 
-func TestAttemptQueue_RetryRowsAreNotConsumedYet(t *testing.T) {
+func TestAttemptQueue_RetryRowsAreConsumedOnlyByTheQueue(t *testing.T) {
 	f := newAQ(t)
 	f.bind(nil)
-	f.clk.Advance(time.Hour)                                 // the lease lapsed: an ordinary claimed row would be reclaimable
-	_, err := f.b.claimNext("B", "", "", nil, readyCapQueue) // a worker able to drive queued ready runs
-	require.ErrorIs(t, err, ErrNoWork)
+	f.clk.Advance(time.Hour) // the lease lapsed: an ordinary claimed row would be reclaimable
+	_, err := f.b.ClaimNext("B")
+	require.ErrorIs(t, err, ErrNoWork, "a generic claim never consumes a queued durable run")
 	_, err = f.b.ClaimSpecific("B", "rq")
 	var re *RunRefusedError
 	require.ErrorAs(t, err, &re)
 	assert.ErrorIs(t, re.Reason, ErrReadyRunManaged)
 
-	// The claim writer itself bumps retry_rev (the gate is the only thing in the way).
-	queuedRetryDispatch = true
-	t.Cleanup(func() { queuedRetryDispatch = false })
+	// A worker able to drive queued ready runs reclaims it; the claim writer bumps retry_rev.
 	rev := f.count(`SELECT retry_rev FROM work_queue WHERE workflow_id = 'rq'`)
 	_, err = f.b.claimNext("B", "", "", nil, readyCapQueue)
 	require.NoError(t, err)

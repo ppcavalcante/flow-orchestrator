@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,15 +72,20 @@ func TestReviewR4a_QueuedChildBeforeEnqueue(t *testing.T) {
 }
 
 func TestReviewR4a_QueuedBeforeBinding(t *testing.T) {
+	// M26 R4d-3: a top-level queued durable graph is bound to the queue and its attempt ledger at its first dispatch
+	// (before R4d-3 it was refused before any bind).
 	q := newRDFix(t)
 	q.reg = NewRegistry()
 	require.NoError(t, q.reg.Register("job", func() (*DAG, error) { return durableBuilder(goodRetryPolicy()).Build() }))
 	_, err := q.a.Enqueue("rw", "job", nil)
 	require.NoError(t, err)
 	res, err := q.run(q.a, "owner")
-	var n int
-	require.NoError(t, q.a.db.QueryRow("SELECT COUNT(*) FROM ready_runs WHERE workflow_id='rw'").Scan(&n))
-	require.Zero(t, n, "unsupported graph bound and settled as %+v, %v", res, err)
+	require.NoError(t, err)
+	assert.Equal(t, DispositionDone, res.Disposition)
+	var retry, queued, active int
+	require.NoError(t, q.a.db.QueryRow(`SELECT r.retry, a.queued, a.active FROM ready_runs r
+		JOIN attempt_runs a ON a.workflow_id = r.workflow_id WHERE r.workflow_id = 'rw'`).Scan(&retry, &queued, &active))
+	assert.Equal(t, []int{1, 1, 0}, []int{retry, queued, active}, "bound as a queued durable run, retired when done")
 }
 
 func TestReviewR4a_DirectQueueCollision(t *testing.T) {

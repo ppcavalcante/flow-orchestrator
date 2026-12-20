@@ -390,7 +390,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	defer s.mu.Unlock()
 
 	// Commit repairs separately so even an empty claim poll keeps its repairs.
-	if queuedRetryDispatch && readyCap >= readyCapQueue {
+	if readyCap >= readyCapQueue {
 		if err := s.repairTimedParksLocked(ctx); err != nil {
 			return WorkItem{}, err
 		}
@@ -443,7 +443,7 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 	reclaimNow := s.nowNanos()
 	var maturedClause string
 	var maturedArgs []any
-	if queuedRetryDispatch && readyCap >= readyCapQueue {
+	if readyCap >= readyCapQueue {
 		var err error
 		maturedClause, maturedArgs, err = s.maturedParksLocked(ctx, tx)
 		if err != nil {
@@ -464,15 +464,14 @@ func (s *SQLiteStore) claimNext(ownerID, host, wantID string, typeFilter []strin
 		                                     AND (l.owner_id <> '' OR NOT EXISTS
 		                                         (SELECT 1 FROM ready_runs r WHERE r.workflow_id = l.workflow_id AND r.retry = 1))))
 		                   OR (` + timedParkClosed + ` AND (` + timedParkWake + maturedClause + `)))
-		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)
-		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.retry != 0 AND ? = 0)` +
+		              AND NOT EXISTS (SELECT 1 FROM ready_runs r WHERE r.workflow_id = work_queue.workflow_id AND r.capability > ?)` +
 			hostClause + wantClause + typeClause + excludeClause + `
 		            ORDER BY enqueued_at LIMIT 1`
 		// Bind order follows the SQL text: reclaim-expiry (`?` in the EXISTS) FIRST, then two wake instants and the
-		// matured runs (R4d-2b), capability and retry gate, then the host, specific-run, type and exclusion filters.
+		// matured runs (R4d-2b), the capability (a retry row needs the queue's), then the host, specific-run, type and exclusion filters.
 		scanArgs := []any{reclaimNow, reclaimNow, reclaimNow}
 		scanArgs = append(scanArgs, maturedArgs...)
-		scanArgs = append(scanArgs, readyCap, boolToInt(queuedRetryDispatch))
+		scanArgs = append(scanArgs, readyCap)
 		for _, args := range [][]any{hostArgs, wantArgs, typeArgs, excludeArgs} {
 			scanArgs = append(scanArgs, args...)
 		}

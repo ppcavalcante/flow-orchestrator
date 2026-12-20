@@ -1,7 +1,7 @@
 // M26 R4d-1a — storage for queued durable runs: the queued binding with its seed and its node manifest, the queue
 // retry extension (wake columns and their writer guard), the consumer gate, and the obligations a settlement reads.
-// Nothing here dispatches a queued durable run: the dispatcher still refuses them (R4d-3), and the claim scan skips
-// every retry row (queuedRetryDispatch).
+// The dispatcher drives queued durable runs through the queued coordinator (R4d-3, durable_queue_drive.go); only a
+// queue-capable claim consumes a retry row.
 package workflow
 
 import (
@@ -22,10 +22,6 @@ const featureAttemptQueue = "attempt_queue.v1"
 
 // sqlRetryRunMsg is the RAISE text of the queue retry extension's triggers.
 const sqlRetryRunMsg = "flow-orchestrator: queued durable run (attempt_queue.v1)"
-
-// queuedRetryDispatch reports whether this binary's claim scan may consume a queued durable run. It stays false until
-// the queued coordinator lands (R4d-3); a retry row is never claimed by code that cannot drive it.
-var queuedRetryDispatch = false
 
 // attemptQueueMigrations run after readyRunSchema and attemptLedgerDDL created their tables (fresh databases) and on
 // every open of an upgraded one (idempotent ADD COLUMN).

@@ -11,7 +11,7 @@ import (
 )
 
 // M26 R4d-2a: a queued durable run's timed park (P1, P3, P4) and its due reclaim (P2). Parks are settled through the
-// store with ledgers forged in place; the dispatch gate is opened only around the claims under test.
+// store with ledgers forged in place.
 
 type parkRow struct {
 	attempts                             int
@@ -69,14 +69,6 @@ func (f *aqFix) retryPark(next int64) parkRow {
 	return f.park()
 }
 
-// openRetryDispatch opens the queued durable dispatch gate for the test.
-func openRetryDispatch(t *testing.T) {
-	t.Helper()
-	prev := queuedRetryDispatch
-	queuedRetryDispatch = true
-	t.Cleanup(func() { queuedRetryDispatch = prev })
-}
-
 func (f *aqFix) claim() (WorkItem, error) {
 	return f.b.claimNext("B", "", "", nil, readyCapQueue)
 }
@@ -101,8 +93,7 @@ func TestAttemptPark_ClaimableOnlyWhenDue(t *testing.T) {
 	next := f.now() + int64(time.Hour)
 	before := f.retryPark(next)
 	_, err := f.claim()
-	require.ErrorIs(t, err, ErrNoWork, "the gate is still closed")
-	openRetryDispatch(t)
+	require.ErrorIs(t, err, ErrNoWork, "not due")
 	f.clk.Advance(10 * time.Minute) // far past the old lease's TTL: a retry park never lapses
 	_, err = f.claim()
 	require.ErrorIs(t, err, ErrNoWork)
@@ -131,7 +122,6 @@ func (s *SQLiteStore) mustStuck(t *testing.T) []StuckItem {
 func TestAttemptPark_ACancellationWakesAtOnce(t *testing.T) {
 	f := newAQ(t)
 	f.retryPark(f.now() + int64(time.Hour))
-	openRetryDispatch(t)
 	requested, err := f.b.CancelRunning("rq")
 	require.NoError(t, err)
 	require.True(t, requested)
@@ -167,7 +157,6 @@ func TestAttemptPark_AnExternalWaitPolls(t *testing.T) {
 			assert.Equal(t, sql.NullInt64{Int64: parkMixed, Valid: true}, r.reason)
 			assert.Equal(t, sql.NullInt64{Int64: now + ttl(f), Valid: true}, r.pollAt)
 			assert.Equal(t, sql.NullInt64{Int64: now, Valid: true}, r.pollBase)
-			openRetryDispatch(t)
 			_, err := f.claim()
 			require.ErrorIs(t, err, ErrNoWork)
 			f.clk.Advance(time.Duration(ttl(f)))
@@ -185,7 +174,6 @@ func TestAttemptPark_AResolutionParkWakesOnItsRequest(t *testing.T) {
 	r := f.park()
 	assert.Equal(t, sql.NullInt64{Int64: parkResolution, Valid: true}, r.reason)
 	assert.False(t, r.wakeAt.Valid || r.pollAt.Valid)
-	openRetryDispatch(t)
 	f.clk.Advance(24 * time.Hour)
 	_, err := f.claim()
 	require.ErrorIs(t, err, ErrNoWork, "a blocking-only park waits for its request")
@@ -202,7 +190,6 @@ func TestAttemptPark_ALatePendingRequestIsAWake(t *testing.T) {
 	_, err := f.b.RequestAttemptResolution(context.Background(), "rq", "a", 3, ResolveFailed, "k1")
 	require.NoError(t, err)
 	f.parkWith(&parkWake{journalRev: f.journalRev()})
-	openRetryDispatch(t)
 	_, err = f.claim()
 	require.NoError(t, err, "a park with a pending request is wakeable at once")
 }
@@ -229,7 +216,6 @@ func TestAttemptPark_AnInconsistentTimedParkIsNeverReclaimed(t *testing.T) {
 			f := newAQ(t)
 			f.retryPark(f.now() + int64(time.Minute))
 			forge(f)
-			openRetryDispatch(t)
 			f.clk.Advance(time.Hour)
 			_, err := f.claim()
 			require.ErrorIs(t, err, ErrNoWork)
@@ -267,7 +253,6 @@ func TestAttemptPark_ADueReclaimTakesASlotUnderTheCaps(t *testing.T) {
 	require.NoError(t, err)
 	_, err = b.ClaimSpecific("B", "other")
 	require.NoError(t, err, "the timed park released its running slot")
-	openRetryDispatch(t)
 	f.clk.Advance(time.Hour)
 	it, err := f.claim()
 	require.NoError(t, err)
@@ -280,7 +265,6 @@ func TestAttemptPark_ASpecificClaimOfACorruptParkIsCorrupt(t *testing.T) {
 	f := newAQ(t)
 	f.retryPark(f.now() + int64(time.Minute))
 	require.NoError(t, rawExec(f.b, `UPDATE work_queue SET attempts = 2, retry_rev = retry_rev + 1, ready_rev = ready_rev + 1 WHERE workflow_id = 'rq'`))
-	openRetryDispatch(t)
 	f.clk.Advance(time.Hour)
 	_, err := f.b.claimNext("B", "", "rq", nil, readyCapQueue)
 	require.ErrorIs(t, err, ErrCorruptData, "a broken park is not reported as sleeping or absent")

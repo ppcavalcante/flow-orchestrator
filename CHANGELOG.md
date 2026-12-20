@@ -12,7 +12,7 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
 
 **Changed:**
 - **A finished durable run is retired** (M26 R4b-3b). When a run with a durable node finishes (success, a halt, or a
-  finished rollback), its final write retires it. Its drives then return `ErrAttemptRunBound` instead of `nil`,
+  finished rollback), its final write retires it. Direct drives then return `ErrAttemptRunBound` instead of `nil`,
   because a finished durable run may have failed. Start new work under a fresh ID; the journal, `AttemptSummary`,
   `AttemptEvents` and resolution replay stay readable. `DeliverSignal` refuses a retired run. `DeliverAndResume` of
   a durable graph binds first and writes the mailbox only for that exact binding.
@@ -34,13 +34,22 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Durable node retries run from the queue** (M26 R4d). Top-level `DurableReadyNodes` runs with
+  `WithDurableRetry` require a `*SQLiteStore` opened with `WithMultiProcess()`. A parked run releases its
+  slot and lease until a retry, timer or external poll is due, a cancellation is recorded or a resolution
+  request is pending. Reclaim respects host binding, type registration and caps. `RunSpecific` and
+  `RunSpecificForHost` report `ErrRunNotDue` for matching parked runs awaiting a wake. Node budgets survive
+  reclaims. A new handle starts its own monotonic deadline, so a clock regression can extend a wait.
+  **Upgrade all workers before enqueueing durable graphs.** Older engines that check features and lack
+  `attempt_queue.v1` refuse to reopen the store once the first queued durable binding records it.
+  See `docs/guides/durable-retries.md`.
 - **Durable node retries run on direct drives** (M26 R4b). A `DurableReadyNodes` graph with `WithDurableRetry` nodes
   now runs on a single-process `*SQLiteStore` through `Execute`, `ExecuteResumable`, `Tick` and `DeliverAndResume`.
   Each attempt is recorded before its action runs, and its outcome commits with the node's transition. Siblings
   can proceed during backoff. The run parks when only waits remain. A lost attempt consumes its number. On forward
   recovery the node retries with remaining budget or waits for resolution on the last attempt
   (`*IndeterminateError`, `ErrAttemptIndeterminate`). Keep external effect keys stable across attempts.
-  Queue drives, queued sub-workflows and multi-process stores still refuse to run such a graph. See
+  Queued children and direct multi-process drives still refuse such graphs. See
   `docs/guides/durable-retries.md`, which includes the host loop.
 - **Time repair with `Workflow.RepairDeferred` and a durable `Tick`** (M26 R4b-3c). If the wall clock reads
   before the retry decision, reconciliation can rebase a future retry once per attempt (a `Rebased` event).
@@ -58,12 +67,12 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `PolicyVersion`), and `WithCompensationRetries` sets a compensation's retry count. Both are `DurableReadyNodes` only,
   validated at `Build`, and part of the definition identity (a graph without them keeps its digest). A durable node
   cannot also use a positive `WithRetries` count or a `RetryableAction`, nor be a wait, a control-flow node, a fan-out or a
-  sub-workflow. A new queued child with durable forward retries is refused before enqueue. An unmarked queued run
+  sub-workflow. A new queued child with durable forward retries is refused before enqueue. An unmarked queued child
   with that option is left claimed without running. A managed run whose factory changes to this definition follows
   its unavailable-definition settlement rules. On `SQLiteStore`, the ledger records per-node attempt state and
   an append-only attempt history. The readers `AttemptSummary`, `AttemptEvents` (paged, reporting removed history as `Truncated`) and `AttemptRuns` (the
-  active runs a host drives after a restart) are available. On a ledger-bound ID the engine refuses other drives,
-  public saves and checkpoints, deletion before retirement, queue admission, claims and ordinary combined delivery.
+  active direct runs a host drives after a restart) are available. On a ledger-bound ID the engine refuses other drives,
+  public saves and checkpoints, deletion before retirement, generic claims and ordinary combined delivery.
   Quiesce older writers before binding. Journal triggers cannot prevent an old worker from invoking actions.
   Upgrade all workers before enqueueing compensation-only policies. Inside a durable action, `CurrentAttempt(ctx)`
   reports the attempt number and the attempts left.

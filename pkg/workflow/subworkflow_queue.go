@@ -184,7 +184,7 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// as a ready graph; a level factory can still recover it).
 	readyChild := !childExists && childDAG.mode == DurableReadyNodes
 	// M26 R4a: a new child whose graph uses durable retries is refused before it is enqueued (queued durable runs are
-	// not available yet), so its parent fails here and nothing is routed. An existing child keeps its replay path.
+	// top-level only, R4d), so its parent fails here and nothing is routed. An existing child keeps its replay path.
 	if !childExists {
 		if err := refuseDurableRetry(childDAG); err != nil {
 			return fmt.Errorf("queue sub-workflow %q: child type %q: %w", a.nodeName, a.childType, err)

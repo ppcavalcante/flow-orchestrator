@@ -46,7 +46,6 @@ func TestAttemptRepair_ABackwardJumpIsRebasedOnceWithoutAClaim(t *testing.T) {
 	f.retryPark(f.now() + int64(time.Hour))
 	before := f.park()
 	f.clk.Set(f.clk.Now().Add(-10 * time.Minute)) // the wall clock goes back ten minutes
-	openRetryDispatch(t)
 
 	_, err := f.claim()
 	require.ErrorIs(t, err, ErrNoWork, "the repair commits without a claim")
@@ -74,7 +73,6 @@ func TestAttemptRepair_ASecondJumpIsDueOnTheHandleBound(t *testing.T) {
 	f := newAQ(t)
 	mono := f.mono()
 	f.retryPark(f.now() + int64(time.Hour))
-	openRetryDispatch(t)
 	f.clk.Set(f.clk.Now().Add(-10 * time.Minute))
 	_, err := f.claim() // first jump: rebased, and a one-hour bound on handle b
 	require.ErrorIs(t, err, ErrNoWork)
@@ -97,7 +95,6 @@ func TestAttemptRepair_AStaleMaturedKeyIsDropped(t *testing.T) {
 	f := newAQ(t)
 	mono := f.mono()
 	f.retryPark(f.now() + int64(time.Hour))
-	openRetryDispatch(t)
 	k := deferKey{id: "rq", gen: 99, node: "b", used: 1} // another generation
 	f.b.bounds.note(k, *mono)
 	_, err := f.claim()
@@ -113,7 +110,6 @@ func TestAttemptRepair_ACancelledParkIsNotRepaired(t *testing.T) {
 	_, err := f.b.CancelRunning("rq")
 	require.NoError(t, err)
 	f.clk.Set(f.clk.Now().Add(-10 * time.Minute))
-	openRetryDispatch(t)
 	_, err = f.claim()
 	require.NoError(t, err, "a cancellation wakes it at once")
 	assert.Equal(t, 0, f.rebasedEvents("rq"))
@@ -152,7 +148,6 @@ func TestAttemptRepair_TheBatchIsBoundedAndRotates(t *testing.T) {
 	f := newAQ(t)
 	f.mono()
 	ids := f.parkSuspects(timedParkRepairBatch + 3)
-	openRetryDispatch(t)
 	rebased := func() int {
 		n := 0
 		for _, id := range ids {
@@ -171,7 +166,6 @@ func TestAttemptRepair_ACorruptSuspectIsSkipped(t *testing.T) {
 	f.mono()
 	ids := f.parkSuspects(2)
 	require.NoError(t, rawExec(f.b, `UPDATE node_attempts SET max_attempts = 3 WHERE workflow_id = ? AND node_name = 'b'`, ids[0]))
-	openRetryDispatch(t)
 	_, _ = f.claim() //nolint:errcheck // nothing is due
 	assert.Equal(t, 0, f.rebasedEvents(ids[0]), "left alone")
 	assert.Equal(t, 1, f.rebasedEvents(ids[1]), "the pass moves on")
@@ -186,7 +180,6 @@ func TestAttemptRepair_CorruptSuspectsDoNotStarveAHealthyOne(t *testing.T) {
 		require.NoError(t, rawExec(f.b, `UPDATE node_attempts SET max_attempts = 3 WHERE workflow_id = ? AND node_name = 'b'`, id))
 	}
 	healthy := ids[timedParkRepairBatch]
-	openRetryDispatch(t)
 	_, _ = f.claim() //nolint:errcheck // nothing is due
 	assert.Equal(t, 0, f.rebasedEvents(healthy), "the first poll spent its batch on the corrupt ones")
 	_, _ = f.claim() //nolint:errcheck // as above
@@ -199,7 +192,6 @@ func TestAttemptRepair_AWallDueClaimOffThePageIsRecorded(t *testing.T) {
 	f.retryPark(f.now() + int64(time.Minute))
 	f.parkSuspects(1) // "s00": the page after the cursor, so "rq" is seen only by the claim
 	f.clk.Advance(time.Minute)
-	openRetryDispatch(t)
 	f.b.repairCursor = "rq"
 	it, err := f.claim()
 	require.NoError(t, err)
@@ -212,7 +204,6 @@ func TestAttemptRepair_AClaimWithoutQueueCapabilityRunsNoMaintenance(t *testing.
 	f := newAQ(t)
 	f.mono()
 	ids := f.parkSuspects(1)
-	openRetryDispatch(t)
 	_, err := f.b.ClaimNext("B")
 	require.ErrorIs(t, err, ErrNoWork)
 	assert.Equal(t, 0, f.rebasedEvents(ids[0]), "a generic claim never maintains queued durable runs")
@@ -224,7 +215,6 @@ func TestAttemptRepair_AnAttemptMatureOnTheHandleIsNotRebased(t *testing.T) {
 	f := newAQ(t)
 	m := f.mono()
 	f.retryPark(f.now() + int64(time.Minute))
-	openRetryDispatch(t)
 	f.b.repairCursor = ""
 	_, err := f.claim() // observed: a one-minute bound on handle b
 	require.ErrorIs(t, err, ErrNoWork)

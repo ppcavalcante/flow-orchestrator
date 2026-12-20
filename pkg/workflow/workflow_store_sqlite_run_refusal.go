@@ -66,17 +66,17 @@ func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host 
 		typ, state             string
 		ownerHost, leaseBy     sql.NullString
 		expiry                 sql.NullInt64
-		readyNeeds, retry      sql.NullInt64
+		readyNeeds             sql.NullInt64
 		timedPark, closed, due bool
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry, r.capability, r.retry,
+		`SELECT q.type, q.state, q.owner_host, l.owner_id, l.expiry, r.capability,
 		        q.park_reason IS NOT NULL,
 		        EXISTS (SELECT 1 FROM work_queue WHERE work_queue.workflow_id = q.workflow_id AND `+timedParkClosed+`),
 		        EXISTS (SELECT 1 FROM work_queue WHERE work_queue.workflow_id = q.workflow_id AND `+timedParkWake+`)
 		 FROM work_queue q LEFT JOIN leases l ON l.workflow_id = q.workflow_id
 		 LEFT JOIN ready_runs r ON r.workflow_id = q.workflow_id
-		 WHERE q.workflow_id = ?`, now, now, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry, &readyNeeds, &retry, &timedPark, &closed, &due)
+		 WHERE q.workflow_id = ?`, now, now, wf).Scan(&typ, &state, &ownerHost, &leaseBy, &expiry, &readyNeeds, &timedPark, &closed, &due)
 	if errors.Is(err, sql.ErrNoRows) {
 		return &RunRefusedError{WorkflowID: wf, Reason: ErrRunNotFound}, true, nil
 	}
@@ -88,8 +88,6 @@ func (s *SQLiteStore) specificRefusal(ctx context.Context, tx *sql.Tx, wf, host 
 	case state == wqDone || state == wqFailed || state == wqCancelled:
 		re.Reason = ErrRunTerminal
 	case readyNeeds.Valid && readyNeeds.Int64 > int64(readyCap): // M26 R3d-2a: a queued ready run this caller cannot drive
-		re.Reason = ErrReadyRunManaged
-	case retry.Valid && retry.Int64 != 0 && !queuedRetryDispatch: // M26 R4d: a queued durable run this binary cannot drive yet
 		re.Reason = ErrReadyRunManaged
 	case ownerHost.String != host: // generic request ("") vs bound row, or host request vs generic/other host
 		re.Reason = ErrRunBoundElsewhere

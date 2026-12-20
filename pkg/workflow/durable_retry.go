@@ -12,8 +12,9 @@ import (
 // retryable failure waits a persisted, jittered delay before the next attempt. The attempt history records kinds,
 // numeric codes and timings only — never error text, inputs, outputs or stacks.
 //
-// Direct drives on a single-process *SQLiteStore support durable forward retries.
-// Queued runs, children and multi-process drives refuse them.
+// Use a single-process *SQLiteStore for direct drives. Top-level queue drives require WithMultiProcess.
+// A queue worker can run other nodes during backoff. When the run parks, it releases its slot and lease.
+// Eligible workers can reclaim a due run subject to host binding and capacity limits.
 
 // Durable retry bounds.
 const (
@@ -216,9 +217,10 @@ type AttemptRun struct {
 // of a retired id. It wraps ErrValidation.
 var ErrAttemptRunBound = fmt.Errorf("%w: the workflow is bound to a durable attempt ledger", ErrValidation)
 
-// errDurableRetryUnavailable refuses a queue, child or multi-process drive of a graph with a durable node (M26 R4d).
-var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry) run only on a direct drive "+
-	"(Execute, ExecuteResumable, Tick, DeliverAndResume) of a single-process *SQLiteStore in this release", ErrValidation)
+// errDurableRetryUnavailable refuses a child, multi-process direct or mismatched queued drive of a graph with a durable
+// node (M26 R4d).
+var errDurableRetryUnavailable = fmt.Errorf("%w: durable node retries (WithDurableRetry) require a direct drive "+
+	"on a single-process *SQLiteStore or a top-level queue drive with WithMultiProcess and a matching definition", ErrValidation)
 
 type currentAttemptKey struct{}
 
@@ -246,8 +248,9 @@ func withoutCurrentAttempt(ctx context.Context) context.Context {
 }
 
 // WithDurableRetry gives a DurableReadyNodes node a durable retry policy. Drive the workflow directly on a
-// single-process *SQLiteStore. Keep IdempotencyKey(data, nodeName) stable across retries because a prior
-// attempt may already have produced its external effect. CurrentAttempt is diagnostic.
+// single-process *SQLiteStore or enqueue a top-level run on a *SQLiteStore opened with WithMultiProcess.
+// Keep IdempotencyKey(data, nodeName) stable across retries because a prior attempt may already have produced
+// its external effect. CurrentAttempt is diagnostic.
 // Build rejects a positive WithRetries count, a RetryableAction, or a suspendable, routing, merge, fan-out or
 // sub-workflow node. Retry wrappers hidden inside an ActionFunc (the retry middlewares) cannot be detected: do not
 // wrap a durable node's action in one.
@@ -373,8 +376,8 @@ func durableIdentityEntries(n *Node) []string {
 	return out
 }
 
-// refuseDurableRetry refuses, in this release, a drive of a graph with a durable forward node (WithDurableRetry)
-// where the durable coordinator does not run it. WithCompensationRetries alone is not refused (M26 R4b-3): it only
+// refuseDurableRetry refuses a drive of a graph with a durable forward node (WithDurableRetry) where the durable
+// coordinator does not run it (a child; a direct multi-process drive). WithCompensationRetries alone is not refused (M26 R4b-3): it only
 // bounds one rollback pass's undo retries, on every store and in queued runs, and needs no attempt ledger.
 func refuseDurableRetry(d *DAG) error {
 	if d == nil {

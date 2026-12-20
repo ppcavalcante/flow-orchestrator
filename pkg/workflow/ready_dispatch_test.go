@@ -21,7 +21,7 @@ const (
 	rdNil             // the factory returns (nil, nil)
 	rdLevel           // the factory builds a level graph
 	rdHaltSaga        // a ready graph whose second node fails (a saga halt)
-	rdDurable         // a ready graph with durable retries (M26 R4a: not run from the queue)
+	rdDurable         // a ready graph with durable retries (M26 R4d: a factory change on a non-retry row, held)
 )
 
 type rdFix struct {

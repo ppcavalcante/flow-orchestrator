@@ -80,10 +80,11 @@ type ResolutionRecord struct {
 // ErrConflict. A new request needs an active run whose node waits for exactly that attempt and that is not rolling
 // back: an unknown id or node is ErrNotFound, a retired run ErrAttemptRunBound, any other state ErrValidation.
 //
-// A successful new request is durable and pending. Execute or Tick can apply it. RepairDeferred can also apply
-// it without running any actions. Call Execute after a repair reports a change, since the request may have been
-// the only wake. The host owns reconciling the external effect, including an action that may still be running
-// and evidence of a success arriving later.
+// A successful new request is durable and pending. For a direct run, Execute, Tick or RepairDeferred can apply
+// it. Call Execute after a repair reports a change, since the request may have been the only wake. A pending
+// request makes a parked queued run eligible for dispatch. A committed cancellation or halt prevents new
+// requests and takes precedence over pending ones. The host owns reconciling the external effect, including
+// an action that may still be running and evidence of a success arriving later.
 func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node string, attempt uint32,
 	d AttemptResolution, key string) (ResolutionRecord, error) {
 	if err := validateWorkflowID(id); err != nil {

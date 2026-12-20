@@ -18,8 +18,8 @@ import (
 // The durable direct drive (M26 R4b-2): a ready drive of a graph with durable nodes on a single-process *SQLiteStore.
 // The run is bound to the attempt ledger, every journal write is ledger-bearing (attempt_ledger_write.go), each attempt
 // is reserved and committed before its action runs, and its outcome commits with the node's transition. Public since
-// M26 R4b-3e, with time repair (durable_time.go), resolution (attempt_resolution.go) and retirement. Queue, child and
-// multi-process drives of a durable graph stay refused (R4d).
+// M26 R4b-3e, with time repair (durable_time.go), resolution (attempt_resolution.go) and retirement. Top-level queue
+// drives share this coordinator through durable_queue_drive.go (M26 R4d).
 
 // ErrAttemptIndeterminate reports a durable node whose last attempt's outcome is unknown: the run cannot go on past it
 // until a host resolves it.
@@ -65,8 +65,8 @@ func (w *Workflow) refuseDurableDrive(queued bool) error {
 	if err == nil || !w.durableDrive() {
 		return err
 	}
-	// M26 R4d-3: a queue drive of a top-level queued run may drive it on a multi-process store, behind the dispatch gate.
-	if s, ok := w.Store.(*SQLiteStore); ok && s != nil && s.dur.mp && queued && queuedRetryDispatch {
+	// M26 R4d-3: a queue drive of a top-level queued run may drive it on a multi-process store.
+	if s, ok := w.Store.(*SQLiteStore); ok && s != nil && s.dur.mp && queued {
 		return nil
 	}
 	if s, ok := w.Store.(*SQLiteStore); !ok || s == nil || s.dur.mp {

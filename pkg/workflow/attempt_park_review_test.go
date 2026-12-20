@@ -30,7 +30,6 @@ func TestReviewR4d2a_ReclaimRequiresClosedPark(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newAQ(t)
-			openRetryDispatch(t)
 			f.retryPark(f.now() + int64(time.Second))
 			f.clk.Advance(time.Hour)
 			forge(f)
@@ -49,7 +48,6 @@ func TestReviewR4d2a_ReclaimRequiresClosedPark(t *testing.T) {
 
 func TestReviewR4d2a_WakeIsNotWorkerDeath(t *testing.T) {
 	f := newAQ(t)
-	openRetryDispatch(t)
 	f.b.metrics = NewDispatchMetrics()
 	f.retryPark(f.now() + int64(time.Second))
 	f.clk.Advance(time.Second)
@@ -64,7 +62,6 @@ func TestReviewR4d2a_WakeIsNotWorkerDeath(t *testing.T) {
 
 func TestReviewR4d2a_SpecificReasons(t *testing.T) {
 	f := newAQ(t)
-	openRetryDispatch(t)
 	f.retryPark(f.now() + int64(time.Second))
 	_, err := f.b.claimNext("B", "other", "rq", nil, readyCapQueue)
 	require.ErrorIs(t, err, ErrRunBoundElsewhere)
@@ -111,7 +108,6 @@ func TestReviewR4d2a_SettlementClosesAuthority(t *testing.T) {
 
 func TestReviewR4d2a_TimerAlone(t *testing.T) {
 	f := newAQ(t)
-	openRetryDispatch(t)
 	f.bind(nil)
 	next := f.now() + int64(time.Minute)
 	require.NoError(t, rawExec(f.b, "INSERT INTO nodes(workflow_id,node_name,status,output,has_output) VALUES ('rq','timer','waiting','',0)"))
@@ -138,7 +134,6 @@ func TestReviewR4d2a_CancelTakesGlobalSlot(t *testing.T) {
 	require.NoError(t, err)
 	_, err = b.ClaimSpecific("B", "other")
 	require.NoError(t, err)
-	openRetryDispatch(t)
 	requested, err := b.CancelRunning("rq")
 	require.NoError(t, err)
 	require.True(t, requested)
@@ -149,7 +144,6 @@ func TestReviewR4d2a_CancelTakesGlobalSlot(t *testing.T) {
 // A hold must be reclaimable by lapse even if the previous writer left stale timing metadata.
 func TestReviewR4d2a_HoldClearsWake(t *testing.T) {
 	f := newAQ(t)
-	openRetryDispatch(t)
 	f.bind(nil)
 	f.deferAt(f.now() + int64(time.Second))
 	require.NoError(t, rawExec(f.b, "UPDATE work_queue SET wake_at=42, park_reason=1, retry_rev=retry_rev+1 WHERE workflow_id='rq'"))
