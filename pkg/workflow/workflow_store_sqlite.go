@@ -224,6 +224,7 @@ type SQLiteStore struct {
 	// Guarded by mu.
 	repairCursor string
 	monoForTest  func() time.Time
+	guardEvery   time.Duration // M26 R5a-1: the lease guard's renewal interval (0 = no guard)
 	shadow       map[string]*shadowState
 	// shadowRev[id]: the journal revision shadow[id] reflects. A checkpoint diffs against the shadow only while the
 	// journal is still at that revision (checked under its write lock); otherwise another handle wrote, and the shadow
@@ -290,6 +291,10 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	dur := defaultDurability()
 	for _, opt := range opts {
 		opt(&dur)
+	}
+	guardEvery, err := resolveLeaseGuard(dur) // before anything is created on disk
+	if err != nil {
+		return nil, err
 	}
 	//nolint:gosec // G703: `path` is the caller's own store-construction DB path (trusted
 	// construction input, not request-derived); the interprocedural taint tracker anchors here
@@ -493,6 +498,7 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		ckptCount:  make(map[string]uint),
 		barrierGen: make(map[string]string),
 		ownRev:     make(map[string]int64),
+		guardEvery: guardEvery,
 		shadowRev:  make(map[string]int64),
 		tokenState: make(map[string]FencingToken),
 		claimSeqs:  make(map[string]uint64),
@@ -680,6 +686,9 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		return err
 	}
 
+	if err := f.checkGuards(); err != nil { // M26 R5a-1: the last authorization before COMMIT
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("commit", err) // SQLITE_BUSY at commit → ErrBusy (transient); else ErrIO.
 	}

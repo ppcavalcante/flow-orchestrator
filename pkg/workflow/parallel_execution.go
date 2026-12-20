@@ -179,6 +179,12 @@ launchLoop:
 		case <-levelCtx.Done():
 			break launchLoop
 		}
+		// M26 R5a-1: a claimed drive that lost assurance of its lease launches nothing more (checked after the slot:
+		// the wait for it may have outlived the lease). Its guard has already cancelled the drive.
+		if ownershipGate(levelCtx) != nil {
+			<-semaphore
+			break launchLoop
+		}
 
 		// Launch goroutine for node execution
 		wg.Add(1)

@@ -26,7 +26,7 @@ func TestReview2dR2_ManagedWinner(t *testing.T) {
 				case "pin":
 					pin = "v2"
 				}
-				if _, err := q.b.enqueueSubWorkflow(q.childID, "child", in, q.parent, sig, 1, pin, nil, true); err != nil {
+				if _, err := q.b.enqueueSubWorkflow(q.childID, "child", in, q.parent, sig, 1, pin, nil, true, nil); err != nil {
 					return nil, err
 				}
 				b := readyBuilder().WithDefinitionVersion("v1")

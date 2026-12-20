@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 // driveFence is the claim one drive's writes are bound to (M26 R3).
@@ -23,10 +24,12 @@ import (
 //
 // An unbound fence (the public Save/SaveCheckpoint/SaveDeltaCheckpoint) uses the handle's current token, as before.
 type driveFence struct {
-	token FencingToken
-	bound bool
-	conds []fenceCond
-	queue *queueAuthority // M26 R3d-2: set only for the queue drive of a managed ready run (its exact claim)
+	token   FencingToken
+	bound   bool
+	conds   []fenceCond
+	queue   *queueAuthority // M26 R3d-2: set only for the queue drive of a managed ready run (its exact claim)
+	parents []*leaseGuard
+	guard   *leaseGuard // M26 R5a-1: the lease guard of this claimed drive (nil: none); shared by copies
 }
 
 // fenceCond is one lease condition. Owned: workflow id is claimed, at exactly token. Unowned: id has no live owner
@@ -111,6 +114,12 @@ func queueOffered(ctx context.Context, w *Workflow) bool {
 	return offer != nil && offer.w == w && offer.f.queue != nil
 }
 
+// fenceOffered reports whether ctx offers w any drive fence (a dispatcher's or a queue drive's).
+func fenceOffered(ctx context.Context, w *Workflow) bool {
+	offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer) //nolint:errcheck // absent = no offer
+	return offer != nil && offer.w == w
+}
+
 func offerDriveFence(ctx context.Context, w *Workflow, f driveFence) context.Context {
 	return context.WithValue(ctx, driveFenceOfferKey{}, &driveFenceOffer{w: w, f: f})
 }
@@ -119,6 +128,9 @@ func offerDriveFence(ctx context.Context, w *Workflow, f driveFence) context.Con
 type driveScope struct {
 	store *SQLiteStore
 	conds []fenceCond
+	// guards: the lease guards of this drive and of the engine drives it runs inside (M26 R5a-1), read-only here —
+	// a child checks its ancestors' assurance, it never renews their leases.
+	guards []*leaseGuard
 }
 
 type (
@@ -140,6 +152,19 @@ func driveCondsFor(ctx context.Context, store *SQLiteStore) []fenceCond {
 func asEngineChild(ctx context.Context) context.Context {
 	sc, _ := ctx.Value(driveScopeKey{}).(*driveScope) //nolint:errcheck // absent = nothing to inherit
 	return context.WithValue(ctx, inheritScopeKey{}, sc)
+}
+
+// scopeGuards is the lease guards a drive with fence f checks: those of the engine drives it runs inside (whatever
+// their store), then its own.
+func scopeGuards(ctx context.Context, f driveFence) []*leaseGuard {
+	var out []*leaseGuard
+	if sc, _ := ctx.Value(inheritScopeKey{}).(*driveScope); sc != nil { //nolint:errcheck // absent = none
+		out = append(out, sc.guards...)
+	}
+	if f.guard != nil {
+		out = append(out, f.guard)
+	}
+	return out
 }
 
 func inheritedConds(ctx context.Context, store *SQLiteStore) []fenceCond {
@@ -196,10 +221,21 @@ func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLi
 		if f, err = s.bindDrive(w.WorkflowID, inheritedConds(ctx, s)); err != nil {
 			return ctx, nil, driveFence{}, false, err
 		}
+		if s.guardEvery > 0 && f.token != 0 {
+			// M26 R5a-1: a claim this handle holds from an explicit Claim carries no lease guard; on a guarded store
+			// a claimed drive acquires its claim through WithMultiProcessLocker (whose guard covers it from the claim).
+			return ctx, nil, driveFence{}, false, fmt.Errorf("%w: a claimed drive on a store with a lease heartbeat "+
+				"must take its claim through WithMultiProcessLocker", ErrValidation)
+		}
+	}
+	guards := scopeGuards(ctx, f)
+	f.parents = guards
+	if f.guard != nil {
+		f.parents = guards[:len(guards)-1]
 	}
 	ctx = context.WithValue(ctx, driveFenceOfferKey{}, (*driveFenceOffer)(nil))
 	ctx = context.WithValue(ctx, inheritScopeKey{}, (*driveScope)(nil))
-	return context.WithValue(ctx, driveScopeKey{}, &driveScope{store: s, conds: f.conds}), s, f, true, nil
+	return context.WithValue(ctx, driveScopeKey{}, &driveScope{store: s, conds: f.conds, guards: guards}), s, f, true, nil
 }
 
 // refuseManagedDrive refuses a drive of a queued ready run that does not come from its queue drive (M26 R3d-2a): any
@@ -238,38 +274,71 @@ func (s *SQLiteStore) backingStore() *SQLiteStore { return s }
 // tokenAcquirer is a Locker that can report the claim it acquired (the multi-process claim locker) and the SQLite
 // store that issued it (nil when its ClaimStore is not one).
 type tokenAcquirer interface {
-	acquireToken(ctx context.Context, workflowID string) (func(), FencingToken, *SQLiteStore, error)
+	acquireToken(ctx context.Context, workflowID string) (tokenGrant, error)
 }
 
-func (l *claimLocker) acquireToken(ctx context.Context, workflowID string) (func(), FencingToken, *SQLiteStore, error) {
+// tokenGrant is one acquisition by a claim locker (M26 R5a-1 splits its two halves): the durable claim (token, the
+// store that issued it, the owner it was claimed for, and its best-effort release) and the process-local lock, which
+// is always unlocked — after the durable half, which a guarded drive may instead leave to lapse.
+type tokenGrant struct {
+	anchor  time.Time
+	token   FencingToken
+	issuer  *SQLiteStore
+	owner   string
+	release func() // durable release of exactly this claim (nil: none)
+	unlock  func() // process-local unlock (nil: none)
+}
+
+// releaseAll is the unguarded end of a grant: release the claim, then unlock locally.
+func (t tokenGrant) releaseAll() {
+	if t.release != nil {
+		t.release()
+	}
+	if t.unlock != nil {
+		t.unlock()
+	}
+}
+
+func (l *claimLocker) acquireToken(ctx context.Context, workflowID string) (tokenGrant, error) {
+	var anchor time.Time
+	if s := backingSQLite(l.store); s != nil && s.guardEvery > 0 {
+		if _, ok := l.store.(*SQLiteStore); !ok {
+			return tokenGrant{}, fmt.Errorf("%w: lease heartbeat requires the claiming SQLiteStore itself", ErrValidation)
+		}
+		anchor = s.monoNow() // after the process-local lock wait
+	}
 	token, err := l.store.Claim(ctx, workflowID, l.ownerID)
 	if err != nil {
-		return nil, 0, nil, err
+		return tokenGrant{}, err
 	}
-	return func() {
+	return tokenGrant{anchor: anchor, token: token, issuer: backingSQLite(l.store), owner: l.ownerID, release: func() {
 		_ = l.store.Release(workflowID, token) //nolint:errcheck // best-effort clean handoff
-	}, token, backingSQLite(l.store), nil
+	}}, nil
 }
 
-func (c *compositeLocker) acquireToken(ctx context.Context, workflowID string) (func(), FencingToken, *SQLiteStore, error) {
+func (c *compositeLocker) acquireToken(ctx context.Context, workflowID string) (tokenGrant, error) {
 	ta, ok := c.outer.(tokenAcquirer)
 	if !ok {
 		release, err := c.Acquire(ctx, workflowID)
-		return release, 0, nil, err
+		return tokenGrant{unlock: release}, err
 	}
 	releaseLocal, err := c.local.Acquire(ctx, workflowID)
 	if err != nil {
-		return nil, 0, nil, err
+		return tokenGrant{}, err
 	}
-	releaseOuter, token, issuer, err := ta.acquireToken(ctx, workflowID)
+	g, err := ta.acquireToken(ctx, workflowID)
 	if err != nil {
 		releaseLocal()
-		return nil, 0, nil, err
+		return tokenGrant{}, err
 	}
-	return func() {
-		releaseOuter()
+	inner := g.unlock
+	g.unlock = func() {
+		if inner != nil {
+			inner()
+		}
 		releaseLocal()
-	}, token, issuer, nil
+	}
+	return g, nil
 }
 
 // acquireDrive takes w's per-workflow lock for one drive (Execute, Tick, DeliverAndResume) and, when the locker
@@ -277,24 +346,68 @@ func (c *compositeLocker) acquireToken(ctx context.Context, workflowID string) (
 // one w writes to (Workflow.Store reassigned after WithMultiProcessLocker, or a locker shared across workflows) does
 // not cover w's writes: the drive is refused before anything runs.
 func (w *Workflow) acquireDrive(ctx context.Context) (context.Context, func(), error) {
-	if ta, ok := w.locker().(tokenAcquirer); ok {
-		release, token, issuer, err := ta.acquireToken(ctx, w.WorkflowID)
-		if err != nil {
-			return ctx, nil, err
-		}
-		// The claim must positively come from the SQLite store w writes to (any claim when w writes to SQLite).
-		if backing := backingSQLite(w.Store); (issuer != nil || (token != 0 && backing != nil)) && issuer != backing {
-			release()
-			return ctx, nil, fmt.Errorf("%w: the workflow's multi-process locker claims on a different store than "+
-				"Workflow.Store", ErrValidation)
-		}
-		if s, isSQL := w.Store.(*SQLiteStore); isSQL && s != nil && token != 0 {
-			ctx = offerDriveFence(ctx, w, claimedFence(w.WorkflowID, token, inheritedConds(ctx, s)))
-		}
-		return ctx, release, nil
+	if w.Store != nil && interfaceHoldsNil(w.Store) {
+		return ctx, nil, fmt.Errorf("%w: Workflow.Store holds a typed-nil store value", ErrValidation)
 	}
-	release, err := w.locker().Acquire(ctx, w.WorkflowID)
-	return ctx, release, err
+	if b := backingSQLite(w.Store); b != nil && b.guardEvery > 0 {
+		if _, ok := w.Store.(*SQLiteStore); !ok {
+			return ctx, nil, fmt.Errorf("%w: lease heartbeat requires the SQLiteStore itself", ErrValidation)
+		}
+	}
+	ta, ok := w.locker().(tokenAcquirer)
+	if !ok {
+		release, err := w.locker().Acquire(ctx, w.WorkflowID)
+		return ctx, release, err
+	}
+	s, _ := w.Store.(*SQLiteStore) //nolint:errcheck // not SQLite: no fence, no guard
+	// M26 R5a-1: a store with a lease guard runs the claimed drive under one, its budget anchored before the claim's
+	// transaction. A drive offered a dispatcher's fence never starts its own: its dispatcher owns that grant.
+	guarded := s != nil && s.guardEvery > 0
+	if guarded && fenceOffered(ctx, w) {
+		return ctx, nil, fmt.Errorf("%w: a dispatch offer cannot be replaced by a claim locker", ErrValidation)
+	}
+	g, err := ta.acquireToken(ctx, w.WorkflowID)
+	if err != nil {
+		return ctx, nil, err
+	}
+	// The claim must positively come from the SQLite store w writes to (any claim when w writes to SQLite).
+	if backing := backingSQLite(w.Store); (g.issuer != nil || (g.token != 0 && backing != nil)) && g.issuer != backing {
+		g.releaseAll()
+		return ctx, nil, fmt.Errorf("%w: the workflow's multi-process locker claims on a different store than "+
+			"Workflow.Store", ErrValidation)
+	}
+	if s == nil || g.token == 0 {
+		return ctx, g.releaseAll, nil
+	}
+	f := claimedFence(w.WorkflowID, g.token, inheritedConds(ctx, s))
+	if !guarded {
+		return offerDriveFence(ctx, w, f), g.releaseAll, nil
+	}
+	anchor := g.anchor
+	dctx, cancel := context.WithCancelCause(ctx)
+	lg := newLeaseGuard(s, w.WorkflowID, g.owner, g.token, anchor, cancel,
+		func(c context.Context, lg *leaseGuard, budget time.Duration) error {
+			return s.renewDirectGuarded(c, lg, budget)
+		})
+	unlock := func() {
+		if g.unlock != nil {
+			g.unlock()
+		}
+	}
+	if err := lg.check(); err != nil { // the claim spent the whole budget: it grants nothing; left to lapse
+		s.forgetToken(w.WorkflowID, g.token)
+		cancel(err)
+		unlock()
+		return ctx, nil, err
+	}
+	lg.start(anchor)
+	f.guard = lg
+	return offerDriveFence(dctx, w, f), func() {
+		lg.stopAndJoin()     // no renewal can commit after this
+		s.releaseGuarded(lg) // only while still assured; otherwise left to lapse
+		cancel(nil)
+		unlock()
+	}, nil
 }
 
 // fenceTokenLocked is the token a write under f is made with. Caller holds mu.
@@ -314,6 +427,11 @@ func (s *SQLiteStore) recheckFenceAfter(err error, f driveFence) error {
 	}
 	s.mu.Lock()
 	cerr := checkCondsLocked(context.Background(), s.db, f.conds)
+	if cerr != nil && f.guard != nil {
+		loss := f.latchOnFail(cerr)
+		s.mu.Unlock()
+		return loss
+	}
 	if cerr != nil && f.queue != nil {
 		f.queue.lost.Store(true) // M26 R3d-2b: published before the store is released, as on every verification path
 	}

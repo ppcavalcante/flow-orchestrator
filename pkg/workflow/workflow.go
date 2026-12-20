@@ -262,8 +262,11 @@ func (w *Workflow) WithRollbackTimeout(d time.Duration) *Workflow {
 // otherwise it returns the (reconstructed) cause — never a false *SagaError, and never
 // nil for a rolled-back run. A re-drive of a fully-rolled-back run is a no-op returning
 // the reconstructed outcome (§3 rollback-complete = no Completed compensable remains).
-func (w *Workflow) finishRollback(data *WorkflowData, cause error, save func(*WorkflowData) error) error {
-	return w.finishRollbackWith(data, cause, save, rollbackOpts{isolate: w.dag.mode == DurableReadyNodes})
+//
+// ctx is the drive's: only its lease guards are read from it (M26 R5a-1) — the pass itself runs on a fresh context.
+func (w *Workflow) finishRollback(ctx context.Context, data *WorkflowData, cause error, save func(*WorkflowData) error) error {
+	return w.finishRollbackWith(data, cause, save, rollbackOpts{isolate: w.dag.mode == DurableReadyNodes,
+		owner: leaseOwnershipOf(ctx)})
 }
 
 // finishRollbackWith is finishRollback with the pass's options (M26 R3d-2b). Under strict options a stopped pass, an
@@ -362,7 +365,7 @@ func (w *Workflow) locker() Locker {
 // Execute runs the workflow.
 // It loads any existing state, executes the DAG, and persists the final state.
 // Returns an error if execution fails.
-func (w *Workflow) Execute(ctx context.Context) error {
+func (w *Workflow) Execute(ctx context.Context) (err error) {
 	if err := w.preflightReady(); err != nil { // M26 R3: before the locker can claim anything
 		return err
 	}
@@ -377,7 +380,7 @@ func (w *Workflow) Execute(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer finishDriveGrant(ctx, w, release, &err)
 	return w.executeLocked(ctx)
 }
 
@@ -879,7 +882,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		return w.enterQueuedLocked(ctx, qr, data, binder, fence, isBound, save, resumable)
 	}
 	if data.IsRollingBack() {
-		return w.finishRollback(data, nil, save)
+		return w.finishRollback(ctx, data, nil, save)
 	}
 	if w.dag.mode == DurableReadyNodes {
 		return w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
@@ -1025,6 +1028,11 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		// takes exactly the pre-M12 failed-state path below — byte-for-byte, no
 		// rolling_back marker, a single save (the moat: the machinery is inert unless
 		// the workflow actually declares a saga).
+		// M26 R5a-1: a drive that lost assurance of its lease writes nothing more and never starts a rollback — not
+		// the rollback marker, not the failed state. The claim is left to lapse; its successor recovers the run.
+		if loss := leaseLoss(ctx); loss != nil {
+			return fmt.Errorf("%w (the drive stopped: %v)", loss, err) //nolint:errorlint // the drive's own error is diagnostic text: the loss classifies the result
+		}
 		var execErr *ExecutionError
 		triggersRollback := errors.As(err, &execErr) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 		if triggersRollback && w.hasCompensations() {
@@ -1034,7 +1042,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// compensated state. The run still FAILED: return the original error
 			// (ph47: finishRollback returns a typed *SagaError if any compensation
 			// failed, else the original err — never a false-clean).
-			return w.rollBackAfter(data, err, triggerCauseOf(err, execErr != nil), save)
+			return w.rollBackAfter(ctx, data, err, triggerCauseOf(err, execErr != nil), save)
 		}
 
 		// Non-triggering failure (e.g. a checkpoint-flush error): save the failed
@@ -1079,7 +1087,7 @@ func triggerCauseOf(err error, failure bool) TriggerCause {
 
 // rollBackAfter sets and persists the rolling_back marker of a run that stopped with err, then runs its rollback
 // (level and ready drives).
-func (w *Workflow) rollBackAfter(data *WorkflowData, err error, cause TriggerCause, save func(*WorkflowData) error) error {
+func (w *Workflow) rollBackAfter(ctx context.Context, data *WorkflowData, err error, cause TriggerCause, save func(*WorkflowData) error) error {
 	// Set + PERSIST the rolling_back marker BEFORE compensating, so a crash
 	// between here and the rollback resumes into the rollback drive (ph48),
 	// never re-runs forward. Then run the compensation pass and persist the
@@ -1112,7 +1120,7 @@ func (w *Workflow) rollBackAfter(data *WorkflowData, err error, cause TriggerCau
 	// state, and composes the honest outcome: a *SagaError enumerating the exact
 	// {compensated, failed, skipped} partition when >=1 compensation failed, or
 	// the original err (`cause`) on a fully-clean rollback.
-	return w.finishRollback(data, err, save)
+	return w.finishRollback(ctx, data, err, save)
 }
 
 // checkGraphIdentity verifies that the persisted state being resumed is

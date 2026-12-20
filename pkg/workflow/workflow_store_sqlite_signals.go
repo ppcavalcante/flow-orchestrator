@@ -306,6 +306,9 @@ func (s *SQLiteStore) ackSignalsBound(workflowID string, ids []string, f driveFe
 			return fmt.Errorf("%w: cannot ack signal %q: %w", ErrIO, id, err)
 		}
 	}
+	if err := f.checkGuards(); err != nil { // M26 R5a-1: the last authorization before COMMIT
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return classifyTxErr("ack signals commit", err)
 	}

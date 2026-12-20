@@ -48,7 +48,7 @@ var ErrInterrupted = errors.New("workflow interrupted: resumable from its commit
 // Only the drive that ExecuteResumable starts has these semantics: a workflow an action drives from inside it uses
 // its own entry point's. ExecuteResumable refuses a level graph (ErrValidation), before it acquires anything; a level
 // graph keeps Execute's caller-cancel behaviour.
-func (w *Workflow) ExecuteResumable(ctx context.Context) error {
+func (w *Workflow) ExecuteResumable(ctx context.Context) (err error) {
 	if err := w.checkGraph(); err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (w *Workflow) ExecuteResumable(ctx context.Context) error {
 		}
 		return shieldNestedInterruption(inv, err) // a Locker's own error is not this call's interruption
 	}
-	defer release()
+	defer finishDriveGrant(dctx, w, release, &err)
 	return shieldNestedInterruption(inv, w.executeLocked(context.WithValue(dctx, resumableOfferKey{}, inv)))
 }
 

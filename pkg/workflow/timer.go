@@ -282,7 +282,7 @@ func (w *Workflow) Tick(ctx context.Context, now time.Time) (fired bool, err err
 	if lerr != nil {
 		return false, lerr
 	}
-	defer release()
+	defer finishDriveGrant(ctx, w, release, &err)
 
 	// M26 R3: a ready drive reads the checkpoint on disk, not one a deferring store still holds in memory.
 	if err := w.flushDeferredForReady(); err != nil {

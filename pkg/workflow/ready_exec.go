@@ -120,6 +120,7 @@ type readyResult struct {
 
 // readyDrive is one drive of a ready graph. Only the coordinator goroutine (run) touches base.
 type readyDrive struct {
+	owner   *leaseOwnership // M26 R5a-1: the lease assurance of a claimed direct drive (nil: none)
 	w       *Workflow
 	base    *WorkflowData
 	names   []string
@@ -143,6 +144,9 @@ type readyDrive struct {
 // admitFn returns the queue drive's admission, or nil.
 func (x *readyDrive) admitFn() func(context.Context) error {
 	if x.qr == nil {
+		if o := x.owner; o != nil { // M26 R5a-1: a claimed direct drive admits only while it has assurance of its lease
+			return func(context.Context) error { return o.admit() }
+		}
 		return nil
 	}
 	if x.ledger != nil {
@@ -466,7 +470,8 @@ func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit 
 		allowed[name] = readyAllowedKeys(d.nodes[name], w.WorkflowID)
 	}
 	x := &readyDrive{w: w, base: data, names: names, allowed: allowed, maxConc: maxConc, saga: w.hasCompensations(),
-		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr, ledger: ledger}
+		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr, ledger: ledger,
+		owner: leaseOwnershipOf(ctx)}
 	if d.hasBoundaries { // the read model's boundary metadata, as a level drive projects it
 		if err := d.projectBoundaries(data); err != nil {
 			return err
@@ -682,6 +687,13 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		}
 	}
 
+	// M26 R5a-1: a claimed direct drive that lost assurance of its lease ends here, whatever the drain shows: no
+	// rollback, no checkpoint, no settlement. The drive's own guard decides, never an action's error.
+	if o := x.owner; o != nil {
+		if err := o.check(); err != nil {
+			return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, err)
+		}
+	}
 	if fault != nil {
 		x.tagFault(fault)
 		return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, fault)
@@ -700,7 +712,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			if x.ledger != nil {
 				return x.w.finishDurableRollback(x.base, execErr, x.ledger)
 			}
-			return x.w.finishRollback(x.base, execErr, x.save)
+			return x.w.finishRollback(hostCtx, x.base, execErr, x.save)
 		}
 		if x.ledger != nil && x.qr == nil {
 			return x.ledger.retireHalt(x.base, execErr)
@@ -741,7 +753,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			if x.ledger != nil {
 				return x.w.finishDurableRollback(x.base, cause, x.ledger)
 			}
-			return x.w.finishRollback(x.base, cause, x.save)
+			return x.w.finishRollback(hostCtx, x.base, cause, x.save)
 		}
 		return cause
 	}

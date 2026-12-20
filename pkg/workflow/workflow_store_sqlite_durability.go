@@ -76,6 +76,10 @@ type sqliteDurability struct {
 	// test driver registers itself under a distinct name and sets this via withSQLiteDriverName so
 	// the store's error branches (Exec/Query/Commit failures, fsync failure) can be exercised —
 	// task #126. Never a production knob: no exported setter reaches it.
+	// M26 R5a-1: the lease guard (withLeaseGuard). guardSet distinguishes an explicit interval (even 0 = TTL/3) from
+	// none; resolved and validated at construction (resolveLeaseGuard).
+	guardSet   bool
+	guardEvery time.Duration
 	driverName string
 }
 

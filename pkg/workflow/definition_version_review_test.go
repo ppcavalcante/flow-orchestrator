@@ -132,7 +132,7 @@ func TestR8_ConcurrentUnpinnedChildInsertIsRefused(t *testing.T) {
 // Blocker 4: a host that claims with ClaimNext and drives the child itself is held to the pin too.
 func TestR8_ManualDriveOfAPinnedChildChecksThePin(t *testing.T) {
 	s := mkQueueStore(t)
-	_, err := s.enqueueSubWorkflow("child-1", "childType", nil, "parent-wf", "sig", 1, "c1", nil, false)
+	_, err := s.enqueueSubWorkflow("child-1", "childType", nil, "parent-wf", "sig", 1, "c1", nil, false, nil)
 	require.NoError(t, err)
 	_, err = s.ClaimNext("host", "childType")
 	require.NoError(t, err)
@@ -256,7 +256,7 @@ func TestR8_AcceptedVersionMigrationIsPersistedBeforeAnyNode(t *testing.T) {
 // A pinned child is still pinned when its store is reopened single-process.
 func TestR8_PinHoldsOnASingleProcessReopen(t *testing.T) {
 	s := mkQueueStore(t)
-	_, err := s.enqueueSubWorkflow("dv-run", "childType", nil, "parent", "sig", 1, "c1", nil, false)
+	_, err := s.enqueueSubWorkflow("dv-run", "childType", nil, "parent", "sig", 1, "c1", nil, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, s.Close())
 	single, err := NewSQLiteStore(s.path)

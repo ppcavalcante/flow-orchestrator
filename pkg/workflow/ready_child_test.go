@@ -264,7 +264,7 @@ func TestReadyChild_ReplayRefusesAForeignRow(t *testing.T) {
 			return err
 		},
 		"another parent, ready child": func(q *rcFix) error {
-			_, err := q.a.enqueueSubWorkflow(q.childID, "child", nil, "another", sig, 1, "", nil, true)
+			_, err := q.a.enqueueSubWorkflow(q.childID, "child", nil, "another", sig, 1, "", nil, true, nil)
 			return err
 		},
 	} {

@@ -96,14 +96,14 @@ func (s *SQLiteStore) Enqueue(workflowID, typ string, input []byte) (queued bool
 // the completion target (DEC-P94-PARENT-ADDRESS-COLUMN). parentID/parentSig must be non-empty (a sub-workflow
 // child by definition has a parent).
 func (s *SQLiteStore) EnqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int) (queued bool, err error) {
-	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "", nil, false)
+	return s.enqueueSubWorkflow(childID, typ, input, parentID, parentSig, depth, "", nil, false, nil)
 }
 
 // enqueueSubWorkflow is EnqueueSubWorkflow with an optional pinned child definition version (M26 R8). A pinned
 // insert enables featureChildVersion in the same transaction — only when it inserted the row — so an M26
 // binary that cannot check pins refuses to open the store from then on.
 func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, parentID, parentSig string, depth int,
-	childVersion string, conds []fenceCond, ready bool) (queued bool, err error) {
+	childVersion string, conds []fenceCond, ready bool, gate func() error) (queued bool, err error) {
 	if !s.dur.mp {
 		return false, fmt.Errorf("%w: EnqueueSubWorkflow requires a multi-process store (WithMultiProcess)", ErrValidation)
 	}
@@ -136,6 +136,11 @@ func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, pare
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
 	// M26 R3: a parent drive enqueues its child only while every condition it runs under still holds.
+	if gate != nil { // M26 R5a-1: the parent drive's lease assurance (checked again before COMMIT)
+		if err := gate(); err != nil {
+			return false, err
+		}
+	}
 	if err := checkCondsLocked(ctx, tx, conds); err != nil {
 		return false, err
 	}
@@ -159,6 +164,11 @@ func (s *SQLiteStore) enqueueSubWorkflow(childID, typ string, input []byte, pare
 	if n == 1 && ready { // M26 R3d-2d: a ready child is bound in its own enqueue — never an ON CONFLICT winner
 		if berr := bindReadyChildLocked(ctx, tx, childID, childVersion != ""); berr != nil {
 			return false, berr
+		}
+	}
+	if gate != nil {
+		if err := gate(); err != nil {
+			return false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {

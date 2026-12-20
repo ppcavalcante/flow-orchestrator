@@ -142,6 +142,22 @@ func (w *Workflow) driveRollback(data *WorkflowData, save func(*WorkflowData) er
 		maxConc = DefaultMaxConcurrency
 	}
 
+	if o := opts.owner; o != nil {
+		var cancel context.CancelCauseFunc
+		ctx = context.WithValue(ctx, driveScopeKey{}, o.scope)
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-o.lost:
+				cancel(o.check())
+			case <-done:
+			}
+		}()
+	}
+
 	out := &sagaOutcome{opts: opts}
 	// §3 / review ph48-F4: a fully-rolled-back run (no Completed compensable node
 	// remains — "rollback complete") needs no drive. Skip the reverse loop and its
@@ -324,6 +340,9 @@ type rollbackOpts struct {
 	// durable) and replaces finishRollback's final save with finalSave.
 	strict    bool
 	finalSave func(*WorkflowData) error
+	// owner, when set, is the drive's lease ownership (M26 R5a-1): checked immediately before each compensation
+	// attempt (a failure stops the pass like a refused admission), and its loss cancels the pass's fresh context.
+	owner *leaseOwnership
 }
 
 // stop records the pass's control stop (the first one wins).
@@ -474,6 +493,20 @@ func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, 
 			// goroutine that runs it. The latch and ctx are rechecked after the (possibly blocking) ownership read: no
 			// attempt starts once the pass stopped or its context ended. Every refusal is recorded (out.stop) before the
 			// coordinator learns the admission's result.
+			if o := out.opts.owner; o != nil {
+				err := o.admit()
+				if err == nil {
+					err = out.stoppedErr()
+				}
+				if err == nil {
+					err = ctx.Err()
+				}
+				if err != nil { // M26 R5a-1: no undo is invoked once the drive lost its lease
+					out.stop(err)
+					admitted <- err
+					return
+				}
+			}
 			if admit := out.opts.admit; admit != nil {
 				err := admit(ctx)
 				if err == nil {

@@ -158,6 +158,9 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	if err != nil {
 		return err
 	}
+	if err := f.checkGuards(); err != nil { // M26 R5a-1: the last authorization before COMMIT
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: commit: %w", ErrIO, err)
 	}

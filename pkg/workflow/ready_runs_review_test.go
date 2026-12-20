@@ -189,7 +189,7 @@ func TestReadyRunsReview1_Pinned(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
 	h := openSharedLeaseStores(t, 2, clk)
 	a, b := h[0], h[1]
-	_, err := a.enqueueSubWorkflow("rw", "job", nil, "parent", "wake", 1, "v1", nil, false)
+	_, err := a.enqueueSubWorkflow("rw", "job", nil, "parent", "wake", 1, "v1", nil, false, nil)
 	require.NoError(t, err)
 	require.NoError(t, rawExec(a, "INSERT INTO ready_runs(workflow_id, capability, bound_at) VALUES ('rw',2,1)"))
 	require.ErrorContains(t, rawExec(a, "INSERT INTO leases(workflow_id,owner_id,expiry,fencing_token,lease_rev) VALUES ('rw','A',12,1,1)"), sqlReadyRunManagedMsg)

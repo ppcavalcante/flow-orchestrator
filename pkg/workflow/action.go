@@ -258,6 +258,12 @@ func (r *RetryableAction) Execute(ctx context.Context, data *WorkflowData) error
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if attempt > 0 {
+			// M26 R5a-1: a retry inside a claimed drive that lost its lease is not invoked.
+			if err := admitGuards(ctx); err != nil {
+				return err
+			}
+		}
 
 		// Execute the action
 		err := r.action.Execute(ctx, data)

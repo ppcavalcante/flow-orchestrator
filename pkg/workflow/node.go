@@ -265,6 +265,11 @@ func (n *Node) execute(ctx context.Context, data *WorkflowData) error {
 		actionData = sealed
 	}
 
+	// The producer's slot check precedes scheduling and tracing. Recheck at invocation.
+	if err := admitGuards(ctx); err != nil {
+		return err
+	}
+
 	// Declared suspension node: it may PARK (return ErrSuspended). A park
 	// bypasses the timeout and retry wrappers entirely — a park is neither a
 	// failure to time-out nor a transient error to retry — and the action sees

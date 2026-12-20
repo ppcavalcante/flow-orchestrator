@@ -205,7 +205,8 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	// cannot forge a low depth to bypass the ceiling. RunNext re-seeds this into the child's drive ctx.
 	childDepth := len(driveStackFrom(ctx)) + 1
 	inserted, err := sqlStore.enqueueSubWorkflow(childID, a.childType, authInput,
-		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth, a.expectedVersion, driveCondsFor(ctx, sqlStore), readyChild)
+		parentData.GetWorkflowID(), completionSignalName(a.nodeName), childDepth, a.expectedVersion, driveCondsFor(ctx, sqlStore), readyChild,
+		func() error { return ownershipGate(ctx) })
 	if err != nil {
 		return fmt.Errorf("queue sub-workflow %q: enqueue child %q: %w", a.nodeName, childID, err)
 	}

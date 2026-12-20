@@ -173,10 +173,16 @@ func (r *queueRun) admit(ctx context.Context) error {
 }
 
 // latchOnFail latches the loss of a queue drive's claim when one of its ownership checks failed — fenced out or
-// unreadable alike (round 1, F1): only a supersession probe may follow. A drive without queue authority is unaffected.
+// unreadable alike (round 1, F1): only a supersession probe may follow. A guarded direct drive also loses authority.
 func (f driveFence) latchOnFail(err error) error {
 	if err != nil && f.queue != nil {
 		f.queue.lost.Store(true)
+	}
+	if err != nil && f.guard != nil {
+		if errors.Is(err, ErrFencedOut) {
+			return f.guard.lose(errLeaseSuperseded)
+		}
+		return f.guard.lose(fmt.Errorf("%w: %w", errLeaseUncertain, err))
 	}
 	return err
 }

@@ -188,7 +188,7 @@ func (w *Workflow) DeliverSignal(sig Signal) error {
 // definition, a retired run or a queue-owned run adds and replaces nothing. Binding, delivery and drive commit
 // separately. A full mailbox can refuse delivery after a fresh binding has committed. In that case the active
 // run is visible through AttemptRuns even though this call started no actions.
-func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
+func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) (err error) {
 	if err := w.preflightReady(); err != nil { // M26 R3: before delivering or claiming anything
 		return err
 	}
@@ -218,7 +218,7 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer finishDriveGrant(ctx, w, release, &err)
 	return w.executeLocked(ctx)
 }
 
