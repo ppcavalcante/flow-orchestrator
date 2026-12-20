@@ -319,16 +319,22 @@ func TestLegacyDebt_InlineChild(t *testing.T) {
 	})
 	// A retried sub node (WithRetries) must not mask the obligation as the cancel's ctx.Err() (review blocker 1).
 	for _, retries := range []int{0, 1} {
-		t.Run(fmt.Sprint("parent-cancel/retries=", retries), func(t *testing.T) { inlineChildParentCancel(t, retries) })
+		t.Run(fmt.Sprint("parent-cancel/retries=", retries), func(t *testing.T) { inlineChildParentCancel(t, retries, false) })
+	}
+	// On a retention store the child's undo runs SQL on the drive context (liveEntry, pinFamily): a cancel watcher
+	// polling every 1ns would cancel it before the undo and hold the run on every reclaim. It settles after ONE.
+	for _, retries := range []int{0, 1} {
+		t.Run(fmt.Sprint("parent-cancel-retained/retries=", retries), func(t *testing.T) { inlineChildParentCancel(t, retries, true) })
 	}
 }
 
 // inlineChildParentCancel: a parent cancel lands while the inline child is compensating, and the child's final save
-// fails. The parent records the child's debt and the reclaim discharges it.
-func inlineChildParentCancel(t *testing.T, retries int) {
+// fails. The parent records the child's debt and the reclaim discharges it. retain runs it on a retention store with
+// B's cancel watcher polling every 1ns; otherwise B's watcher never polls.
+func inlineChildParentCancel(t *testing.T, retries int, retain bool) {
 	ctx := context.Background()
 	id := SubWorkflowChildID("wf", "sub")
-	a, b, drv, clk := legacySagaQueue(t)
+	a, b, drv, clk := legacySagaQueueOn(t, retain)
 	child, undos, started := legacySagaReg(t, true, nil, func() { drv.failBegins.Store(2) })
 	reg := inlineDebtParent(t, child, false, retries)
 	done := make(chan error, 1)
@@ -344,10 +350,17 @@ func inlineChildParentCancel(t *testing.T, retries int) {
 	require.Error(t, <-done)
 	require.Equal(t, DispositionLeftClaimed, first.Disposition)
 	requireDebt(t, a, "wf", true)
+	// B's cancel watcher never polls during its drive (a starved watcher under load, the CI flake): the cancel the
+	// reclaim already read must stop the run by itself, never run the parent node forward and settle it failed.
+	cancelPollIntervalForTest = time.Hour // restored by legacySagaQueue's cleanup
+	if retain {
+		cancelPollIntervalForTest = time.Nanosecond
+	}
 	clk.Advance(6 * time.Second)
 	next, err := RunNextResult(ctx, b, reg, "B")
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, DispositionCancelled, next.Disposition)
+	require.Equal(t, wqCancelled, wqState(t, b, "wf"))
 	cd, err := b.Load(id)
 	require.NoError(t, err)
 	st, _ := cd.GetNodeStatus("a")

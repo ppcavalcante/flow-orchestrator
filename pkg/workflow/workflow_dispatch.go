@@ -315,8 +315,9 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// Execute resumes it via finishRollback and disposeExecErr settles the row exactly as for the original owner
 	// (cancelled for a cancel-triggered rollback; a failure-triggered one stays failed). Terminalizing it here
 	// would skip compensation.
-	if cancelled, cerr := store.isCancelRequested(ctx, item.WorkflowID); cerr == nil && cancelled &&
-		!store.mustFinishRollback(ctx, item.WorkflowID) {
+	cancelled, cerr := store.isCancelRequested(ctx, item.WorkflowID)
+	cancelled = cancelled && cerr == nil
+	if cancelled && !store.mustFinishRollback(ctx, item.WorkflowID) {
 		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionCancelled, 0, false) // token-guarded
 		// A cancelled child is TERMINAL → wake its parent so the parent renders the outcome (INV-01)
 		// and does not park forever (F-P94-02). deliverSubWorkflowCompletion re-reads the now-cancelled
@@ -425,7 +426,11 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	// to a later test's override — a cross-test data race (CI -race, 2026-11-17, TestQueueSubWorkflow_
 	// CancelPropagation vs a watcher left over from the previous test).
 	pollEvery, heartbeatEvery := cancelPollIntervalForTest, leaseHeartbeatIntervalForTest
-	go cancelWatcher(runCtx, cancel, done, store, item.WorkflowID, pollEvery)
+	if !cancelled {
+		// A run cancelled at its claim needs no watcher (executeLocked stops it after its owed undo), and must not
+		// have one: a watcher cancel would refuse the undo's own SQL (a retention store's liveEntry and pinFamily).
+		go cancelWatcher(runCtx, cancel, done, store, item.WorkflowID, pollEvery)
+	}
 	// LEASE HEARTBEAT (2026-09-23 defect D2): leases otherwise renew only on a checkpoint, so ONE node running
 	// longer than the TTL let its lease lapse and a second worker reclaim + re-run it while this one still ran
 	// (fencing blocks the stale checkpoint, not the duplicate external call). Renew for as long as Execute runs;
@@ -452,6 +457,11 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	execCtx := offerDriveFence(withDepthSeed(runCtx, item.Depth), w, claimFence)
 	if item.slot != nil { // an unscheduled run passes nothing; executeLocked masks any slot inherited from ctx
 		execCtx = offerScheduledSlot(execCtx, w, item.slot)
+	}
+	if cancelled {
+		// Driven only to finish an owed rollback: the drive must not run forward, whether or not the watcher has
+		// polled by then (executeLocked stops it after the undo; never cancel runCtx here, the undo needs it).
+		execCtx = context.WithValue(execCtx, cancelledAtClaimKey{}, item.WorkflowID)
 	}
 	if w.hasCompensations() {
 		claim.rollback = &legacyRollback{drive: w}

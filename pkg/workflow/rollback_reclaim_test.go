@@ -177,7 +177,7 @@ func TestRequeuedMidRollback_IsCapGatedAndNotCancelledPending(t *testing.T) {
 
 // Round-5 review blocker: the owner is ALIVE and still compensating (its lease lapsed in the same process), and the
 // replacement C waits for its in-process drive lock. C's cancel watcher (the run is cancel-requested) aborted that
-// wait, and disposeExecErr took the context.Canceled for a finished cancel: it settled the run cancelled and freed
+// wait (since M26 R5 a run cancelled at its claim runs no watcher; the test interrupts C with a caller cancel), and disposeExecErr took the context.Canceled for a finished cancel: it settled the run cancelled and freed
 // its key mid-compensation. Now an unfinished rollback is never settled by a drive that did not finish it.
 func TestMidRollback_ReplacementInterruptedWhileWaitingDoesNotSettle(t *testing.T) {
 	for _, requeue := range []bool{false, true} {
@@ -194,10 +194,16 @@ func TestMidRollback_ReplacementInterruptedWhileWaitingDoesNotSettle(t *testing.
 				require.True(t, ok)
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			// The run was cancelled before C's claim, so C runs no cancel watcher: a caller cancel (a shutdown)
+			// interrupts its wait instead.
+			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			time.AfterFunc(200*time.Millisecond, cancel)
+			began := time.Now()
 			ran, err := RunNext(ctx, c, reg, "C")
 			require.ErrorIs(t, err, context.Canceled, "C gave up waiting for the lock")
+			require.GreaterOrEqual(t, time.Since(began), 150*time.Millisecond,
+				"C waited on the lock until the caller cancelled (no watcher released it early)")
 			require.True(t, ran)
 			require.Equal(t, wqClaimed, wqState(t, c, "wf"), "not settled: the rollback is unfinished")
 			require.EqualValues(t, 1, compCalls.Load(), "only A's (still running) compensation")

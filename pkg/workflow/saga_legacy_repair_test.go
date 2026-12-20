@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,6 +75,12 @@ func (c *beginFailConn) QueryContext(ctx context.Context, query string, args []d
 // "saga" and returns the handles, the driver and the clock. No heartbeat renews a lease (a lapse is the clock's).
 func legacySagaQueue(t *testing.T) (a, b *SQLiteStore, drv *beginFailDriver, clk *FakeClock) {
 	t.Helper()
+	return legacySagaQueueOn(t, false)
+}
+
+// legacySagaQueueOn is legacySagaQueue, on a store with retention enabled before its first open when retain is set.
+func legacySagaQueueOn(t *testing.T, retain bool) (a, b *SQLiteStore, drv *beginFailDriver, clk *FakeClock) {
+	t.Helper()
 	oldHB, oldPoll := leaseHeartbeatIntervalForTest, cancelPollIntervalForTest
 	leaseHeartbeatIntervalForTest, cancelPollIntervalForTest = time.Hour, 5*time.Millisecond
 	t.Cleanup(func() { leaseHeartbeatIntervalForTest, cancelPollIntervalForTest = oldHB, oldPoll })
@@ -81,7 +88,21 @@ func legacySagaQueue(t *testing.T) (a, b *SQLiteStore, drv *beginFailDriver, clk
 	name := fmt.Sprintf("legacyrb%p", drv)
 	sql.Register(name, drv)
 	clk = NewFakeClock(time.Unix(1000, 0))
-	ss := openSharedLeaseStores(t, 2, clk, withSQLiteDriverName(name))
+	var ss []*SQLiteStore
+	if retain {
+		path := filepath.Join(t.TempDir(), "retained.db")
+		_, err := enableRetention(t.Context(), path, retentionPolicy{})
+		require.NoError(t, err)
+		for range 2 {
+			s, err := NewSQLiteStore(path, WithMultiProcess(), withSQLiteClock(clk), withSQLiteLeaseTTL(5*time.Second),
+				withSQLiteDriverName(name))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = s.Close() }) //nolint:errcheck // cleanup
+			ss = append(ss, s)
+		}
+	} else {
+		ss = openSharedLeaseStores(t, 2, clk, withSQLiteDriverName(name))
+	}
 	_, err := ss[0].Enqueue("wf", "saga", nil)
 	require.NoError(t, err)
 	return ss[0], ss[1], drv, clk
@@ -201,6 +222,36 @@ func TestLegacyRepair_FinalSaveFailsUnderCancel_Dispatch(t *testing.T) {
 	require.True(t, ran)
 	require.ErrorIs(t, err, ErrRolledBack)
 	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, wqCancelled, wqState(t, b, "wf"))
+	require.EqualValues(t, 2, comps.Load())
+	require.Equal(t, Compensated, journalStatus(t, b, "a"))
+}
+
+// (b) under an operator cancel on a store with retention: the reclaim is driven although its cancel was requested
+// before the claim, and must still finish the rollback and settle cancelled. A drive context cancelled at the claim
+// was refused by retention's entry checks before finishRollback, leaving the run claimed on every reclaim. This
+// guards against cancelling the drive context early (335007f); it does not bite executeLocked's cancelled-at-claim
+// check (a rolling-back run returns before it): TestLegacyDebt_InlineChild/parent-cancel does.
+func TestLegacyRepair_FinalSaveFailsUnderCancel_Retained(t *testing.T) {
+	a, b, drv, clk := legacySagaQueueOn(t, true)
+	reg, comps, started := legacySagaReg(t, true, nil, func() { drv.failBegins.Store(2) })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunNext(context.Background(), a, reg, "A")
+		done <- err
+	}()
+	<-started
+	_, err := a.CancelRunning("wf")
+	require.NoError(t, err)
+	require.ErrorContains(t, <-done, "failed to save rollback state")
+	require.Equal(t, wqClaimed, wqState(t, a, "wf"))
+
+	clk.Advance(6 * time.Second)
+	next, err := RunNextResult(context.Background(), b, reg, "B")
+	require.ErrorIs(t, err, ErrRolledBack)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, DispositionCancelled, next.Disposition)
 	require.Equal(t, wqCancelled, wqState(t, b, "wf"))
 	require.EqualValues(t, 2, comps.Load())
 	require.Equal(t, Compensated, journalStatus(t, b, "a"))

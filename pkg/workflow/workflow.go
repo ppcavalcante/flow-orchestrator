@@ -922,6 +922,13 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	if data.IsRollingBack() {
 		return owesChild(data, w.finishRollback(ctx, data, nil, save))
 	}
+	if id, _ := ctx.Value(cancelledAtClaimKey{}).(string); id == w.WorkflowID { //nolint:errcheck // absent unless dispatch set it
+		// M26 R5: dispatch drove a run already cancelled at its claim only to finish owed undo (done above). Run
+		// forward exactly as if the cancel watcher had fired now: the drive stops at level 0 and the cancel settles it.
+		fwd, stop := context.WithCancel(ctx)
+		stop()
+		ctx = fwd
+	}
 	if w.dag.mode == DurableReadyNodes {
 		err := w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
 		if err == nil && fence.family != nil {
@@ -1172,6 +1179,10 @@ func (w *Workflow) rollBackAfter(ctx context.Context, data *WorkflowData, err er
 	// the original err (`cause`) on a fully-clean rollback.
 	return w.finishRollback(ctx, data, err, save)
 }
+
+// cancelledAtClaimKey carries the ID of a run dispatch drove although its cancel was already requested at the claim
+// (it owed a rollback): executeLocked never runs that run forward (M26 R5).
+type cancelledAtClaimKey struct{}
 
 // undoOnlyKey marks a child drive started by dischargeChildDebt: it may finish owed undo, never run forward (M26 R5).
 type undoOnlyKey struct{}
