@@ -380,6 +380,9 @@ func (s *SQLiteStore) EnqueueOrJoin(ctx context.Context, a Admission) (Admission
 		return AdmissionResult{}, classifyTxErr("admission receipt lookup", err)
 	}
 
+	if err := s.liveLocked(ctx, tx, a.WorkflowID, false); err != nil {
+		return AdmissionResult{}, err
+	}
 	if err := refuseDirect(ctx, tx, a.WorkflowID); err != nil {
 		return AdmissionResult{}, err
 	}
@@ -421,7 +424,11 @@ func (s *SQLiteStore) EnqueueOrJoin(ctx context.Context, a Admission) (Admission
 	if res.Created {
 		created = 1
 	}
-	if _, rerr := tx.ExecContext(ctx,
+	if s.retention {
+		if err := execOneRow(ctx, tx, "retained admission", `INSERT INTO admission_receipts(request_id, fingerprint, workflow_id, created, committed_at, proposed_id) VALUES (?,?,?,?,?,?)`, a.RequestID, fp, res.WorkflowID, created, unixNanoNow(), a.WorkflowID); err != nil {
+			return AdmissionResult{}, err
+		}
+	} else if _, rerr := tx.ExecContext(ctx,
 		`INSERT INTO admission_receipts(request_id, fingerprint, workflow_id, created, committed_at) VALUES (?,?,?,?,?)`,
 		a.RequestID, fp, res.WorkflowID, created, unixNanoNow()); rerr != nil {
 		return AdmissionResult{}, classifyTxErr("admission receipt", rerr)

@@ -147,6 +147,9 @@ func TestRetention_CancelReleaseOwner(t *testing.T) {
 		require.Equal(t, want, ok)
 	}
 	check(true)
+	// Isolate the publication join by forging a same-token transfer.
+	_, err = s.db.Exec("DROP TRIGGER trg_retired_lease_transfer")
+	require.NoError(t, err)
 	_, err = s.db.Exec("UPDATE leases SET owner_id='other',lease_rev=lease_rev+1 WHERE workflow_id='item'")
 	require.NoError(t, err)
 	check(false)

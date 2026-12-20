@@ -26,7 +26,7 @@ func TestRetention_Census(t *testing.T) {
 		require.NoError(t, rows.Scan(&table))
 		switch table {
 		case "engine_features", "durability_barrier", "schedules", "schedule_registry", "store_identity", "type_policies",
-			"retention_families", "retention_legacy", "retention_policy", "family_members", "family_manifest", "family_delivery", "family_terminals", "member_terminals":
+			"retention_scope", "retention_clock", "retention_expiry", "retired_ids", "retention_families", "retention_legacy", "retention_policy", "family_members", "family_manifest", "family_delivery", "family_terminals", "member_terminals":
 			continue
 		}
 		tables = append(tables, table)
@@ -37,7 +37,7 @@ func TestRetention_Census(t *testing.T) {
 	// Pin every column, including excluded tables and secondary keys.
 	// A new reference (like work_queue.parent_id) needs explicit review.
 	for table, expected := range map[string]string{
-		"admission_receipts":  "request_id,fingerprint,workflow_id,created,committed_at",
+		"admission_receipts":  "request_id,fingerprint,workflow_id,created,committed_at,proposed_id",
 		"attempt_events":      "seq,workflow_id,node_name,attempt,remaining,kind,reason,code,at,next_eligible,elapsed,elapsed_known",
 		"attempt_resolutions": "workflow_id,node_name,attempt,generation,decision,key,requested_at,state,applied_seq",
 		"attempt_runs":        "workflow_id,generation,queued,digest,active,committed_rev,removed_through,bound_at,node_count,manifest",
@@ -52,16 +52,20 @@ func TestRetention_Census(t *testing.T) {
 		"family_delivery":     "child,parent,generation,child_proof,parent_proof",
 		"family_manifest":     "root,generation,ordinal,id,parent,kind,edge,branch",
 		"family_members":      "id,root,generation,parent,kind,edge,branch,epoch,active,pin_handle,pin_owner,pin_token,pin_source,pin_grant",
-		"family_terminals":    "seq,root,generation,family_rev,proof,journal_rev,epoch,terminal_at,retain_until,promised_ns,policy_rev",
+		"family_terminals":    "seq,root,generation,family_rev,proof,journal_rev,epoch,terminal_at,retain_until,promised_ns,policy_rev,clock_epoch,sighted_at",
 		"journal_revs":        "workflow_id,rev",
 		"leases":              "workflow_id,owner_id,expiry,fencing_token,lease_rev,ready_rev",
-		"member_terminals":    "proof,id,root,generation,epoch,journal_rev,authority,outcome,lease_token,receipt,queue_rev,direct_gen,pin_nonce,drained_epoch,attempt_gen,rollback,trigger_cause,terminal_at",
+		"member_terminals":    "proof,id,root,generation,epoch,journal_rev,authority,outcome,lease_token,receipt,queue_rev,direct_gen,pin_nonce,drained_epoch,attempt_gen,rollback,trigger_cause,terminal_at,undo_nodes,clock_epoch",
 		"node_attempts":       "workflow_id,node_name,policy_version,max_attempts,used,reserved,gen,state,decided_at,delay,next_eligible,rebased_for,last_seq,removed_through",
 		"nodes":               "workflow_id,node_name,status,output,has_output",
 		"ready_runs":          "workflow_id,capability,compensable,halted,bound_at,retry",
 		"retention_families":  "root,generation,member_count,family_rev,blocked,promised_ns,retain_until",
+		"retention_scope":     "id,generation,seq,proof,journal_rev",
+		"retention_clock":     "singleton,instance,cursor_key,epoch,suspended,confirmed,high,process,base",
+		"retention_expiry":    "seq,id,generation,terminal_at,promised_ns,retain_until,gc_open",
+		"retired_ids":         "id,generation,journal_rev",
 		"retention_legacy":    "id",
-		"retention_policy":    "singleton,cutover_token,min_ns,receipt_ns,step_ns,rev",
+		"retention_policy":    "singleton,cutover_token,token_floor,min_ns,receipt_ns,step_ns,rev",
 		"schedule_decisions":  "schedule_id,sequence,generation,slot,reason,consumes,workflow_id,observed_at,next",
 		"schedule_registry":   "schedule_id,last_generation,last_sequence",
 		"schedules":           "id,kind,spec,target_type,next_fire_time,missed_policy,paused,created_at,updated_at,input,business_key,generation,revision,spec_digest,first_fire",
@@ -85,10 +89,34 @@ func TestRetention_Census(t *testing.T) {
 			require.Contains(t, ddl, "DELETE FROM member_terminals WHERE id=")
 		}
 	}
+	// Every source including the second queue edge needs all three guards.
+	for _, table := range tables {
+		key := "workflow_id"
+		if table == "workflows" {
+			key = "id"
+		}
+		keys := []string{key}
+		if table == "work_queue" {
+			keys = append(keys, "parent_id")
+		}
+		for _, k := range keys {
+			for _, op := range []string{"INSERT", "UPDATE", "DELETE"} {
+				var ddl string
+				name := fmt.Sprintf("trg_retired_%s_%s_%s", table, k, op)
+				require.NoError(t, s.db.QueryRow("SELECT sql FROM sqlite_schema WHERE name=? AND tbl_name=?", name, table).Scan(&ddl), name)
+				require.Contains(t, ddl, "BEFORE "+op+" ON "+table)
+				require.Contains(t, ddl, "FROM retired_ids")
+			}
+		}
+	}
 	// Independently check the per-drive funnels. Count call sites, including
 	// Tick's two paths. Detect a new entry or a lost hook even if that route
 	// was not reached by today's behavioral tests.
 	calls := map[string][]string{
+		"retentionPage":      {"PruneTerminal", "ExpireReceipts"},
+		"enableRetention":    {"EnableRetention"},
+		"confirmClock":       {"ConfirmClock"},
+		"commitStep":         {"sweep"},
 		"finishDriveGrant":   {"Execute", "ExecuteResumable", "DeliverAndResume", "deliverAndResumeDurable", "RepairDeferred", "Tick"},
 		"acquireDrive":       {"Execute", "ExecuteResumable", "DeliverAndResume", "deliverAndResumeDurable", "RepairDeferred", "Tick"},
 		"executeLocked":      {"Execute", "ExecuteResumable", "DeliverAndResume", "deliverAndResumeDurable", "Tick", "Tick"},

@@ -206,16 +206,16 @@ func installDirectSchemaIn(ctx context.Context, tx *sql.Conn) error {
 		return err
 	}
 	var err error
-	var enabled, bound bool
+	var enabled, bound, scoped bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine_features WHERE name=?),
- EXISTS(SELECT 1 FROM direct_drives)`, featureDirectDrive).Scan(&enabled, &bound); err != nil {
+ EXISTS(SELECT 1 FROM direct_drives), EXISTS(SELECT 1 FROM engine_features WHERE name=?)`, featureDirectDrive, featureRetention).Scan(&enabled, &bound, &scoped); err != nil {
 		return err
 	}
 	if bound && !enabled {
 		return errDirectCorrupt
 	}
 	if enabled {
-		if err = installDirectGuards(ctx, tx); err != nil {
+		if err = installDirectGuards(ctx, tx, scoped); err != nil {
 			return err
 		}
 	}
@@ -226,8 +226,11 @@ func installDirectSchemaIn(ctx context.Context, tx *sql.Conn) error {
 // lock as freshness, the feature bit and membership. Old connections see
 // SQLite's schema change before they can write. Check the actual definition,
 // since IF NOT EXISTS accepts a same-name trigger with a different body.
-func installDirectGuards(ctx context.Context, q directSQL) error {
+func installDirectGuards(ctx context.Context, q directSQL, scoped bool) error {
 	for _, ddl := range directGuards() {
+		if scoped {
+			ddl = scopedDirectGuard(ddl)
+		}
 		if _, err := q.ExecContext(ctx, ddl); err != nil {
 			return classifyTxErr("install direct guard", err)
 		}

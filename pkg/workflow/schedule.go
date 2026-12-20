@@ -572,6 +572,13 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 			runID, runID).Scan(&taken); qerr != nil {
 			return false, classifyTxErr("fire run id collision check", qerr)
 		}
+		if s.retention {
+			if err := liveID(ctx, tx, runID); errors.Is(err, errRetiredID) {
+				taken++
+			} else if err != nil {
+				return false, err
+			}
+		}
 		if taken > 0 {
 			return quarantine(SlotDuplicate, runID,
 				fmt.Errorf("%w: schedule %q paused: its run id %q is already used by another workflow", ErrSchedule, id, runID))

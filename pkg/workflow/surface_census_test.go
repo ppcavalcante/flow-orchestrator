@@ -252,6 +252,37 @@ var surfaceCensus = map[string]censusEntry{
 	"Workflow.WithRollbackTimeout()":     {sanctioned, "config setter"},
 	"Workflow.WithWorkflowID()":          {sanctioned, "config setter"},
 
+	// M26 R7e covers the maintenance types and the exports in retention files.
+	"SQLiteStore.PruneTerminal()":      {sanctioned, "M26 R7e bounded explicit family retirement"},
+	"SQLiteStore.ExpireReceipts()":     {sanctioned, "M26 R7e separate bounded receipt expiry"},
+	"SQLiteStore.ConfirmClock()":       {sanctioned, "M26 R7e explicit time attestation"},
+	"EnableRetention":                  {sanctioned, "M26 R7e offline activation"},
+	"ErrRetiredID":                     {sanctioned, "M26 R7e permanent ID refusal"},
+	"ErrRetentionClock":                {sanctioned, "M26 R7e suspended clock"},
+	"ErrRetentionDisabled":             {sanctioned, "M26 R7e store requires explicit activation"},
+	"ErrPruneCursor":                   {sanctioned, "M26 R7e restart an invalid sweep"},
+	"RetentionPolicy.MinRetention":     {sanctioned, "M26 R7e activation floor"},
+	"RetentionPolicy.ReceiptRetention": {sanctioned, "M26 R7e receipt replay floor"},
+	"RetentionPolicy.MaxClockStep":     {sanctioned, "M26 R7e maximum cumulative clock skew"},
+	"PruneOptions.FinishedBefore":      {sanctioned, "M26 R7e exclusive cutoff"},
+	"PruneOptions.ReplayWindow":        {sanctioned, "M26 R7e extend the replay promise"},
+	"PruneOptions.MaxFamilies":         {sanctioned, "M26 R7e candidate budget"},
+	"PruneOptions.MaxRows":             {sanctioned, "M26 R7e mutation budget"},
+	"PruneOptions.Cursor":              {sanctioned, "M26 R7e authenticated continuation"},
+	"PruneOptions.DryRun":              {sanctioned, "M26 R7e read-only estimate"},
+	"PruneResult.Examined":             {sanctioned, "M26 R7e root count"},
+	"PruneResult.Families":             {sanctioned, "M26 R7e retired roots"},
+	"PruneResult.Rows":                 {sanctioned, "M26 R7e affected rows"},
+	"PruneResult.Skipped":              {sanctioned, "M26 R7e oversized or invalid roots"},
+	"PruneResult.NextCursor":           {sanctioned, "M26 R7e authenticated continuation"},
+	"PruneResult.More":                 {sanctioned, "M26 R7e scan continuation indicator"},
+	"ReceiptExpiryResult.Examined":     {sanctioned, "M26 R7e winner count"},
+	"ReceiptExpiryResult.Receipts":     {sanctioned, "M26 R7e expired receipts"},
+	"ReceiptExpiryResult.Rows":         {sanctioned, "M26 R7e affected rows"},
+	"ReceiptExpiryResult.Skipped":      {sanctioned, "M26 R7e invalid winners"},
+	"ReceiptExpiryResult.NextCursor":   {sanctioned, "M26 R7e authenticated continuation"},
+	"ReceiptExpiryResult.More":         {sanctioned, "M26 R7e scan continuation indicator"},
+
 	// ── The four DECLARED park constructors ────────────────────────────────────────
 	// F117-DEC-01 established that all four have ZERO non-test callers: the builder is
 	// the only production path and it mints via NewNodeWithCapacity. That is the same
@@ -290,7 +321,7 @@ func censusKey(typeName, member string, isMethod bool) string {
 	return typeName + "." + member
 }
 
-// censusTypes are the three types whose surface this phase seals.
+// censusTypes includes the graph seal and the M26 R7e maintenance records.
 //
 // THE FOURTH CEILING (F-117-ARCH-12), beside the three recorded on the guard below.
 // This map names the TYPES; what used to go wrong was the rule that decided which
@@ -323,10 +354,10 @@ func censusKey(typeName, member string, isMethod bool) string {
 // rather than pending, so the pending count stayed 0 and the floor stayed 34. Recorded
 // because the next widening may not be so lucky, and because "we were allowed to raise
 // it and did not have to" is a materially different fact from "it did not rise".
-var censusTypes = map[string]bool{"Node": true, "DAG": true, "Workflow": true}
+var censusTypes = map[string]bool{"Node": true, "DAG": true, "Workflow": true, "RetentionPolicy": true, "PruneOptions": true, "PruneResult": true, "ReceiptExpiryResult": true}
 
 // sweepExportedSurface parses every non-test .go file in dir and returns the exported
-// surface of the three tracked types: their exported fields, their exported methods, and
+// surface of the tracked types and retention operations: their exported fields, their exported methods, and
 // the package-level constructors that mint them.
 func sweepExportedSurface(t *testing.T, dir string) map[string]string {
 	t.Helper()
@@ -348,12 +379,32 @@ func sweepExportedSurface(t *testing.T, dir string) map[string]string {
 		require.NoError(t, perr, "parsing %s", f)
 		parsed++
 
+		retention := strings.HasPrefix(filepath.Base(f), "retention_")
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
 				collectStructFields(d, out)
+				if retention {
+					for _, spec := range d.Specs {
+						if v, ok := spec.(*ast.ValueSpec); ok {
+							for _, n := range v.Names {
+								if n.IsExported() {
+									out[n.Name] = "maintenance value"
+								}
+							}
+						}
+					}
+				}
 			case *ast.FuncDecl:
 				collectFunc(d, out)
+				// ConfirmClock has no tracked argument or result.
+				if retention && d.Name.IsExported() {
+					key := d.Name.Name
+					if d.Recv != nil {
+						key = censusKey(bareTypeName(d.Recv.List[0].Type), key, true)
+					}
+					out[key] = "maintenance entry"
+				}
 			}
 		}
 	}
@@ -534,8 +585,8 @@ func TestSurfaceCensus_ExportedSurfaceIsClassified(t *testing.T) {
 	sort.Strings(stale)
 
 	require.Empty(t, unclassified,
-		"UNCLASSIFIED exported identifier(s) on Node/DAG/Workflow: %v\n"+
-			"Every exported member of these three types must be classified SANCTIONED, SEALED or DELETED "+
+		"UNCLASSIFIED exported identifier(s) on tracked types: %v\n"+
+			"Every tracked export must be classified SANCTIONED, SEALED or DELETED "+
 			"in surfaceCensus (SEAL-08 / T1b). Regenerate with -update-census, then classify each new "+
 			"entry deliberately — an exported identifier that nobody decided to export is exactly what "+
 			"this phase exists to prevent.", unclassified)
@@ -640,7 +691,7 @@ func TestSurfaceCensus_RemembersWhatItSealed(t *testing.T) {
 //	A resurrect a DELETED symbol (re-add Node.AddDependency)
 //	  -> "RESURRECTED identifier(s): [Node.AddDependency() (method, recorded as DELETED)]"
 //	B a NEW exported identifier arrives (add DAG.NewlyExportedThing)
-//	  -> "UNCLASSIFIED exported identifier(s) on Node/DAG/Workflow: [DAG.NewlyExportedThing() (method)]"
+//	  -> "UNCLASSIFIED exported identifier(s) on tracked types: [DAG.NewlyExportedThing() (method)]"
 //	C revert a disposition to PENDING (NewDAG sealed -> pending)
 //	  -> reds as "STALE census entr(ies): [NewDAG]", NOT via this ceiling. Recorded as
 //	     measured rather than as expected: with the symbol already unexported, a pending

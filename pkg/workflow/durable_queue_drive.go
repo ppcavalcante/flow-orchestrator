@@ -234,7 +234,7 @@ func (s *SQLiteStore) admitQueuedDurable(id string, f driveFence) (cancel bool, 
 		return false, classifyTxErr("queued admission begin", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // read-only
-	if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
+	if err := s.checkLiveCondsLocked(ctx, tx, f.conds); err != nil {
 		return false, err
 	}
 	if err := checkExactClaimLocked(ctx, tx, id, f.queue.claim); err != nil {

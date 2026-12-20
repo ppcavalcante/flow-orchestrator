@@ -74,6 +74,11 @@ func (g deliveryGuard) sql(id string) (string, []any) {
 // with nothing written. A delivery that commits before the run is bound stands (a same-id replacement included), even
 // when DeliverAndResume's drive is then refused — delivery and drive are independent steps.
 func (s *SQLiteStore) deliverSignal(workflowID string, sig Signal, refuseManaged bool) error {
+	// Reject late mail before calling a payload marshaler. writeSignal
+	// checks again after encoding and the trigger orders competing writers.
+	if err := s.liveEntry(context.Background(), workflowID, false); err != nil {
+		return err
+	}
 	payloadStr, err := prepareSignal(workflowID, sig)
 	if err != nil {
 		return err
@@ -119,6 +124,9 @@ func (s *SQLiteStore) writeSignal(workflowID string, sig Signal, payloadStr stri
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.liveLocked(ctx, s.db, workflowID, false); err != nil {
+		return err
+	}
 
 	// Entry-count axis (F1): refuse a delivery that would leave the mailbox holding more rows than
 	// TakeSignals will accept. Before this the write side had no bound at all, so every DeliverSignal
@@ -167,6 +175,9 @@ func (s *SQLiteStore) writeSignal(workflowID string, sig Signal, payloadStr stri
 	query := signalInsertHead + guard + signalInsertTail //nolint:gosec // G202: guard is one of deliveryGuard.sql's fixed, placeholder-only fragments
 	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
+		if strings.Contains(err.Error(), sqlRetiredID) {
+			return errRetiredID
+		}
 		if strings.Contains(err.Error(), sqlDirectBound) {
 			return errDirectDriveBound
 		}
@@ -233,6 +244,9 @@ func (s *SQLiteStore) TakeSignals(workflowID string) ([]Signal, error) {
 	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.liveLocked(ctx, s.db, workflowID, false); err != nil {
+		return nil, err
+	}
 
 	// F37 cap FIRST (under the same lock — no TOCTOU): count the un-acked entries; reject over-cap
 	// before allocating/iterating. Mirrors the file/InMemory stores' element-count guard.
@@ -323,7 +337,7 @@ func (s *SQLiteStore) ackSignalsBound(workflowID string, ids []string, f driveFe
 // an absent ID is a 0-row delete, not an error. Called ONLY after the consuming node's Completed
 // status is durably checkpointed (the take→apply→Completed→checkpoint→ack ordering, D37-04).
 func (s *SQLiteStore) AckSignals(workflowID string, ids []string) error {
-	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+	if err := s.rawEntry(context.Background(), workflowID); err != nil {
 		return err
 	}
 	if err := validateWorkflowID(workflowID); err != nil {
@@ -348,6 +362,9 @@ func (s *SQLiteStore) AckSignals(workflowID string, ids []string) error {
 		return classifyTxErr("ack signals begin", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after Commit
+	if err := s.liveLocked(ctx, tx, workflowID, false); err != nil {
+		return err
+	}
 	if err := refuseReadyManaged(ctx, tx, "ack signals", workflowID); err != nil {
 		return err
 	}

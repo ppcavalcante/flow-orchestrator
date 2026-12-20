@@ -53,12 +53,15 @@ func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOp
 	if !ok || s == nil {
 		return nil, fmt.Errorf("%w: prepared drives need a concrete SQLiteStore", ErrValidation)
 	}
-	// Settlement is immutable. It can be observed even if today's graph
-	// has changed. Check the entire reference before returning anything.
+	// A terminal replay remains readable after retirement or a definition change.
+	// Check the entire reference before returning anything.
 	if st, err := s.driveStatus(ctx, ref); err != nil {
 		return nil, err
 	} else if st.Terminal {
 		return &directOpening{store: s, status: st, unlock: func() {}}, nil
+	}
+	if err := s.liveEntry(ctx, ref.WorkflowID, false); err != nil {
+		return nil, err
 	}
 	if err := w.checkGraph(); err != nil {
 		return nil, err
@@ -224,8 +227,8 @@ func (o *directOpening) nextDirectToken(ctx context.Context, q directDB, owner s
 		if o.status.Epoch != 0 {
 			return errDirectCorrupt
 		}
-		o.auth.token = 1
-		return nil
+		o.auth.token, err = o.store.firstToken(ctx, q)
+		return err
 	}
 	if err != nil {
 		return classifyTxErr("verify prior prepared lease", err)
@@ -265,7 +268,7 @@ func (o *directOpening) observeGrant(ctx context.Context, q rowQuerier, rev *dir
 		writer, journal = rev.writer, rev.journal
 	}
 	var stop int64
-	err := q.QueryRowContext(ctx, `SELECT coalesce(d.stop_trigger,0) FROM direct_drives d
+	query := `SELECT coalesce(d.stop_trigger,0) FROM direct_drives d
  JOIN direct_pin_receipts p USING(workflow_id) JOIN store_identity i ON i.store_id=d.store_id
  JOIN drive_namespace n USING(workflow_id)
  WHERE d.workflow_id=?1 AND d.generation=?2 AND d.store_id=?3 AND d.active_epoch=?4 AND d.epoch=?4
@@ -275,7 +278,11 @@ func (o *directOpening) observeGrant(ctx context.Context, q rowQuerier, rev *dir
  AND EXISTS(SELECT 1 FROM engine_features WHERE name='direct_drive.v1')
  AND ((d.mode=1 AND NOT EXISTS(SELECT 1 FROM leases WHERE workflow_id=?1))
  OR (d.mode=2 AND d.active_owner=?10 AND d.active_token=?11 AND EXISTS
- (SELECT 1 FROM leases WHERE workflow_id=?1 AND owner_id=?10 AND fencing_token=?11)))`,
+ (SELECT 1 FROM leases WHERE workflow_id=?1 AND owner_id=?10 AND fencing_token=?11)))`
+	if o.store.retention {
+		query += " AND NOT EXISTS(SELECT 1 FROM retired_ids WHERE id=d.workflow_id)"
+	}
+	err := q.QueryRowContext(ctx, query,
 		a.ref.WorkflowID, a.ref.Generation, a.ref.StoreID[:], a.epoch, o.nonce[:], []byte(a.digest), 1+boolToInt(o.store.dur.mp), writer, journal, a.owner, a.token).Scan(&stop)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrFencedOut

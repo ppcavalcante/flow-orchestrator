@@ -230,11 +230,14 @@ func (s *SQLiteStore) prepareDrive(id string, f driveFence) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ctx := context.Background()
+	if err := s.liveLocked(ctx, s.db, id, true); err != nil {
+		return err
+	}
 	if s.dur.strict {
 		return nil
 	}
 	if f.bound {
-		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
+		if err := s.checkLiveCondsLocked(ctx, s.db, f.conds); err != nil {
 			return f.latchOnFail(err)
 		}
 	}
@@ -273,7 +276,7 @@ func (s *SQLiteStore) barrierBeforeCommitLocked(ctx context.Context, id string, 
 	if f.bound {
 		// A superseded drive learns it here, not after paying a barrier that may fail and hide the takeover (a
 		// rollback would then compensate one more level for a workflow it no longer owns).
-		if err := checkCondsLocked(ctx, s.db, f.conds); err != nil {
+		if err := s.checkLiveCondsLocked(ctx, s.db, f.conds); err != nil {
 			return f.latchOnFail(err)
 		}
 	}

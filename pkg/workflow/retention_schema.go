@@ -33,6 +33,7 @@ func retentionDDL() []string {
 	ddl := []string{
 		`CREATE TABLE retention_policy(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1), cutover_token INTEGER NOT NULL CHECK(cutover_token>=0),
+ token_floor INTEGER NOT NULL CHECK(token_floor>=cutover_token),
  min_ns INTEGER NOT NULL CHECK(min_ns>=86400000000000),
  receipt_ns INTEGER NOT NULL CHECK(receipt_ns>=min_ns),
  step_ns INTEGER NOT NULL CHECK(step_ns>0), rev INTEGER NOT NULL DEFAULT 1 CHECK(rev>0)
@@ -47,7 +48,9 @@ func retentionDDL() []string {
  BEGIN SELECT RAISE(ABORT,'retention is permanent'); END`,
 		`CREATE TRIGGER trg_retention_policy BEFORE UPDATE ON retention_policy
  WHEN NEW.min_ns<OLD.min_ns OR NEW.receipt_ns<OLD.receipt_ns OR NEW.step_ns<>OLD.step_ns
- OR NEW.cutover_token<>OLD.cutover_token OR NEW.rev<>OLD.rev+1
+ OR NEW.token_floor<OLD.token_floor OR NEW.cutover_token<>OLD.cutover_token
+ OR (NEW.rev<>OLD.rev+1 AND NOT (NEW.rev=OLD.rev AND NEW.token_floor>=OLD.token_floor
+ AND NEW.min_ns=OLD.min_ns AND NEW.receipt_ns=OLD.receipt_ns))
  BEGIN SELECT RAISE(ABORT,'invalid retention policy change'); END`,
 		`CREATE TABLE retention_legacy(id TEXT PRIMARY KEY) STRICT, WITHOUT ROWID`,
 		`CREATE TABLE retention_families(
@@ -76,7 +79,7 @@ func retentionDDL() []string {
  PRIMARY KEY(root,ordinal)
 ) STRICT, WITHOUT ROWID`,
 		`CREATE TRIGGER trg_retention_join BEFORE INSERT ON family_members
- WHEN EXISTS(SELECT 1 FROM retention_legacy WHERE id=NEW.id)
+ WHEN EXISTS(SELECT 1 FROM retired_ids WHERE id=NEW.id OR id=NEW.parent) OR EXISTS(SELECT 1 FROM retention_legacy WHERE id=NEW.id)
  OR EXISTS(SELECT 1 FROM family_members WHERE id=NEW.id)
  OR NOT EXISTS(SELECT 1 FROM retention_families f WHERE f.root=NEW.root AND f.generation=NEW.generation
  AND ((NEW.root=NEW.id AND f.member_count=0) OR (NEW.root<>NEW.id AND EXISTS(
@@ -149,5 +152,7 @@ func retentionDDL() []string {
  BEGIN UPDATE family_members SET active=0,pin_handle=NULL,pin_owner=NULL,pin_token=NULL,pin_source=NULL,pin_grant=NULL
  WHERE active=1 AND ((id=NEW.workflow_id AND pin_token<NEW.fencing_token) OR (pin_source=NEW.workflow_id AND pin_grant<NEW.fencing_token)); END`, op[:6], op))
 	}
-	return append(ddl, terminalDDL()...)
+	ddl = append(ddl, terminalDDL()...)
+	ddl = append(ddl, purgeDDL()...)
+	return append(ddl, retirementDDL()...)
 }

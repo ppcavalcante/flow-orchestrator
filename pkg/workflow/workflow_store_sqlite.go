@@ -219,6 +219,7 @@ const (
 type SQLiteStore struct {
 	familyHandle    string
 	familyPins      map[string]*familyPin // live local epochs, under mu, allocated only on first pin
+	pruneHook       func(bool)            // test only, called before and after the family commit
 	retention       bool                  // immutable for this handle
 	unlockRetention func()
 	db              *sql.DB
@@ -569,7 +570,7 @@ func (s *SQLiteStore) Close() error {
 // serializes the SQL, so mu adds ~zero contention.
 func (s *SQLiteStore) Save(data *WorkflowData) error {
 	if data != nil {
-		if err := refuseDirect(context.Background(), s.db, data.GetWorkflowID()); err != nil {
+		if err := s.rawEntry(context.Background(), data.GetWorkflowID()); err != nil {
 			return err
 		}
 	}
@@ -614,7 +615,7 @@ func (s *SQLiteStore) saveIfIdentity(data *WorkflowData, rev int64) error {
 // saveIfIdentityBound is saveIfIdentity fenced by the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) saveIfIdentityBound(data *WorkflowData, rev int64, f driveFence) error {
 	id := data.GetWorkflowID()
-	if err := refuseDirect(context.Background(), s.db, id); err != nil {
+	if err := s.rawEntry(context.Background(), id); err != nil {
 		return err
 	}
 	return s.recheckFenceAfter(s.save(data, func(ctx context.Context, tx *sql.Tx) error {
@@ -799,7 +800,7 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 // degenerating to a correct full write.
 func (s *SQLiteStore) SaveCheckpoint(data *WorkflowData) error {
 	if data != nil {
-		if err := refuseDirect(context.Background(), s.db, data.GetWorkflowID()); err != nil {
+		if err := s.rawEntry(context.Background(), data.GetWorkflowID()); err != nil {
 			return err
 		}
 	}
@@ -825,12 +826,19 @@ func (s *SQLiteStore) Load(workflowID string) (*WorkflowData, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.liveLocked(ctx, s.db, workflowID, false); err != nil {
+		return nil, err
+	}
 
 	rev, err := readJournalRev(ctx, s.db, workflowID) // before the rows: a write in between shows as a revision change
 	if err != nil {
 		return nil, err
 	}
 	data, err := loadSQLiteWorkflow(ctx, s.db, workflowID)
+	// A different handle may have removed the rows between the reads.
+	if e := s.liveLocked(ctx, s.db, workflowID, false); e != nil {
+		return nil, e
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -927,7 +935,7 @@ func (s *SQLiteStore) ListWorkflows() ([]string, error) {
 // Delete removes a workflow and all its decomposed rows in one transaction.
 // A missing workflow → ErrNotFound.
 func (s *SQLiteStore) Delete(workflowID string) error {
-	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
+	if err := s.rawEntry(context.Background(), workflowID); err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -947,6 +955,9 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 		}
 	}()
 
+	if err := s.liveLocked(ctx, tx, workflowID, false); err != nil {
+		return err
+	}
 	if err := refuseAttemptBoundTx(ctx, tx, workflowID, true); err != nil { // M26 R4a: an active ledger is its drive's
 		return err
 	}

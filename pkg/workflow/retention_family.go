@@ -13,6 +13,9 @@ import (
 )
 
 func enrollRoot(ctx context.Context, q directSQL, id, kind string) error {
+	if err := liveID(ctx, q, id); err != nil {
+		return err
+	}
 	// A root is first seen by the serialized enrollment writer. Unlinked
 	// deterministic children can still belong to a pre-cutover parent.
 	if _, e := q.ExecContext(ctx, `INSERT INTO retention_families(root,generation)
@@ -38,6 +41,10 @@ func retainChild(ctx context.Context, store WorkflowStore, parent, child, kind, 
 		return nil
 	}
 	return s.directImmediate(ctx, child, nil, func(q directDB) error {
+		if err := liveID(ctx, q, parent); err != nil {
+			return err
+		}
+
 		var exists, match, unknown bool
 		if e := q.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM family_members WHERE id=?1),
@@ -170,7 +177,7 @@ func (s *SQLiteStore) pinFamily(ctx context.Context, id string, grant FencingTok
 				if c.unowned {
 					continue
 				}
-				if err = checkCondsLocked(ctx, q, []fenceCond{c}); err != nil {
+				if err = s.checkLiveCondsLocked(ctx, q, []fenceCond{c}); err != nil {
 					return err
 				}
 				source, authority = c.id, int64(c.token)
@@ -319,7 +326,7 @@ func (p *familyPin) finish(ctx context.Context, release func()) error {
 		if err != nil || rev == 0 || rev != p.revision {
 			return err
 		}
-		return publishMember(ctx, q, p.id, terminalProof{authority: "raw", outcome: p.outcome, epoch: p.epoch, token: p.token, rollback: p.outcome == "rollback", dag: p.dag}, p.s.clock.Now())
+		return publishMember(ctx, q, p.id, terminalProof{store: p.s, authority: "raw", outcome: p.outcome, epoch: p.epoch, token: p.token, rollback: p.outcome == "rollback", dag: p.dag}, p.s.clock.Now())
 	})
 	return nil
 }

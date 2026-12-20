@@ -110,6 +110,9 @@ func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node str
 		if err != nil || found {
 			return err
 		}
+		if err := s.liveLocked(ctx, tx, id, false); err != nil {
+			return err
+		}
 		if len(key) == 0 || len(key) > MaxResolutionKeyBytes {
 			return fmt.Errorf("%w: a resolution key is 1 to %d bytes", ErrValidation, MaxResolutionKeyBytes)
 		}

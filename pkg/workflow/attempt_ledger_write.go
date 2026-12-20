@@ -548,7 +548,7 @@ func openLedgerAnchorTx(ctx context.Context, tx *sql.Tx, id string, d *WorkflowD
 }
 
 // checkLedgerDigest checks, in tx, that id's journal still carries the definition digest its binding names.
-func checkLedgerDigest(ctx context.Context, tx *sql.Tx, id, digest string) error {
+func checkLedgerDigest(ctx context.Context, tx rowQuerier, id, digest string) error {
 	var ok int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM data_kv WHERE workflow_id=? AND key=? AND kind=? AND s_val=?)`, id, defDigestKey, kvString, digest).Scan(&ok); err != nil {
 		return classifyTxErr("ledger identity", err)

@@ -49,6 +49,9 @@ func (s *SQLiteStore) bindDrive(workflowID string, inherited []fenceCond) (drive
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.liveLocked(context.Background(), s.db, workflowID, false); err != nil {
+		return driveFence{}, err
+	}
 	f := driveFence{token: s.heldTokenLocked(workflowID), bound: true}
 	self := fenceCond{id: workflowID, token: f.token}
 	if f.token == 0 {
@@ -247,6 +250,10 @@ func refuseManagedDrive(w *Workflow) error {
 	if s == nil {
 		return nil
 	}
+	if err := s.liveEntry(context.Background(), w.WorkflowID, false); err != nil {
+		return err
+	}
+
 	// M26 R4a; R4b-2: the durable drive of the concrete single-process store is the exception (it validates the
 	// binding itself before anything runs).
 	if direct, _ := w.Store.(*SQLiteStore); direct == nil || direct.dur.mp || !w.durableDrive() { //nolint:errcheck // a type assertion: absent = not the concrete store
@@ -458,7 +465,7 @@ func (s *SQLiteStore) recheckFenceAfter(err error, f driveFence) error {
 		return err
 	}
 	s.mu.Lock()
-	cerr := checkCondsLocked(context.Background(), s.db, f.conds)
+	cerr := s.checkLiveCondsLocked(context.Background(), s.db, f.conds)
 	if cerr != nil && f.guard != nil {
 		loss := f.latchOnFail(cerr)
 		s.mu.Unlock()

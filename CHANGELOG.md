@@ -34,6 +34,12 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Opt-in SQLite family retention** (M26 R7). After a one-way offline cutover and clock
+  attestation, use `PruneTerminal` and `ExpireReceipts` for separate bounded maintenance
+  passes. The minimum replay window is 24 hours. Retired IDs stay unavailable.
+  Opted-in stores run extra per-write guards; local measurements could not isolate their cost. See the
+  [retention guide](docs/guides/retention.md)
+  for the drain procedure, clock recovery, measurement limits and retained data.
 - **Durable cancellation for unqueued SQLite workflows** (M26 R5b). Use `SQLiteStore.PrepareDrive`
   and `Workflow.ExecuteDrive` with a `DurableReadyNodes` graph. `RequestCancel` records the first
   reason and `DriveStatus` reports settlement, drain and uncertainty about earlier owners.

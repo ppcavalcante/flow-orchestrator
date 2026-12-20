@@ -31,6 +31,7 @@ func retentionWorkflow(t *testing.T, s *SQLiteStore, id string) *Workflow {
 func TestRetention_Publication(t *testing.T) {
 	s, prefix := retainedTestStore(t)
 	ctx := t.Context()
+	attestSweep(t, s)
 	id := prefix + "root"
 	w := retentionWorkflow(t, s, id)
 	require.NoError(t, w.Execute(ctx))
@@ -269,6 +270,8 @@ func TestRetention_Predecessor(t *testing.T) {
 func TestRetention_Promise(t *testing.T) {
 	clk := NewFakeClock(time.Unix(500000, 0))
 	s, prefix := retainedTestStore(t, withSQLiteClock(clk))
+	s.monoForTest = NewFakeClock(SystemClock().Now()).Now
+	require.NoError(t, s.confirmClock(t.Context(), clk.Now()))
 	id := prefix + "job"
 	w := retentionWorkflow(t, s, id)
 	require.NoError(t, w.Execute(t.Context()))

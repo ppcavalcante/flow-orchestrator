@@ -267,18 +267,23 @@ func collectObligationsTx(ctx context.Context, tx *sql.Tx, id string, deferred m
 	if retry.Int64 == 0 && !bound {
 		return attemptObligations{}, nil
 	}
+	if retry.Int64 != 1 || capability.Int64 != readyCapQueue {
+		return attemptObligations{}, fmt.Errorf("%w: queued durable run %q: missing or inconsistent retry discriminator", ErrCorruptData, id)
+	}
+	return boundObligations(ctx, tx, id, 1, deferred)
+}
+
+// Reuse the full manifest and row validation when retiring either kind of run.
+func boundObligations(ctx context.Context, tx sqliteWorkflowQueryer, id string, wantQueue int64, deferred map[string]attemptRow) (attemptObligations, error) {
 	corrupt := func(why string) (attemptObligations, error) {
 		return attemptObligations{}, fmt.Errorf("%w: queued durable run %q: %s", ErrCorruptData, id, why)
-	}
-	if retry.Int64 != 1 || capability.Int64 != readyCapQueue {
-		return corrupt("missing or inconsistent retry discriminator")
 	}
 	var (
 		gen, queued, active, committed, count int64
 		anchor                                sql.NullInt64
 		manifest, digest                      string
 	)
-	err = tx.QueryRowContext(ctx, `SELECT r.generation, r.queued, r.active, r.committed_rev, r.node_count, r.manifest, r.digest,
+	err := tx.QueryRowContext(ctx, `SELECT r.generation, r.queued, r.active, r.committed_rev, r.node_count, r.manifest, r.digest,
 		(SELECT w.attempt_rev FROM workflows w WHERE w.id = r.workflow_id)
 		FROM attempt_runs r WHERE r.workflow_id = ?`, id).
 		Scan(&gen, &queued, &active, &committed, &count, &manifest, &digest, &anchor)
@@ -288,7 +293,7 @@ func collectObligationsTx(ctx context.Context, tx *sql.Tx, id string, deferred m
 	if err != nil {
 		return attemptObligations{}, classifyTxErr("attempt obligations", err)
 	}
-	if queued != 1 || gen < 1 || count < 1 || len(manifest) != 64 || digest == "" ||
+	if queued != wantQueue || gen < 1 || count < 1 || len(manifest) != 64 || digest == "" ||
 		(active != 0 && active != 1) || committed <= 0 {
 		return corrupt("an invalid binding")
 	}

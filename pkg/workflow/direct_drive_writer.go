@@ -315,6 +315,14 @@ func (s *SQLiteStore) directLeaseTx(ctx context.Context, q directDB, a directAut
 	}
 	switch op {
 	case directAcquire:
+		if first {
+			next, e := s.firstToken(ctx, q)
+			if e != nil {
+				return e
+			}
+			token = next - 1
+		}
+
 		// Match claimLocked(fresh=true), including same-owner refresh.
 		if !first && owner != "" && owner != a.owner && expiry > wall.UnixNano() {
 			return ErrClaimLost

@@ -22,9 +22,10 @@ func terminalDDL() []string {
  epoch INTEGER NOT NULL,journal_rev INTEGER NOT NULL,authority TEXT NOT NULL, outcome TEXT NOT NULL,
  lease_token INTEGER NOT NULL, receipt INTEGER NOT NULL, queue_rev INTEGER,
  direct_gen INTEGER,pin_nonce BLOB,drained_epoch INTEGER,attempt_gen INTEGER,
- rollback INTEGER NOT NULL,trigger_cause INTEGER NOT NULL,terminal_at INTEGER NOT NULL
+ rollback INTEGER NOT NULL,trigger_cause INTEGER NOT NULL,terminal_at INTEGER NOT NULL,undo_nodes TEXT NOT NULL,clock_epoch INTEGER NOT NULL
 ) STRICT`,
 		`CREATE INDEX member_proofs ON member_terminals(root,generation,terminal_at)`,
+		`CREATE INDEX member_proof_clocks ON member_terminals(root,clock_epoch)`,
 		`CREATE TABLE family_delivery(
  child TEXT PRIMARY KEY, parent TEXT NOT NULL, generation BLOB NOT NULL,
  child_proof INTEGER, parent_proof INTEGER, CHECK((child_proof IS NULL)=(parent_proof IS NULL))
@@ -33,7 +34,8 @@ func terminalDDL() []string {
 		`CREATE TABLE family_terminals(
  seq INTEGER PRIMARY KEY AUTOINCREMENT,root TEXT UNIQUE NOT NULL,generation BLOB NOT NULL,
  family_rev INTEGER NOT NULL,proof INTEGER NOT NULL,journal_rev INTEGER NOT NULL,epoch INTEGER NOT NULL,terminal_at INTEGER NOT NULL,
- retain_until INTEGER NOT NULL,promised_ns INTEGER NOT NULL,policy_rev INTEGER NOT NULL
+ retain_until INTEGER NOT NULL,promised_ns INTEGER NOT NULL,policy_rev INTEGER NOT NULL,clock_epoch INTEGER NOT NULL,
+ sighted_at INTEGER NOT NULL DEFAULT 0 CHECK(sighted_at=0 OR (clock_epoch<=0 AND sighted_at>=terminal_at))
 ) STRICT`,
 		`CREATE UNIQUE INDEX family_terminal_generation ON family_terminals(generation)`,
 		`CREATE INDEX family_terminal_time ON family_terminals(terminal_at,seq,root)`,
@@ -89,6 +91,7 @@ func terminalDDL() []string {
 // Every query below shares its writer. An inconclusive disposition is a
 // successful engine operation with no pruning evidence.
 type terminalProof struct {
+	store                 *SQLiteStore
 	dag                   *DAG
 	authority, outcome    string
 	epoch, token, receipt int64
@@ -115,6 +118,7 @@ func publishMember(ctx context.Context, q directSQL, id string, p terminalProof,
 func recordMember(ctx context.Context, q directSQL, id string, p terminalProof, now time.Time) error {
 	// Check the persisted partition independently of the in-memory DAG
 	// result. Only nodes declaring undo are obligations.
+	undo := "[]"
 	if p.rollback {
 		if p.dag == nil {
 			return nil
@@ -132,6 +136,7 @@ func recordMember(ctx context.Context, q directSQL, id string, p terminalProof, 
 		if err != nil {
 			return err
 		}
+		undo = string(encoded)
 		var pending bool
 		if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes n JOIN json_each(?) j ON n.node_name=j.value
  WHERE n.workflow_id=? AND n.status='completed')`, string(encoded), id).Scan(&pending); err != nil {
@@ -145,11 +150,129 @@ func recordMember(ctx context.Context, q directSQL, id string, p terminalProof, 
 	if !time.Unix(0, t).Equal(now) || t <= 0 {
 		return nil
 	}
-	res, err := q.ExecContext(ctx, `INSERT INTO member_terminals(
- id,root,generation,epoch,journal_rev,authority,outcome,lease_token,receipt,queue_rev,
- direct_gen,pin_nonce,drained_epoch,attempt_gen,rollback,trigger_cause,terminal_at)
- SELECT m.id,m.root,m.generation,?2,coalesce(j.rev,0),?3,?4,coalesce(l.fencing_token,0),?5,w.wq_rev,
- d.generation,p.nonce,d.drained_epoch,a.generation,coalesce(jr.rolling_back,0),coalesce(jr.trigger_cause,0),?6
+	t, epoch, err := p.store.dateProof(ctx, q, t)
+	if err != nil {
+		return err
+	}
+	res, err := q.ExecContext(ctx, `INSERT INTO member_terminals(`+memberProofColumns+`)`+memberEvidence, id, p.epoch, p.authority, p.outcome, p.receipt, t, p.token, p.rollback, p.nonce, undo, epoch)
+	if err != nil {
+		return classifyTxErr("terminal evidence", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	return publishFamily(ctx, q, id)
+}
+
+// Publication preserves the strongest absolute and relative promises.
+// Overflow deliberately leaves the family ineligible. Time trust and
+// retirement are separate steps. These records never authorize deletion.
+func publishFamily(ctx context.Context, q directSQL, id string) error {
+	var root string
+	var t, window, epoch int64
+	if err := q.QueryRowContext(ctx, `SELECT f.root,
+ (SELECT max(terminal_at) FROM member_terminals WHERE root=f.root),
+ (SELECT min(clock_epoch) FROM member_terminals WHERE root=f.root),max(f.promised_ns,p.receipt_ns,p.min_ns)
+ FROM retention_families f JOIN member_terminals m ON m.root=f.root CROSS JOIN retention_policy p WHERE m.id=?`, id).Scan(&root, &t, &epoch, &window); err != nil {
+		return err
+	}
+	// The most negative stamp identifies the latest unverified member.
+	// Keep the promised duration, but extend an absolute deadline only
+	// when every member has a trusted timestamp.
+	var deadline any
+	if epoch > 0 && t > math.MaxInt64-window {
+		return execOneRow(ctx, q, "unrepresentable retention promise", `UPDATE retention_families SET blocked=1 WHERE root=?`, root)
+	}
+	if epoch > 0 {
+		deadline = t + window
+	}
+	if err := execOneRow(ctx, q, "retain terminal promise", `UPDATE retention_families SET
+ promised_ns=?1,retain_until=CASE WHEN ?2 IS NULL THEN retain_until ELSE max(coalesce(retain_until,0),?2) END
+ WHERE root=?3`, window, deadline, root); err != nil {
+		return err
+	}
+	// A terminal parent's final disposition discharges this exact result.
+	// Re-entry must revoke that proof before loading or using a child again.
+	if _, err := q.ExecContext(ctx, `UPDATE family_delivery AS e SET
+ (child_proof,parent_proof)=(SELECT c.proof,p.proof FROM member_terminals c JOIN member_terminals p
+ ON p.id=e.parent AND p.generation=e.generation WHERE c.id=e.child AND c.generation=e.generation)
+ WHERE child=?1 OR parent=?1`, id); err != nil {
+		return classifyTxErr("record terminal discharge", err)
+	}
+	_, err := q.ExecContext(ctx, `INSERT INTO family_terminals(root,generation,family_rev,proof,journal_rev,epoch,terminal_at,retain_until,promised_ns,policy_rev,clock_epoch)
+ SELECT f.root,f.generation,f.family_rev,r.proof,r.journal_rev,r.epoch,?2,coalesce(f.retain_until,0),f.promised_ns,p.rev,?3
+ FROM retention_families f JOIN member_terminals r ON r.id=f.root AND r.generation=f.generation CROSS JOIN retention_policy p
+ WHERE f.root=?1 AND f.blocked=0 AND f.member_count=f.family_rev
+ AND f.member_count=(SELECT count(*) FROM family_members WHERE root=f.root)
+ AND f.member_count=(SELECT count(*) FROM family_manifest WHERE root=f.root)
+ AND f.member_count=(SELECT count(*) FROM family_members m JOIN family_manifest h
+ ON h.id=m.id AND h.root=m.root AND h.generation=m.generation AND h.parent=m.parent
+ AND h.kind=m.kind AND h.edge=m.edge AND h.branch=m.branch
+ JOIN member_terminals c ON c.id=m.id AND c.generation=m.generation AND c.root=m.root
+ JOIN member_terminals a ON a.id=m.parent AND a.generation=m.generation
+ LEFT JOIN family_delivery e ON e.child=m.id AND e.parent=m.parent AND e.generation=m.generation
+ LEFT JOIN work_queue w ON w.workflow_id=m.id
+ WHERE m.root=f.root AND m.generation=f.generation AND m.active=0
+ AND NOT EXISTS(SELECT 1 FROM retired_ids WHERE id=m.id)
+ AND (m.id=f.root OR (e.parent_proof=a.proof AND e.child_proof=c.proof))
+ AND (m.kind<>'queued' OR (w.parent_id=m.parent AND w.parent_signal=m.edge)))
+ AND NOT EXISTS(SELECT 1 FROM family_members m JOIN work_queue w ON w.parent_id=m.id WHERE m.root=f.root
+ AND NOT EXISTS(SELECT 1 FROM family_members c WHERE c.id=w.workflow_id AND c.parent=m.id
+ AND c.kind='queued' AND c.edge=w.parent_signal AND c.generation=f.generation))`, root, t, epoch)
+	if err != nil {
+		return classifyTxErr("publish terminal family", err)
+	}
+	return nil
+}
+
+// These are the only two terminal flips outside settlement that can
+// discharge a run without a current claimant. Claim-time cancellation
+// leaves an unproven owner. It only invalidates.
+func (s *SQLiteStore) retentionFlip(ctx context.Context, id, to, authority, stmt string, args ...any) (sql.Result, error) {
+	if !s.retention {
+		return s.db.ExecContext(ctx, stmt, args...)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after commit
+	if err = s.liveLocked(ctx, tx, id, false); err != nil {
+		return nil, err
+	}
+	res, err := tx.ExecContext(ctx, stmt, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 1 {
+		if err = publishMember(ctx, tx, id, terminalProof{store: s, authority: authority, outcome: to}, s.clock.Now()); err != nil {
+			return nil, err
+		}
+	}
+	return res, tx.Commit()
+}
+
+// An enrolled ready cancellation can relinquish only its own recorded lease.
+func mayReleaseCancel(ctx context.Context, q rowQuerier, workflowID string, seq int64) (bool, error) {
+	var releaseCancel bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM family_members m JOIN leases l ON m.id=l.workflow_id
+   JOIN dispatch_receipts r ON r.workflow_id=m.id AND l.owner_id=r.owner_id AND l.fencing_token=r.token
+   WHERE m.id=? AND r.claim_seq=? AND l.owner_id<>'')`, workflowID, seq).Scan(&releaseCancel); err != nil {
+		return false, classifyTxErr("retention cancellation owner", err)
+	}
+	return releaseCancel, nil
+}
+
+// The planner recomputes this exact projection inside the deleting writer.
+const memberProofColumns = `id,root,generation,epoch,journal_rev,authority,outcome,lease_token,receipt,queue_rev,
+ direct_gen,pin_nonce,drained_epoch,attempt_gen,rollback,trigger_cause,terminal_at,undo_nodes,clock_epoch`
+const memberEvidence = ` SELECT m.id,m.root,m.generation,?2,coalesce(j.rev,0),?3,?4,coalesce(l.fencing_token,0),?5,w.wq_rev,
+ d.generation,p.nonce,d.drained_epoch,a.generation,coalesce(jr.rolling_back,0),coalesce(jr.trigger_cause,0),?6,?10,?11
  FROM family_members m JOIN retention_families f ON f.root=m.root AND f.generation=m.generation
  LEFT JOIN journal_revs j ON j.workflow_id=m.id
  LEFT JOIN workflows jr ON jr.id=m.id
@@ -185,103 +308,4 @@ func recordMember(ctx context.Context, q directSQL, id string, p terminalProof, 
           AND r.claim_seq=?5 AND r.token=l.fencing_token AND r.disposition=CASE w.state WHEN 'done' THEN 2 WHEN 'failed' THEN 3 WHEN 'cancelled' THEN 4 END)
           AND NOT EXISTS(SELECT 1 FROM dispatch_receipts WHERE workflow_id=m.id AND claim_seq>?5))
      OR (?3='unowned' AND NOT EXISTS(SELECT 1 FROM dispatch_receipts WHERE workflow_id=m.id))))
- )`, id, p.epoch, p.authority, p.outcome, p.receipt, t, p.token, p.rollback, p.nonce)
-	if err != nil {
-		return classifyTxErr("terminal evidence", err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return err
-	}
-	return publishFamily(ctx, q, id)
-}
-
-// Publication preserves the strongest absolute and relative promises.
-// Overflow deliberately leaves the family ineligible. Time trust and
-// retirement are separate steps. These records never authorize deletion.
-func publishFamily(ctx context.Context, q directSQL, id string) error {
-	var root string
-	var t, window int64
-	if err := q.QueryRowContext(ctx, `SELECT f.root,
- (SELECT max(terminal_at) FROM member_terminals WHERE root=f.root),max(f.promised_ns,p.receipt_ns,p.min_ns)
- FROM retention_families f JOIN member_terminals m ON m.root=f.root CROSS JOIN retention_policy p WHERE m.id=?`, id).Scan(&root, &t, &window); err != nil {
-		return err
-	}
-	if t > math.MaxInt64-window {
-		return execOneRow(ctx, q, "unrepresentable retention promise", `UPDATE retention_families SET blocked=1 WHERE root=?`, root)
-	}
-	if err := execOneRow(ctx, q, "retain terminal promise", `UPDATE retention_families SET
- promised_ns=?1,retain_until=max(coalesce(retain_until,0),?2) WHERE root=?3`, window, t+window, root); err != nil {
-		return err
-	}
-	// A terminal parent's final disposition discharges this exact result.
-	// Re-entry must revoke that proof before loading or using a child again.
-	if _, err := q.ExecContext(ctx, `UPDATE family_delivery AS e SET
- (child_proof,parent_proof)=(SELECT c.proof,p.proof FROM member_terminals c JOIN member_terminals p
- ON p.id=e.parent AND p.generation=e.generation WHERE c.id=e.child AND c.generation=e.generation)
- WHERE child=?1 OR parent=?1`, id); err != nil {
-		return classifyTxErr("record terminal discharge", err)
-	}
-	_, err := q.ExecContext(ctx, `INSERT INTO family_terminals(root,generation,family_rev,proof,journal_rev,epoch,terminal_at,retain_until,promised_ns,policy_rev)
- SELECT f.root,f.generation,f.family_rev,r.proof,r.journal_rev,r.epoch,?2,f.retain_until,f.promised_ns,p.rev
- FROM retention_families f JOIN member_terminals r ON r.id=f.root AND r.generation=f.generation CROSS JOIN retention_policy p
- WHERE f.root=?1 AND f.blocked=0 AND f.member_count=f.family_rev
- AND f.member_count=(SELECT count(*) FROM family_members WHERE root=f.root)
- AND f.member_count=(SELECT count(*) FROM family_manifest WHERE root=f.root)
- AND f.member_count=(SELECT count(*) FROM family_members m JOIN family_manifest h
- ON h.id=m.id AND h.root=m.root AND h.generation=m.generation AND h.parent=m.parent
- AND h.kind=m.kind AND h.edge=m.edge AND h.branch=m.branch
- JOIN member_terminals c ON c.id=m.id AND c.generation=m.generation AND c.root=m.root
- JOIN member_terminals a ON a.id=m.parent AND a.generation=m.generation
- LEFT JOIN family_delivery e ON e.child=m.id AND e.parent=m.parent AND e.generation=m.generation
- LEFT JOIN work_queue w ON w.workflow_id=m.id
- WHERE m.root=f.root AND m.generation=f.generation AND m.active=0
- AND (m.id=f.root OR (e.parent_proof=a.proof AND e.child_proof=c.proof))
- AND (m.kind<>'queued' OR (w.parent_id=m.parent AND w.parent_signal=m.edge)))
- AND NOT EXISTS(SELECT 1 FROM family_members m JOIN work_queue w ON w.parent_id=m.id WHERE m.root=f.root
- AND NOT EXISTS(SELECT 1 FROM family_members c WHERE c.id=w.workflow_id AND c.parent=m.id
- AND c.kind='queued' AND c.edge=w.parent_signal AND c.generation=f.generation))`, root, t)
-	if err != nil {
-		return classifyTxErr("publish terminal family", err)
-	}
-	return nil
-}
-
-// These are the only two terminal flips outside settlement that can
-// discharge a run without a current claimant. Claim-time cancellation
-// leaves an unproven owner. It only invalidates.
-func (s *SQLiteStore) retentionFlip(ctx context.Context, id, to, authority, stmt string, args ...any) (sql.Result, error) {
-	if !s.retention {
-		return s.db.ExecContext(ctx, stmt, args...)
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op after commit
-	res, err := tx.ExecContext(ctx, stmt, args...)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n == 1 {
-		if err = publishMember(ctx, tx, id, terminalProof{authority: authority, outcome: to}, s.clock.Now()); err != nil {
-			return nil, err
-		}
-	}
-	return res, tx.Commit()
-}
-
-// An enrolled ready cancellation can relinquish only its own recorded lease.
-func mayReleaseCancel(ctx context.Context, q rowQuerier, workflowID string, seq int64) (bool, error) {
-	var releaseCancel bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM family_members m JOIN leases l ON m.id=l.workflow_id
-   JOIN dispatch_receipts r ON r.workflow_id=m.id AND l.owner_id=r.owner_id AND l.fencing_token=r.token
-   WHERE m.id=? AND r.claim_seq=? AND l.owner_id<>'')`, workflowID, seq).Scan(&releaseCancel); err != nil {
-		return false, classifyTxErr("retention cancellation owner", err)
-	}
-	return releaseCancel, nil
-}
+ )`

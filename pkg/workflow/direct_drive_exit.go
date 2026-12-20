@@ -220,7 +220,7 @@ func (r *directRun) finalize() (directStatus, error) {
 			return errDirectCorrupt
 		}
 		if r.store.retention && after.Terminal && !after.PredecessorUnknown {
-			return publishMember(ctx, q, q.id, terminalProof{authority: "prepared", epoch: int64(a.epoch), token: int64(a.token), //nolint:gosec // positive SQLite counters
+			return publishMember(ctx, q, q.id, terminalProof{store: r.store, authority: "prepared", epoch: int64(a.epoch), token: int64(a.token), //nolint:gosec // positive SQLite counters
 				outcome: fmt.Sprint(outcome), nonce: r.nonce[:], dag: r.w.dag, rollback: r.rollbackProof == r.rev}, r.store.clock.Now())
 		}
 		return nil

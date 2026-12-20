@@ -166,6 +166,11 @@ type claimRef struct {
 func (s *SQLiteStore) handleClaim(workflowID string) claimRef {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Do not downgrade a cached claim to an unfenced operation on I/O error.
+	// The writer rechecks identity before it can commit.
+	if err := s.liveLocked(context.Background(), s.db, workflowID, true); errors.Is(err, ErrFencedOut) {
+		return claimRef{}
+	}
 	return claimRef{token: s.tokenState[workflowID], seq: s.claimSeqs[workflowID]}
 }
 
@@ -350,6 +355,9 @@ func (s *SQLiteStore) observeLostClaimLocked(ctx context.Context, workflowID str
 // released. Any error leaves the transaction to be rolled back.
 func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID string, c claimRef, want Disposition,
 	maxAttempts int, executed bool, rs *readySettle, full bool) (Disposition, bool, error) {
+	if err := s.liveLocked(ctx, tx, workflowID, true); err != nil {
+		return DispositionUnknown, false, err
+	}
 
 	// A takeover may first be visible here, after the drive's final check.
 	// Refuse before the legacy superseded executed mark or released-owner
@@ -609,7 +617,7 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		if rs != nil && rs.proof != nil {
 			dag = rs.proof.dag
 		}
-		if err := publishMember(ctx, tx, workflowID, terminalProof{dag: dag, authority: "settlement", outcome: outcome, epoch: seq, token: int64(c.token), receipt: seq, rollback: rs != nil && rs.proof != nil}, s.clock.Now()); err != nil {
+		if err := publishMember(ctx, tx, workflowID, terminalProof{store: s, dag: dag, authority: "settlement", outcome: outcome, epoch: seq, token: int64(c.token), receipt: seq, rollback: rs != nil && rs.proof != nil}, s.clock.Now()); err != nil {
 			return DispositionUnknown, false, err
 		}
 	}

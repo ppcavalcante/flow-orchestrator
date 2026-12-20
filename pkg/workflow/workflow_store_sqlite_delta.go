@@ -63,7 +63,7 @@ func (e shadowEdit) applyTo(sh *shadowState) {
 // value). One transaction; shadow advanced post-commit for cross-path coherence.
 func (s *SQLiteStore) SaveDeltaCheckpoint(changed ChangeSet, d *WorkflowData) error {
 	if d != nil {
-		if err := refuseDirect(context.Background(), s.db, d.GetWorkflowID()); err != nil {
+		if err := s.rawEntry(context.Background(), d.GetWorkflowID()); err != nil {
 			return err
 		}
 	}

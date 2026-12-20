@@ -239,7 +239,7 @@ func (s *SQLiteStore) checkQueueAuthorityLocked(ctx context.Context, tx *sql.Tx,
 	}
 	// R3d-2b: a write that cannot confirm the claim latches its loss — a drive learns it from its own write, never
 	// from an error an action returned.
-	err := checkCondsLocked(ctx, tx, f.conds)
+	err := s.checkLiveCondsLocked(ctx, tx, f.conds)
 	if err == nil {
 		err = checkExactClaimLocked(ctx, tx, workflowID, f.queue.claim)
 	}

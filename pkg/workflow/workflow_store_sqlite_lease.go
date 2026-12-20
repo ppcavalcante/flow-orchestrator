@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -68,6 +69,15 @@ func isBusy(err error) bool {
 // retryable), else ErrIO (opaque). The %w chain preserves the raw driver error for diagnosis while
 // making the class errors.Is-reachable at the Execute return.
 func classifyTxErr(op string, err error) error {
+	if errors.Is(err, errRetiredID) {
+		return err
+	}
+	if strings.Contains(err.Error(), sqlRetiredID) {
+		return fmt.Errorf("%w: %s: %w", errRetiredID, op, err)
+	}
+	if strings.Contains(err.Error(), sqlBadToken) {
+		return fmt.Errorf("%w: %s: %w", ErrCorruptData, op, err)
+	}
 	if strings.Contains(err.Error(), sqlDirectBound) {
 		return fmt.Errorf("%w: %s: %w", errDirectDriveBound, op, err)
 	}
@@ -232,6 +242,11 @@ func (s *SQLiteStore) clearToken(workflowID string) {
 func (s *SQLiteStore) heldToken(workflowID string) FencingToken {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Do not downgrade a cached claim to an unfenced operation on I/O error.
+	// The writer rechecks identity before it can commit.
+	if err := s.liveLocked(context.Background(), s.db, workflowID, true); errors.Is(err, ErrFencedOut) {
+		return 0
+	}
 	return s.tokenState[workflowID]
 }
 
@@ -313,6 +328,9 @@ func checkAnchorRevLocked(ctx context.Context, tx *sql.Tx, workflowID string, ar
 
 // checkFencing is checkFencingLocked; d is the snapshot of a journal write, nil otherwise (see checkQueueAuthorityLocked).
 func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, d *WorkflowData) error {
+	if err := s.liveLocked(ctx, tx, workflowID, f.bound || f.family != nil || f.queue != nil); err != nil {
+		return f.latchOnFail(err)
+	}
 	if s.retention && f.family == nil && d != nil {
 		var active bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM family_members WHERE id=? AND active=1)", workflowID).Scan(&active); err != nil {
@@ -347,7 +365,7 @@ func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID s
 		if n := len(f.conds); n > 0 && f.conds[n-1].id != workflowID {
 			return fmt.Errorf("%w: a write of %q under the fence of the drive of %q", ErrValidation, workflowID, f.conds[n-1].id)
 		}
-		if err := checkCondsLocked(ctx, tx, f.conds); err != nil {
+		if err := s.checkLiveCondsLocked(ctx, tx, f.conds); err != nil {
 			return f.latchOnFail(err)
 		}
 		if f.token == 0 {
@@ -441,6 +459,9 @@ func (s *SQLiteStore) claimLocked(ctx context.Context, tx *sql.Tx, workflowID, o
 // managed run's lease, and it bumps the lease's ready_rev with every write; any other claim of a managed run is
 // refused (and would be by trg_leases_ready_insert/_update).
 func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflowID, ownerID string, fresh, ready bool) (FencingToken, error) {
+	if err := s.liveLocked(ctx, tx, workflowID, false); err != nil {
+		return 0, err
+	}
 	managed, err := isReadyManaged(ctx, tx, workflowID)
 	if err != nil {
 		return 0, err
@@ -469,8 +490,11 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 	}
 	switch {
 	case errors.Is(scanErr, sql.ErrNoRows):
-		// z4: never-claimed workflow → INSERT with token 1.
-		token := FencingToken(1)
+		first, e := s.firstToken(ctx, tx)
+		if e != nil {
+			return 0, e
+		}
+		token := FencingToken(first)
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO leases(workflow_id, owner_id, expiry, fencing_token, lease_rev, ready_rev) VALUES (?,?,?,?,1,?)`,
 			workflowID, ownerID, expiry, int64(token), readyBump); err != nil {
@@ -479,6 +503,8 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 		return token, nil
 	case scanErr != nil:
 		return 0, fmt.Errorf("%w: claim read: %w", ErrIO, scanErr)
+	case s.retention && (curToken <= 0 || (curToken == math.MaxInt64 && (now >= curExpiry || fresh && curOwner == ownerID))):
+		return 0, ErrCorruptData
 	case now >= curExpiry:
 		// Lease LAPSED → re-claim: bump the token (this is what FENCES the old owner) + take it.
 		token := curToken + 1
@@ -514,7 +540,7 @@ func (s *SQLiteStore) claimLockedFresh(ctx context.Context, tx *sql.Tx, workflow
 // BEGIN IMMEDIATE txn (mp DSN), so N contenders SERIALIZE on the write lock and exactly one wins
 // (the z4 arbiter — the atomic INSERT-or-CAS, not a read-then-write race). Requires mp mode.
 func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (FencingToken, error) {
-	if err := refuseDirect(ctx, s.db, workflowID); err != nil {
+	if err := s.rawEntry(ctx, workflowID); err != nil {
 		return 0, err
 	}
 	if !s.dur.mp {
@@ -587,6 +613,9 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 // Renew implements ClaimStore: bump the lease expiry under the held token. ErrFencedOut if a
 // re-claim superseded it (0 rows matched the token). Liveness; expiry read through the clock.
 func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
+	if err := s.liveEntry(context.Background(), workflowID, true); err != nil {
+		return err
+	}
 	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
 		return err
 	}
@@ -631,6 +660,9 @@ func (s *SQLiteStore) Renew(workflowID string, token FencingToken) error {
 // guard against the NEW owner. A released lease keeps its token (an empty owner_id and expiry=0 mark it
 // released), so the next claim takes the lapsed path and bumps the token past every earlier holder.
 func (s *SQLiteStore) Release(workflowID string, token FencingToken) error {
+	if err := s.liveEntry(context.Background(), workflowID, true); err != nil {
+		return err
+	}
 	if err := refuseDirect(context.Background(), s.db, workflowID); err != nil {
 		return err
 	}
@@ -670,6 +702,9 @@ func (s *SQLiteStore) verifyOwnership(workflowID string) error {
 
 // verifyOwnershipBound is verifyOwnership for the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) error {
+	if err := s.liveEntry(context.Background(), workflowID, true); err != nil {
+		return f.latchOnFail(err)
+	}
 	// M26 R4a: an id bound since this drive started is refused here, after its load and before any effect. M26 R4d-3:
 	// a queued durable drive requires its run's queued binding instead (a direct binding is refused).
 	if f.queue != nil && f.queue.durable {
@@ -693,7 +728,7 @@ func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if f.bound {
-		if err := checkCondsLocked(context.Background(), s.db, f.conds); err != nil {
+		if err := s.checkLiveCondsLocked(context.Background(), s.db, f.conds); err != nil {
 			return f.latchOnFail(err)
 		}
 		if f.queue == nil {

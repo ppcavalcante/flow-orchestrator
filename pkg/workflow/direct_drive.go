@@ -138,6 +138,9 @@ func (s *SQLiteStore) directImmediateLocked(ctx context.Context, id string, auth
 			}
 		}
 	}()
+	if err = s.liveLocked(ctx, c, id, authorize != nil); err != nil {
+		return err
+	}
 	if err = fn(directDB{directSQL: c, id: id}); err != nil {
 		return err
 	}
@@ -176,6 +179,17 @@ func (s *SQLiteStore) directImmediateLocked(ctx context.Context, id string, auth
 // Permanently arbitrate *only* matching SQLite ids before that window.
 func (w *Workflow) reserveRawStart(ctx context.Context) error {
 	id := w.WorkflowID
+	// A promoted backingStore method can panic on a typed-nil wrapper.
+	// Keep the same refusal as acquireDriveGrant before inspecting it.
+	if w.Store != nil && interfaceHoldsNil(w.Store) {
+		return fmt.Errorf("%w: Workflow.Store holds a typed-nil store value", ErrValidation)
+	}
+	if store := backingSQLite(w.Store); store != nil && store.retention {
+		if err := store.liveEntry(ctx, id, false); err != nil {
+			return err
+		}
+	}
+
 	if !strings.HasPrefix(id, directPrefix) {
 		return nil
 	}
@@ -329,7 +343,7 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 			return classifyTxErr("direct identity presence", e)
 		}
 		if first {
-			if e = installDirectGuards(ctx, q); e != nil {
+			if e = installDirectGuards(ctx, q, s.retention); e != nil {
 				return e
 			}
 		}
@@ -497,6 +511,12 @@ func (s *SQLiteStore) requestCancel(ctx context.Context, r driveRef, reason uint
 	if err := r.validate(); err != nil {
 		return directStatus{}, err
 	}
+	// Read settled cancellation replies before entering the live-only writer.
+	if s.retention {
+		if current, e := s.driveStatus(ctx, r); e != nil || current.Terminal {
+			return current, e
+		}
+	}
 	var st directStatus
 	err := s.directImmediate(ctx, r.WorkflowID, nil, func(q directDB) error {
 		var e error
@@ -523,8 +543,8 @@ func (s *SQLiteStore) requestCancel(ctx context.Context, r driveRef, reason uint
 		}
 		return nil
 	})
-	if errors.Is(err, errDirectCommit) {
-		if current, e := s.driveStatus(ctx, r); e == nil && (current.CancelRequested || current.Terminal) {
+	if errors.Is(err, errDirectCommit) || errors.Is(err, errRetiredID) {
+		if current, e := s.driveStatus(ctx, r); e == nil && (current.Terminal || (current.CancelRequested && errors.Is(err, errDirectCommit))) {
 			return current, nil
 		}
 	}

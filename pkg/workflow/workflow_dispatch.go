@@ -259,7 +259,7 @@ func settleAndRelease(store *SQLiteStore, workflowID string, c claimRef, want Di
 }
 
 func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, wantID string, maxAttempts int) (DispatchResult, error) {
-	if err := refuseDirect(ctx, store.db, wantID); err != nil {
+	if err := store.rawEntry(ctx, wantID); err != nil {
 		return DispatchResult{}, err
 	}
 	types := reg.Types()
