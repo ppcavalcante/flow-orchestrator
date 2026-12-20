@@ -37,6 +37,8 @@ type attemptWrite struct {
 	// requests, when not nil, is the pending resolution set the write was planned from (reconcile's): the write aborts
 	// with errResolutionsChanged, before any effect commits, unless SQL still holds exactly that set (M26 R4b-3d).
 	requests map[string]uint32
+	// refusal (M26 R4d-3): a queued reservation the stop facts refuse, returned once the fence and revision held.
+	refusal error
 }
 
 // errResolutionsChanged reports a reconcile planned from a pending resolution set that changed before it committed.
@@ -446,6 +448,16 @@ func (s *SQLiteStore) ledgerFence(ctx context.Context, tx *sql.Tx, id string, f 
 	return s.checkQueueAuthorityLocked(ctx, tx, id, f, true, d)
 }
 
+// reserves reports whether lw reserves an attempt.
+func (lw *attemptWrite) reserves() bool {
+	for _, op := range lw.ops {
+		if op.kind == opReserve {
+			return true
+		}
+	}
+	return false
+}
+
 // resolves reports whether lw applies a resolution request.
 func (lw *attemptWrite) resolves() bool {
 	for _, op := range lw.ops {
@@ -485,12 +497,12 @@ func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int6
 	}
 	if a.queued {
 		// Read the current discriminator and stop facts before marking any new facts from this write.
-		var retry, stopped bool
+		var retry, stopped, cancelled bool
 		if err := tx.QueryRowContext(ctx, `SELECT r.retry = 1 AND r.capability = ?2 AND q.parent_id IS NULL,
-			r.halted != 0 OR q.cancel_requested IS NOT NULL OR w.rolling_back != 0
+			r.halted != 0 OR q.cancel_requested IS NOT NULL OR w.rolling_back != 0, q.cancel_requested IS NOT NULL
 			FROM ready_runs r JOIN work_queue q ON q.workflow_id = r.workflow_id
 			JOIN workflows w ON w.id = r.workflow_id WHERE r.workflow_id = ?1`, a.id, readyCapQueue).
-			Scan(&retry, &stopped); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			Scan(&retry, &stopped, &cancelled); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, classifyTxErr("attempt ledger authority", err)
 		}
 		if !retry {
@@ -498,6 +510,15 @@ func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int6
 		}
 		if stopped && lw.resolves() {
 			return 0, errResolutionsChanged
+		}
+		// M26 R4d-3 (C3): no reservation once the run is stopped. Decided only after the exact claim and the revision
+		// are verified (checkReserveAfterFence): a stale writer loses instead of reporting a refusal.
+		switch {
+		case stopped && cancelled && lw.reserves():
+			lw.refusal = errAdmissionCancelled
+		case stopped && lw.reserves():
+			lw.refusal = fmt.Errorf("%w: workflow %q was halted or marked for rollback since this drive read it",
+				ErrJournalChanged, a.id)
 		}
 	}
 	pre, err := readJournalRev(ctx, tx, a.id)
@@ -689,6 +710,9 @@ func (s *SQLiteStore) saveDeltaLedger(changed ChangeSet, d *WorkflowData, f driv
 		if err := s.ledgerFence(ctx, tx, id, f, lw.auth, d); err != nil {
 			return err
 		}
+		if lw.refusal != nil {
+			return lw.refusal
+		}
 		if err := openLedgerAnchorTx(ctx, tx, id, d, pre); err != nil {
 			return err
 		}
@@ -739,6 +763,9 @@ func (s *SQLiteStore) saveLedger(d *WorkflowData, f driveFence, lw *attemptWrite
 		}
 		if err := s.ledgerFence(ctx, tx, id, f, lw.auth, d); err != nil {
 			return err
+		}
+		if lw.refusal != nil {
+			return lw.refusal
 		}
 		if err := openLedgerAnchorTx(ctx, tx, id, d, pre); err != nil {
 			return err
@@ -834,7 +861,7 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 		}
 		if bound {
 			// A retired binding is refused first, before its anchor is required: an explicit Delete may have removed it.
-			auth, err = validateLedgerBindingTx(ctx, tx, id, digest, nodes)
+			auth, err = validateLedgerBindingTx(ctx, tx, id, digest, nodes, false)
 			if err == nil && pre <= 0 {
 				return fmt.Errorf("%w: missing ledger revision for %q", ErrCorruptData, id)
 			}
@@ -875,7 +902,7 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 // validateLedgerBindingTx checks, in tx, that id's binding can be reopened by a direct drive of this definition:
 // active, direct, the same definition, its anchor at rest, and exactly the durable nodes and policies given.
 func validateLedgerBindingTx(ctx context.Context, tx *sql.Tx, id, digest string,
-	nodes []attemptNodePolicy) (*ledgerAuthority, error) {
+	nodes []attemptNodePolicy, wantQueued bool) (*ledgerAuthority, error) {
 	var (
 		gen, queued, active, committed, anchor int64
 		bdigest                                string
@@ -895,8 +922,10 @@ func validateLedgerBindingTx(ctx context.Context, tx *sql.Tx, id, digest string,
 		return nil, fmt.Errorf("%w: workflow %q is retired: start new work under a fresh id", ErrAttemptRunBound, id)
 	case hasAnchor != 1:
 		return nil, fmt.Errorf("%w: bound workflow %q has no anchor", ErrCorruptData, id)
-	case queued != 0:
+	case queued != 0 && !wantQueued:
 		return nil, fmt.Errorf("%w: workflow %q is bound by a queue drive", ErrAttemptRunBound, id)
+	case queued == 0 && wantQueued:
+		return nil, fmt.Errorf("%w: workflow %q is bound to a direct drive", ErrAttemptRunBound, id)
 	case bdigest != digest:
 		return nil, fmt.Errorf("%w: workflow %q is bound to another definition", ErrDefinitionChanged, id)
 	case gen < 1 || anchor <= 0 || anchor != committed:
@@ -937,7 +966,7 @@ func validateLedgerBindingTx(ctx context.Context, tx *sql.Tx, id, digest string,
 	if n != len(want) {
 		return nil, fmt.Errorf("%w: workflow %q: its durable node set does not match its definition", ErrCorruptData, id)
 	}
-	return &ledgerAuthority{id: id, generation: uint64(gen), digest: digest}, nil
+	return &ledgerAuthority{id: id, generation: uint64(gen), digest: digest, queued: queued != 0}, nil
 }
 
 // ledgerSnapshot is a bound run as one read transaction saw it: its journal and revision, and each durable node's
@@ -954,6 +983,11 @@ type ledgerSnapshot struct {
 // together: the binding as validateLedgerBindingTx does, every durable node's summary, and each node's journal shape
 // against its state (ErrCorruptData on any mismatch). It rebuilds the write shadow from the journal, as Load does.
 func (s *SQLiteStore) readLedgerSnapshot(id, digest string, nodes []attemptNodePolicy) (*ledgerSnapshot, error) {
+	return s.readLedgerSnapshotOf(id, digest, nodes, false)
+}
+
+// readLedgerSnapshotOf is readLedgerSnapshot of a direct (queued false) or a queued durable binding (M26 R4d-3).
+func (s *SQLiteStore) readLedgerSnapshotOf(id, digest string, nodes []attemptNodePolicy, queued bool) (*ledgerSnapshot, error) {
 	ctx := context.Background()
 	if err := validateWorkflowID(id); err != nil {
 		return nil, err
@@ -965,7 +999,7 @@ func (s *SQLiteStore) readLedgerSnapshot(id, digest string, nodes []attemptNodeP
 		return nil, classifyTxErr("begin attempt ledger read", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // close the snapshot on every failure
-	auth, err := validateLedgerBindingTx(ctx, tx, id, digest, nodes)
+	auth, err := validateLedgerBindingTx(ctx, tx, id, digest, nodes, queued)
 	if err != nil {
 		return nil, err
 	}

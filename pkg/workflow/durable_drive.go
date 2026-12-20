@@ -60,10 +60,14 @@ func (w *Workflow) durableDrive() bool {
 
 // refuseDurableDrive is preflight's durable check: a direct drive of a graph with a durable forward node needs the
 // single-process *SQLiteStore itself as Workflow.Store.
-func (w *Workflow) refuseDurableDrive() error {
+func (w *Workflow) refuseDurableDrive(queued bool) error {
 	err := refuseDurableRetry(w.dag)
 	if err == nil || !w.durableDrive() {
 		return err
+	}
+	// M26 R4d-3: a queue drive of a top-level queued run may drive it on a multi-process store, behind the dispatch gate.
+	if s, ok := w.Store.(*SQLiteStore); ok && s != nil && s.dur.mp && queued && queuedRetryDispatch {
+		return nil
 	}
 	if s, ok := w.Store.(*SQLiteStore); !ok || s == nil || s.dur.mp {
 		return fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore as Workflow.Store in this release",
@@ -138,9 +142,26 @@ type durableLedger struct {
 	requests map[string]uint32 // pending resolution requests at the snapshot: node → attempt (M26 R4b-3d)
 	// checkRequests makes the next write compare the pending requests in SQL with requests (reconcile's plan).
 	checkRequests bool
-	live          Clock                // the workflow's own clock: every decision time after the drive's start
+	live          Clock                // the workflow's own clock (a queued drive: the store's): every decision time after the drive's start
 	deadlines     map[string]time.Time // This drive's current deferrals. Transitions replace or delete each entry.
 	rnd           func() float64
+	// M26 R4d-3: a queued durable drive writes under its queue claim (fence) and serves qr; a direct drive has the zero
+	// fence and no qr. mono is the handle's monotonic source (the store's, which tests may pin); nil means the system's.
+	fence driveFence
+	qr    *queueRun
+	mono  func() time.Time
+	// fullNext makes the next commit a full save: a refused reservation drained captured changes it never wrote.
+	fullNext bool
+	// marked: reconcile wrote a rollback marker in this drive (a hard resolution or a cancellation), not yet confirmed.
+	marked bool
+}
+
+// monoNow is the drive's monotonic instant: deferral deadlines are compared and recorded on it.
+func (l *durableLedger) monoNow() time.Time {
+	if l.mono != nil {
+		return l.mono()
+	}
+	return SystemClock().Now()
 }
 
 func (l *durableLedger) now() int64 { return l.live.Now().UnixNano() }
@@ -160,7 +181,7 @@ func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 	}
 	l.pending, l.checkRequests = nil, false
 	// Charge commit time to the delay without polling the wall clock.
-	decided := SystemClock().Now()
+	decided := l.monoNow()
 	err := fn(lw)
 	if err != nil && !errors.Is(err, errFullTxCleanup) {
 		return err
@@ -173,6 +194,13 @@ func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 	}
 	if err != nil {
 		return err
+	}
+	if l.qr != nil {
+		// As every queue drive checkpoint: the claim can lapse after the fenced transaction committed; nothing may
+		// build on a write taken over meanwhile.
+		if err := l.s.verifyOwnershipBound(l.auth.id, l.fence); err != nil {
+			return err
+		}
 	}
 	for _, op := range lw.ops {
 		l.rows[op.node] = op.result()
@@ -189,21 +217,25 @@ func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 
 // commit checkpoints d's captured changes with the queued operations.
 func (l *durableLedger) commit(d *WorkflowData) error {
+	if l.fullNext {
+		l.fullNext = false
+		return l.save(d)
+	}
 	changed, _ := d.drainDeltaCapture()
-	return l.write(func(lw *attemptWrite) error { return l.s.saveDeltaLedger(changed, d, driveFence{}, lw) })
+	return l.write(func(lw *attemptWrite) error { return l.s.saveDeltaLedger(changed, d, l.fence, lw) })
 }
 
 // save writes d whole with the queued operations (rollback level saves and the final save).
 func (l *durableLedger) save(d *WorkflowData) error {
 	d.drainDeltaCapture() //nolint:errcheck,gosec // a full save writes everything; the captured set is obsolete
-	return l.write(func(lw *attemptWrite) error { return l.s.saveLedger(d, driveFence{}, lw) })
+	return l.write(func(lw *attemptWrite) error { return l.s.saveLedger(d, l.fence, lw) })
 }
 
 // Eligibility is fixed when the deferral is created or loaded. Once running,
 // sibling saves and wall-clock jumps must not move this deadline.
 func (l *durableLedger) isDue(node string, row attemptRow) bool {
 	deadline, ok := l.deadlines[node]
-	return ok && row.state == AttemptStateDeferred && time.Until(deadline) <= 0
+	return ok && row.state == AttemptStateDeferred && !deadline.After(l.monoNow())
 }
 
 // executeDurableLocked is the durable direct drive (see the file comment): bind or reopen the run, read its validated
@@ -334,7 +366,13 @@ func (w *Workflow) bindDurable() (*SQLiteStore, *ledgerAuthority, error) {
 func (w *Workflow) driveDurable(ctx context.Context, o *openedDurable, resumable *resumableInvocation) error {
 	id, data, l := w.WorkflowID, o.data, o.l
 	if err := w.reconcileDurable(data, l, o.rebase); err != nil {
+		if l.qr != nil {
+			tagQueuedFault(l.qr, err)
+		}
 		return fmt.Errorf("reconcile the attempts of %q: %w", id, err)
+	}
+	if l.qr != nil {
+		return w.driveQueuedDurable(ctx, data, l, resumable)
 	}
 	if data.IsRollingBack() {
 		return w.finishDurableRollback(data, nil, l)
@@ -377,6 +415,9 @@ func (l *durableLedger) retireHalt(d *WorkflowData, result *ExecutionError) erro
 // authoritative final rollback save. The retirement CAS also checks all
 // durable node shapes and refuses any outstanding ledger work.
 func (l *durableLedger) retire(d *WorkflowData) error {
+	if l.qr != nil {
+		return fmt.Errorf("%w: a queued attempt binding retires only in settlement", ErrValidation)
+	}
 	if len(l.pending) != 0 {
 		return fmt.Errorf("%w: retirement with uncommitted attempt operations", ErrCorruptData)
 	}
@@ -403,6 +444,11 @@ func (w *Workflow) stoppingDurable(d *WorkflowData) bool {
 // (Interrupted{crash}), and under a stopping decision clears pending retries and retains blocking unknowns. One write.
 func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase map[string]bool) error {
 	stopping := w.stoppingDurable(d)
+	// M26 R4d-3 (C1, C2): a queued run's committed cancellation, with no halt or marker before it, is a stop of its
+	// own: it supersedes every unapplied request, closes deferred work and retains unknowns, even with nothing to
+	// compensate; compensation owed is armed in this same write (the marker), undone only once it is confirmed.
+	cancel := !stopping && l.qr != nil && l.qr.cancelOnly
+	stopping = stopping || cancel
 	names := make([]string, 0, len(l.rows))
 	for name := range l.rows {
 		names = append(names, name)
@@ -474,6 +520,7 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase ma
 			}
 		}
 		if w.hasCompensations() { // the hard failure and the rollback marker land in the same write
+			l.marked = true
 			d.SetRollingBack(true)
 			d.SetTriggerCause(TriggerFailure)
 			var armed []string
@@ -483,7 +530,21 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase ma
 			}
 		}
 	}
-	if len(l.pending) == 0 {
+	marker := false
+	if cancel {
+		if compensable, _ := readyFactsOf(w.dag, d); compensable {
+			d.SetRollingBack(true)
+			d.SetTriggerCause(TriggerCanceled)
+			var armed []string
+			d.ForEachWait(func(name string, _ int64) { armed = append(armed, name) })
+			for _, name := range armed {
+				d.ClearWait(name)
+			}
+			marker = true
+			l.marked = true
+		}
+	}
+	if len(l.pending) == 0 && !marker {
 		l.checkRequests = false
 		return nil
 	}
@@ -584,14 +645,36 @@ func (x *readyDrive) reserveDurable(name string) (currentAttempt, error) {
 		op.dueAt = row.nextEligible
 	}
 	l.add(op)
+	prevWait, waited := x.base.GetWait(name)
 	x.base.SetNodeStatus(name, Pending)
 	x.base.ClearWait(name)
+	if h := queuedReserveHookForTest; h != nil && x.qr != nil {
+		h()
+	}
 	if err := x.commit(); err != nil {
+		if errors.Is(err, errAdmissionCancelled) {
+			// Refused in its own transaction (M26 R4d-3, C3): nothing committed. The node keeps its stored shape for
+			// the drain's checkpoint and the cancellation pass, which writes the whole state (the refused commit
+			// drained the captured changes).
+			// A reservation starts only from Never (Pending) or a due Deferred (Waiting, its wait armed).
+			if row.state == AttemptStateDeferred {
+				x.base.SetNodeStatus(name, Waiting)
+			} else {
+				x.base.SetNodeStatus(name, Pending)
+			}
+			if waited {
+				x.base.SetWait(name, prevWait)
+			}
+			l.fullNext = true
+		}
 		return currentAttempt{}, err
 	}
 	n := row.used + 1
 	return currentAttempt{number: n, remaining: row.maxAttempts - n}, nil
 }
+
+// queuedReserveHookForTest (tests only) runs right before a queued durable reservation commits.
+var queuedReserveHookForTest func()
 
 // nextDurableWake returns the remaining monotonic time to the first pending retry.
 func (x *readyDrive) nextDurableWake(inFlight map[string]bool) (time.Duration, bool) {
@@ -604,7 +687,7 @@ func (x *readyDrive) nextDurableWake(inFlight map[string]bool) (time.Duration, b
 	if best.IsZero() {
 		return 0, false
 	}
-	return max(0, time.Until(best)), true
+	return max(0, best.Sub(x.ledger.monoNow())), true
 }
 
 // acceptDurable records a durable node's outcome with its node transition (the D2 table). halted is the coordinator's
@@ -625,6 +708,14 @@ func (x *readyDrive) acceptDurable(r readyResult, halted bool) (AttemptKind, boo
 		x.base.SetWait(name, now+op.delay)
 	}
 	hard := false
+	if r.refused {
+		// Positively refused at its admission (M26 R4d-3, C3): never invoked, its number consumed; the cancellation
+		// that refused it will not run it again.
+		op.event, op.next = AttemptAbandoned, AttemptStateClosed
+		x.base.SetNodeStatus(name, Skipped)
+		l.add(op)
+		return op.event, false
+	}
 	switch r.kind {
 	case readyDone:
 		x.apply(r)
@@ -666,13 +757,23 @@ func (w *Workflow) executeReadyDurable(ctx context.Context, data *WorkflowData, 
 	resumable *resumableInvocation) error {
 	signals, _ := w.Store.(SignalStore) //nolint:errcheck // absent = no mailbox
 	ack := func(ids []string) error {
+		if l.qr != nil {
+			return l.qr.ackBound(ids)
+		}
 		if signals != nil {
 			signals.AckSignals(w.WorkflowID, ids) //nolint:errcheck,gosec // best-effort: an unacked id stays inert
 		}
 		return nil
 	}
-	commit := func() error { return l.commit(data) }
-	return w.executeReady(ctx, data, commit, ack, l.save, signals, resumable, nil, l)
+	commit := func() error {
+		err := l.commit(data)
+		if l.qr != nil && errors.Is(err, ErrCorruptData) {
+			// Tag the failed checkpoint at its origin, before the generic fault exit.
+			tagQueuedFault(l.qr, err)
+		}
+		return err
+	}
+	return w.executeReady(ctx, data, commit, ack, l.save, signals, resumable, l.qr, l)
 }
 
 // finishDurableRollback rolls a durable run back strictly: a failed level save stops the pass before any further
@@ -693,7 +794,11 @@ func (x *readyDrive) executeDurable(runCtx context.Context, n *Node, snapshot *W
 	spanCtx, span := tracer.Start(runCtx, n.name)
 	actx := context.WithValue(spanCtx, currentAttemptKey{}, a)
 	start := time.Now()
-	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, func(context.Context) error { return nil })
+	admit := func(context.Context) error { return nil } // a direct drive: its final local check only
+	if x.qr != nil {
+		admit = x.qr.admitForward // M26 R4d-3 (C3): the exact claim and no committed cancellation, in one read
+	}
+	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, admit)
 	if !res.gated {
 		res.elapsed, res.elapsedKnown = int64(time.Since(start)), true
 	}
@@ -706,6 +811,8 @@ func (x *readyDrive) executeDurable(runCtx context.Context, n *Node, snapshot *W
 		switch {
 		case context.Cause(runCtx) == errFailFast: //nolint:errorlint // the coordinator's own cancellation marker
 			res.interruptedBy = InterruptHalt
+		case context.Cause(runCtx) == errQueueCancelObserved: //nolint:errorlint // the queue drive's own marker
+			res.interruptedBy = InterruptCancel // M26 R4d-3: the operator's cancellation, not a host shutdown
 		case x.resumable != nil:
 			res.interruptedBy = InterruptHost
 		default:

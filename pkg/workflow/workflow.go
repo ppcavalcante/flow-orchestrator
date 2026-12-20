@@ -507,6 +507,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 
 	// M26 R4b-2: a durable graph's drive binds the run to its attempt ledger and owns every write of it.
 	if w.durableDrive() {
+		if qr := queueRunOf(fence); qr != nil { // M26 R4d-3: the queued durable drive, under its queue claim
+			return w.executeQueuedDurableLocked(ctx, qr, fence, resumable)
+		}
 		return w.executeDurableLocked(ctx, resumable)
 	}
 

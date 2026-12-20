@@ -105,6 +105,12 @@ type driveFenceOffer struct {
 	f driveFence
 }
 
+// queueOffered reports whether ctx offers w a queue drive's fence (its queue authority).
+func queueOffered(ctx context.Context, w *Workflow) bool {
+	offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer) //nolint:errcheck // absent = no offer
+	return offer != nil && offer.w == w && offer.f.queue != nil
+}
+
 func offerDriveFence(ctx context.Context, w *Workflow, f driveFence) context.Context {
 	return context.WithValue(ctx, driveFenceOfferKey{}, &driveFenceOffer{w: w, f: f})
 }
@@ -168,7 +174,8 @@ func resolveDriveFence(ctx context.Context, w *Workflow) (context.Context, *SQLi
 	// authority: refused before anything runs. Binding is sticky, and the post-load recheck (verifyOwnershipBound) and
 	// every journal write check it again.
 	// M26 R4b-2: the durable drive itself is the exception; it validates the binding before anything runs.
-	if !w.durableDrive() || s.dur.mp {
+	// M26 R4d-3: so is a queued durable drive, offered its queue claim; its open validates the binding under it.
+	if !w.durableDrive() || (s.dur.mp && f.queue == nil) {
 		if err := s.refuseAttemptBoundNow("drive", w.WorkflowID); err != nil {
 			return ctx, nil, driveFence{}, false, err
 		}

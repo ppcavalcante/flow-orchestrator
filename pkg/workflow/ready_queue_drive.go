@@ -60,11 +60,83 @@ type queueRun struct {
 	// executed: this drive entered a ready forward or rollback drive (R6's meaning; set once).
 	executed atomic.Bool
 
+	// M26 R4d-3: the forward drive's interruption, and a queued durable park's wake proposal (wake, below).
+	interrupt context.CancelCauseFunc
+
 	mu      sync.Mutex
 	end     queueEnd
 	outcome readyOutcome
 	proof   *rollbackProof
 	diag    error
+	wake    *parkWake
+}
+
+// tagParked tags a park with the drive's wake proposal (nil: none, the settlement polls).
+func (r *queueRun) tagParked(w *parkWake) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.end != queueEndNone {
+		return
+	}
+	r.end, r.outcome, r.diag, r.wake = queueEndOutcome, readyParked, nil, w
+}
+
+// parkProposal returns the wake proposal of a tagged park.
+func (r *queueRun) parkProposal() *parkWake {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.wake
+}
+
+// errAdmissionCancelled is a queued durable run's positive refusal of a reservation or an invocation: its
+// cancellation is committed (M26 R4d-3, C3). It is neither a loss nor a timeout.
+var errAdmissionCancelled = errors.New("queue admission: the run's cancellation is committed")
+
+// admitForward checks the exact open claim and cancellation together for a queued durable run.
+// A refusal interrupts the forward drive for its cancellation pass. An unreadable cancellation
+// latches the loss, as an unverifiable claim does.
+func (r *queueRun) admitForward(ctx context.Context) error {
+	if h := queuedAdmitHookForTest; h != nil {
+		h()
+	}
+	if !r.a.usable() {
+		return fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, r.id)
+	}
+	cancelled, err := r.s.admitQueuedDurable(r.id, r.fence) // one observation: the exact claim and the cancellation
+	if err != nil {
+		return err // the store latched loss before releasing its lock
+	}
+	if !r.a.usable() { // a loss latched while the read blocked
+		return fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, r.id)
+	}
+	if cancelled {
+		r.interruptFor(errQueueCancelObserved)
+		return errAdmissionCancelled
+	}
+	return ctx.Err()
+}
+
+// queuedAdmitHookForTest (tests only) runs at the start of each queued durable forward admission.
+var queuedAdmitHookForTest func()
+
+// interruptFor interrupts the forward drive (as the cancellation watcher does).
+func (r *queueRun) interruptFor(cause error) {
+	if r.interrupt != nil {
+		r.interrupt(cause)
+	}
+}
+
+// ackBound acknowledges consumed signals under the claim, as a queue drive's ack does: a failure is tolerated while
+// the drive still owns the run.
+func (r *queueRun) ackBound(ids []string) error {
+	err := r.s.ackSignalsBound(r.id, ids, r.fence)
+	if err == nil || errors.Is(err, ErrFencedOut) {
+		return err
+	}
+	if verr := r.s.verifyOwnershipBound(r.id, r.fence); verr != nil {
+		return fmt.Errorf("%w (acknowledging the consumed signals failed: %v)", verr, err) //nolint:errorlint // the ack error is diagnostic text only
+	}
+	return nil
 }
 
 // tag records the drive's end; the first tag wins (a return site tags once, and an outer site never overrides it).
@@ -282,11 +354,13 @@ func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimR
 	}
 	id := w.WorkflowID
 	f := claimedFence(id, c.token, nil)
-	a := &queueAuthority{claim: c, factsOf: func(d *WorkflowData) (bool, bool) { return readyFactsOf(w.dag, d) }}
+	a := &queueAuthority{claim: c, factsOf: func(d *WorkflowData) (bool, bool) { return readyFactsOf(w.dag, d) },
+		durable: w.durableDrive()}
 	f.queue = a
 	run := &queueRun{s: s, id: id, a: a, fence: f}
 	a.run = run
 	runCtx, interrupt := context.WithCancelCause(ctx) // the forward drive's context only
+	run.interrupt = interrupt
 	stop := make(chan struct{})
 	var helpers sync.WaitGroup
 	defer func() { // every exit is final: closed (under the authority's mutex), then the helpers stopped and joined
@@ -330,7 +404,7 @@ func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimR
 		return queueDriveResult{Err: err}, err
 	}
 	run.cancelOnly = facts.cancelRequested && !facts.halted && !facts.rollingBack
-	switch perr := w.preflightReady(); {
+	switch perr := w.preflightReadyFor(true); {
 	case perr != nil:
 		// A definition the drive can never run here (a signal key colliding with a declared write): poison, before
 		// anything is claimed or run. The settlement table keeps the claim when the run owes anything.
@@ -338,7 +412,8 @@ func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimR
 	case run.cancelOnly && !facts.hasJournal:
 		// Nothing ran and nothing is owed: settle the cancellation without a drive (and without an identity write).
 		run.tag(queueEndOutcome, readyCancelled, nil)
-	case !facts.hasJournal && len(input) > 0 && !w.seedQueued(run, input):
+	case !w.durableDrive() && !facts.hasJournal && len(input) > 0 && !w.seedQueued(run, input):
+		// (a durable run's input was bound with its binding at its first dispatch: prepareQueuedDurable, M26 R4d-3)
 		// the seed failed; its result is tagged
 	default:
 		w.runQueuedDrive(runCtx, run)
@@ -394,21 +469,10 @@ func queueCancelWatcher(s *SQLiteStore, id string, stop <-chan struct{}, every t
 // seed landed; otherwise the result is tagged — a lost claim, corrupt state (no settlement), invalid input (poison)
 // or a trusted store fault (a budgeted retry).
 func (w *Workflow) seedQueued(run *queueRun, input []byte) bool {
-	kv, err := decodeInputObject(input)
-	if err == nil && kv == nil {
-		err = fmt.Errorf("%w: input is JSON null, not an object", ErrValidation)
-	}
+	d, err := queuedSeedData(run.id, input)
 	if err != nil {
 		run.tag(queueEndRejected, readyPoison, err)
 		return false
-	}
-	d := NewWorkflowData(run.id)
-	for k, v := range kv {
-		if isReservedKey(k) {
-			run.tag(queueEndRejected, readyPoison, fmt.Errorf("%w: input key %q is reserved for the engine", ErrValidation, k))
-			return false
-		}
-		d.Set(k, v)
 	}
 	err = run.s.saveBound(d, run.fence)
 	switch {
@@ -426,9 +490,28 @@ func (w *Workflow) seedQueued(run *queueRun, input []byte) bool {
 	return false
 }
 
+// queuedSeedData decodes a queued run's input into its data-only seed: a JSON object with no reserved engine key.
+func queuedSeedData(id string, input []byte) (*WorkflowData, error) {
+	kv, err := decodeInputObject(input)
+	if err == nil && kv == nil {
+		err = fmt.Errorf("%w: input is JSON null, not an object", ErrValidation)
+	}
+	if err != nil {
+		return nil, err
+	}
+	d := NewWorkflowData(id)
+	for k, v := range kv {
+		if isReservedKey(k) {
+			return nil, fmt.Errorf("%w: input key %q is reserved for the engine", ErrValidation, k)
+		}
+		d.Set(k, v)
+	}
+	return d, nil
+}
+
 // runQueuedDrive runs one drive of the run in its mode, through the ordinary drive path with the queue fence offered.
 func (w *Workflow) runQueuedDrive(ctx context.Context, run *queueRun) {
-	if perr := w.preflightReady(); perr != nil {
+	if perr := w.preflightReadyFor(true); perr != nil {
 		run.tag(queueEndRejected, readyPoison, perr) // before any lock or claim: the definition cannot run here
 		return
 	}
@@ -496,7 +579,11 @@ func (w *Workflow) settleQueued(ctx context.Context, run *queueRun, maxAttempts 
 			// unavailable to it, which the table decides from the durable facts (R3d-2c).
 			outcome = readyUnavailable
 		}
-		d, err := w.settleUnder(run, readySettle{outcome: outcome, proof: proof, maxAttempts: maxAttempts})
+		rs := readySettle{outcome: outcome, proof: proof, maxAttempts: maxAttempts}
+		if outcome == readyParked {
+			rs.wake = run.parkProposal() // M26 R4d-3: a queued durable park's wake proposal (nil polls)
+		}
+		d, err := w.settleUnder(run, rs)
 		switch {
 		case err == nil:
 			return queueDriveResult{Disposition: d, Executed: run.executed.Load(), Err: diag}, nil
@@ -587,7 +674,7 @@ func (r *queueRun) retag(o readyOutcome, diag error) {
 func (r *queueRun) reset(cancelOnly bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.end, r.outcome, r.proof, r.diag = queueEndNone, 0, nil, nil
+	r.end, r.outcome, r.proof, r.diag, r.wake = queueEndNone, 0, nil, nil, nil
 	r.cancelOnly = cancelOnly
 }
 

@@ -105,6 +105,7 @@ type readyResult struct {
 	waitClear bool
 	consumed  []string
 	gated     bool // ended at its admission (M26 R3d-2b): user code never ran
+	refused   bool // gated by a positive refusal: a queued durable run's committed cancellation (M26 R4d-3, C3)
 
 	// M26 R4b-2, a durable node's attempt: its number, the classifier's verdict on a failure, how long it ran, and
 	// its span, which the coordinator ends once the outcome is committed.
@@ -144,7 +145,36 @@ func (x *readyDrive) admitFn() func(context.Context) error {
 	if x.qr == nil {
 		return nil
 	}
+	if x.ledger != nil {
+		return x.qr.admitForward // M26 R4d-3 (C3): a queued durable run also refuses after a cancellation
+	}
 	return x.qr.admit
+}
+
+// tagPark tags a park of the queue drive: a queued durable run's carries its wake proposal (M26 R4d-3) — the journal
+// revision it read and whether a waiting node is external (anything but a timer or a deferred retry).
+func (x *readyDrive) tagPark() {
+	if x.qr == nil {
+		return
+	}
+	if x.ledger == nil {
+		x.qr.tag(queueEndOutcome, readyParked, nil)
+		return
+	}
+	external := false
+	for _, name := range x.names {
+		if st, _ := x.base.GetNodeStatus(name); st != Waiting {
+			continue
+		}
+		if row, ok := x.ledger.rows[name]; ok && row.state == AttemptStateDeferred {
+			continue
+		}
+		if _, timer := x.w.dag.nodes[name].action.(*timerAction); timer {
+			continue
+		}
+		external = true
+	}
+	x.qr.tagParked(&parkWake{journalRev: x.ledger.rev, external: external})
 }
 
 // tag tags the queue drive's result at a return site (no-op for any other drive).
@@ -181,11 +211,15 @@ func readyConsumesSignals(d *DAG) bool {
 
 // preflightReady refuses a ready drive its store cannot support, before the locker claims anything. Level graphs
 // pass.
-func (w *Workflow) preflightReady() error {
+func (w *Workflow) preflightReady() error { return w.preflightReadyFor(false) }
+
+// preflightReadyFor is preflightReady for a queue drive (queued: driveQueuedWith, or ExecuteResumable offered a queue
+// drive's fence), which may drive a durable graph on a multi-process store (M26 R4d-3).
+func (w *Workflow) preflightReadyFor(queued bool) error {
 	if w.dag == nil || w.dag.mode != DurableReadyNodes {
 		return nil
 	}
-	if err := w.refuseDurableDrive(); err != nil { // M26 R4a/R4b-2: before any claim, delivery, seed or action
+	if err := w.refuseDurableDrive(queued); err != nil { // M26 R4a/R4b-2: before any claim, delivery, seed or action
 		return err
 	}
 	if w.Store == nil || interfaceHoldsNil(w.Store) {
@@ -531,6 +565,12 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 						continue
 					}
 					a, err := x.reserveDurable(name) // committed before anything runs
+					if errors.Is(err, errAdmissionCancelled) {
+						// M26 R4d-3 (C3): refused in its own transaction (nothing committed): the drive is interrupted
+						// for its cancellation pass and keeps what is draining.
+						x.qr.interruptFor(errQueueCancelObserved)
+						break
+					}
 					if err != nil {
 						stop(err)
 						break
@@ -662,10 +702,10 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			}
 			return x.w.finishRollback(x.base, execErr, x.save)
 		}
-		if x.ledger != nil {
+		if x.ledger != nil && x.qr == nil {
 			return x.ledger.retireHalt(x.base, execErr)
 		}
-		x.tag(queueEndOutcome, readyHalted, execErr)
+		x.tag(queueEndOutcome, readyHalted, execErr) // a queued durable run retires in its settlement
 		return execErr
 	}
 	if err := hostCtx.Err(); err != nil && x.resumable != nil {
@@ -708,6 +748,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 	// Nothing is runnable: the run is done, or parked on a waiting node (its dependents stay Pending behind it). A
 	// durable node whose last attempt's outcome is unknown holds its dependents: reported with any park (M26 R4b-2).
 	if ierr := x.indeterminate(); ierr != nil {
+		x.tagPark() // a queued durable run parks on its blocking unknowns too (M26 R4d-3)
 		for _, name := range x.names {
 			if st, _ := x.base.GetNodeStatus(name); st == Waiting {
 				return errors.Join(ErrSuspended, ierr)
@@ -719,7 +760,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 	for _, name := range x.names {
 		st, _ := x.base.GetNodeStatus(name)
 		if st == Waiting {
-			x.tag(queueEndOutcome, readyParked, nil)
+			x.tagPark()
 			return ErrSuspended
 		}
 		if !isTerminalStatus(st) && stalled == "" {
@@ -828,6 +869,12 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 		gate = func(nctx context.Context) (readyResult, bool) {
 			err := admit(ctx)
 			switch {
+			case own != nil && context.Cause(nctx) == own && errors.Is(err, errAdmissionCancelled): //nolint:errorlint // identity of this scope's marker
+				// The node's own timeout won its context before the cancellation was seen: its failure stands.
+				return readyResult{node: n, kind: readyFailed, err: fmt.Errorf("node %s execution failed: %w", n.name, own)}, true
+			case errors.Is(err, errAdmissionCancelled):
+				// A positive refusal (M26 R4d-3, C3): the run's cancellation, not a loss, timeout or interruption.
+				return readyResult{node: n, kind: readyInterrupted, refused: true, err: fmt.Errorf("node %s: %w", n.name, err)}, true
 			case err != nil && ctx.Err() == nil: // a genuine loss or an unverifiable claim
 				return readyResult{node: n, kind: readyFault, err: fmt.Errorf("node %s: %w", n.name, err)}, true
 			case own != nil && context.Cause(nctx) == own: //nolint:errorlint // identity of this scope's marker
@@ -862,7 +909,15 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 			return res // the node's own timeout ended its retries: the last failure stands, whatever happened since
 		}
 		switch {
-		case ctx.Err() != nil: // the drive was cancelled before this attempt: the node's outcome is still open
+		case ctx.Err() != nil:
+			// The watcher can win between Started and the first instruction of the worker.
+			// Confirm cancellation under this claim before recording non-invocation.
+			if n.durableRetry != nil && gate != nil && context.Cause(ctx) == errQueueCancelObserved { //nolint:errorlint // exact engine cause
+				if r, stop := gate(nodeCtx); stop {
+					r.gated = true
+					return r
+				}
+			}
 			return interrupted()
 		case attempt > 0 && nodeCtx.Err() != nil: // the node's own timeout ended its retries: the last failure stands
 			return res

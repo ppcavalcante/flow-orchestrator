@@ -56,7 +56,7 @@ func (w *Workflow) ExecuteResumable(ctx context.Context) error {
 		return fmt.Errorf("%w: ExecuteResumable drives a DurableReadyNodes graph; workflow %q is a level graph (use Execute)",
 			ErrValidation, w.WorkflowID)
 	}
-	if err := w.preflightReady(); err != nil {
+	if err := w.preflightReadyFor(queueOffered(ctx, w)); err != nil {
 		return err
 	}
 	inv := &resumableInvocation{w: w}

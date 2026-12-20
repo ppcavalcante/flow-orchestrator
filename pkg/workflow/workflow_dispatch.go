@@ -344,6 +344,10 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 		// before any bind, seed or drive, and left claimed with nothing executed (no terminal write, no parent wake),
 		// for a worker that can run it.
 		if rerr := refuseDurableRetry(dag); rerr != nil {
+			if queuedRetryDispatch && item.ParentID == "" {
+				// M26 R4d-3: a top-level queued durable run, bound to its attempt ledger at this first dispatch.
+				return dispatchFirstDurable(ctx, store, reg, res, item, claim, maxAttempts, dag)
+			}
 			d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
 			return settled(res, d, serr, fmt.Errorf("queued run %q: %w", item.WorkflowID, rerr), nil)
 		}
@@ -849,6 +853,36 @@ func dispatchFirstReady(ctx context.Context, store *SQLiteStore, reg *Registry, 
 	}
 }
 
+// dispatchFirstDurable binds a top-level queued run whose graph has durable nodes to the queue and its attempt ledger
+// under its claim, with its input as the seed, then drives it (M26 R4d-3). Bad input or a preflight failure
+// fails the unmanaged run. A bind refusal leaves the claim in place. Loss allows only a probe, and an
+// unknown bind outcome drives nothing.
+func dispatchFirstDurable(ctx context.Context, store *SQLiteStore, reg *Registry, res DispatchResult, item WorkItem,
+	claim claimRef, maxAttempts int, dag *DAG) (DispatchResult, error) {
+	err := prepareQueuedDurable(store, dag, item.WorkflowID, claim, item.Input)
+	switch {
+	case err == nil:
+		return driveReadyDispatch(ctx, store, reg, res, item, claim, maxAttempts, dag)
+	case errors.Is(err, errBadQueuedInput), errors.Is(err, errBadQueuedDefinition):
+		return failClaimedItem(store, res, claim, item, err)
+	case errors.Is(err, ErrFencedOut):
+		d, perr := store.settleReadyClaim(item.WorkflowID, claim, readySettle{probe: true}, false)
+		if errors.Is(perr, errClaimStillCurrent) {
+			perr = fmt.Errorf("%w: %q: the bind could not confirm its claim", errQueueUnsettled, item.WorkflowID)
+		}
+		if perr == nil {
+			readyDispatchMetrics(store, d)
+		}
+		return settled(res, d, perr, fmt.Errorf("bind %q: %w", item.WorkflowID, err), nil)
+	case errors.Is(err, ErrValidation), errors.Is(err, ErrDefinitionChanged), errors.Is(err, ErrAttemptRunBound),
+		errors.Is(err, ErrDAGNotBuilt), errors.Is(err, ErrCorruptData):
+		d, serr := store.settleClaim(item.WorkflowID, claim, DispositionLeftClaimed, 0, false) // nothing executed
+		return settled(res, d, serr, fmt.Errorf("run %q cannot become a queued durable run: %w", item.WorkflowID, err), nil)
+	default:
+		return settled(res, DispositionUnknown, fmt.Errorf("%w: bind %q: %w", errQueueUnsettled, item.WorkflowID, err), nil, nil)
+	}
+}
+
 // dispatchReady dispatches a claimed queued ready run (M26 R3d-2c): it builds the run's definition and drives it. A
 // definition that cannot be built — an unregistered type, a failed factory, a nil graph, a graph that is not a ready
 // graph — runs nothing: the ready table decides from the durable facts (readyUnavailable).
@@ -860,6 +894,11 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 			fmt.Errorf("%w: claimed type %q is not registered", ErrValidation, item.Type))
 	}
 	dag, ferr := entry.build(item.Input)
+	// M26 R4d-3: a queued durable run (its retry row) runs only a definition with durable nodes, and only it does.
+	retryRow, rerr := store.queuedRetryRow(item.WorkflowID)
+	if rerr != nil {
+		return settled(res, DispositionUnknown, fmt.Errorf("%w: %q: %w", errQueueUnsettled, item.WorkflowID, rerr), nil, nil)
+	}
 	switch {
 	case ferr != nil:
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
@@ -871,7 +910,12 @@ func dispatchReady(ctx context.Context, store *SQLiteStore, reg *Registry, res D
 		// M26 R3d-2d: a pinned child whose registry builds another version runs nothing (whatever its mode).
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts, &ChildVersionMismatchError{ChildID: item.WorkflowID,
 			Type: item.Type, Expected: item.childVersion, Actual: dag.DefinitionVersion()})
-	case refuseDurableRetry(dag) != nil:
+	case retryRow && (refuseDurableRetry(dag) == nil || item.ParentID != "" || !queuedRetryDispatch):
+		// M26 R4d-3: a queued durable run whose factory no longer builds durable nodes (or that this worker may not
+		// drive) runs nothing: the ready table decides, never the ordinary path.
+		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
+			fmt.Errorf("%w: queued durable run %q: %w", ErrValidation, item.WorkflowID, errDurableRetryUnavailable))
+	case !retryRow && refuseDurableRetry(dag) != nil:
 		// M26 R4a: a managed run whose factory now builds durable retries runs nothing: the ready table decides.
 		return settleReadyUnavailable(store, res, item, claim, maxAttempts,
 			fmt.Errorf("queued ready run %q: %w", item.WorkflowID, refuseDurableRetry(dag)))

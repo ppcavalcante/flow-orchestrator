@@ -156,6 +156,9 @@ type queueAuthority struct {
 	// factsOf, when set, derives the sticky facts from the snapshot a journal write is writing; that write records
 	// them in its own transaction (R3d-2b). It runs under the store lock and must not take mu.
 	factsOf func(*WorkflowData) (compensable, halted bool)
+	// durable: the drive of a queued durable run (M26 R4d-3): its run is bound to a queued attempt ledger, which its
+	// ownership checks require instead of refusing.
+	durable bool
 
 	// lost latches the loss of the claim, or the inability to verify it (R3d-2b): once set, nothing is admitted and no
 	// authorized write is made. It never clears.

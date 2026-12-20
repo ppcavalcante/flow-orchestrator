@@ -609,8 +609,13 @@ func (s *SQLiteStore) verifyOwnership(workflowID string) error {
 
 // verifyOwnershipBound is verifyOwnership for the claim f a drive is bound to (see driveFence).
 func (s *SQLiteStore) verifyOwnershipBound(workflowID string, f driveFence) error {
-	// M26 R4a: an id bound since this drive started is refused here, after its load and before any effect.
-	if err := s.refuseAttemptBoundNow("drive", workflowID); err != nil {
+	// M26 R4a: an id bound since this drive started is refused here, after its load and before any effect. M26 R4d-3:
+	// a queued durable drive requires its run's queued binding instead (a direct binding is refused).
+	if f.queue != nil && f.queue.durable {
+		if err := s.requireQueuedBindingNow(workflowID); err != nil {
+			return f.latchOnFail(err)
+		}
+	} else if err := s.refuseAttemptBoundNow("drive", workflowID); err != nil {
 		return err
 	}
 	if f.queue == nil {
