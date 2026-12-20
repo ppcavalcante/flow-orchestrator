@@ -349,6 +349,9 @@ token-holder terminalizes). It is idempotent: a double-cancel or a cancel-of-ter
 invariant — a `cancel_requested` workflow is never resumed-from-frontier. See
 [ADR-0017](../architecture/adr/0017-cancel-of-running-workflow.md).
 
+For an unqueued SQLite workflow, see [Cancelling a direct workflow](direct-drive.md)
+for `PrepareDrive`, `ExecuteDrive`, `RequestCancel` and `DriveStatus`.
+
 ## Long actions and lease renewal
 
 Use `WithLeaseHeartbeat` when an action, factory or compensation can run for a long time

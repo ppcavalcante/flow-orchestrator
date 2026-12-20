@@ -182,6 +182,10 @@ func TestDirectExit_SuccessorDrainUnknown(t *testing.T) {
 	got, err := b.driveStatus(ctx, ref)
 	require.NoError(t, err)
 	require.Equal(t, st, got)
+	public, err := b.DriveStatus(ctx, DriveRef{ref})
+	require.NoError(t, err)
+	require.True(t, public.Terminal && public.Drained && public.PredecessorUnknown)
+	require.Equal(t, st.DrainedEpoch, public.DrainedEpoch)
 }
 
 func TestDirectExit_RecoverFailedFinalSave(t *testing.T) {

@@ -14,8 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// Private until the prepared driver can recover a generation. The ref survives
-// reopening the database. A physical clone retains the same logical identity.
+// Internal identity behind DriveRef. A physical clone retains the same logical identity.
 type driveRef struct {
 	StoreID    [16]byte
 	WorkflowID string
@@ -419,11 +418,32 @@ func (s *SQLiteStore) driveStatus(ctx context.Context, r driveRef) (directStatus
 	if err := r.validate(); err != nil {
 		return directStatus{}, err
 	}
-	st, err := readDirectStatus(ctx, s.db, r.WorkflowID)
-	if err == nil && st.Ref != r {
+	return readDirectRef(ctx, s.db, r)
+}
+
+// Distinguish a missing generation from the wrong database, including one
+// that has never been prepared. Valid references still cost one snapshot.
+func readDirectRef(ctx context.Context, q rowQuerier, r driveRef) (directStatus, error) {
+	st, err := readDirectStatus(ctx, q, r.WorkflowID)
+	if errors.Is(err, errDriveRefStale) {
+		var same bool
+		if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM store_identity WHERE singleton=1 AND store_id=?)`, r.StoreID[:]).Scan(&same); e != nil {
+			return directStatus{}, classifyTxErr("check drive database", e)
+		}
+		if !same {
+			return directStatus{}, ErrDriveStoreMismatch
+		}
+	}
+	if err != nil {
+		return directStatus{}, err
+	}
+	if st.Ref.StoreID != r.StoreID {
+		return directStatus{}, ErrDriveStoreMismatch
+	}
+	if st.Ref != r {
 		return directStatus{}, errDriveRefStale
 	}
-	return st, err
+	return st, nil
 }
 
 func (s *SQLiteStore) listDrives(ctx context.Context, after string, limit int) ([]directStatus, error) {
@@ -453,12 +473,9 @@ func (s *SQLiteStore) requestCancel(ctx context.Context, r driveRef, reason uint
 	var st directStatus
 	err := s.directImmediate(ctx, r.WorkflowID, nil, func(q directDB) error {
 		var e error
-		st, e = readDirectStatus(ctx, q, r.WorkflowID)
+		st, e = readDirectRef(ctx, q, r)
 		if e != nil {
 			return e
-		}
-		if st.Ref != r {
-			return errDriveRefStale
 		}
 		if st.Terminal || st.CancelRequested {
 			return nil

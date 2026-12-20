@@ -108,7 +108,11 @@ func TestDirectStorage_IdentityAndPaging(t *testing.T) {
 	stale := x.ref
 	stale.StoreID = r.StoreID
 	_, err = b.requestCancel(ctx, stale, 7)
-	require.ErrorIs(t, err, errDriveRefStale)
+	require.ErrorIs(t, err, ErrDriveStoreMismatch)
+	stale = x.ref
+	stale.WorkflowID = preparedID + "missing"
+	_, err = b.driveStatus(ctx, stale)
+	require.ErrorIs(t, err, ErrDriveRefStale)
 	stale = x.ref
 	stale.Generation = y.ref.Generation
 	_, err = b.driveStatus(ctx, stale)

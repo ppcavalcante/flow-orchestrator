@@ -52,6 +52,7 @@ The numbering is a learning order, not a dependency order — jump to whichever 
 | # | Example | Shows |
 |---|---------|-------|
 | 12 | [`12-observability`](12-observability/) | Exporting the in-memory metrics to OpenTelemetry (its own Go module) |
+| 13 | [`13-prepared-drive`](13-prepared-drive/) | Prepare an unqueued SQLite workflow, park for a signal, request cancellation and drive it to a confirmed drain |
 | ★ | [`capstone-document-pipeline`](capstone-document-pipeline/) | A realistic app combining fan-out, choice, approval, a sub-workflow, and durable multi-worker dispatch — the full capability set in one place |
 
 ## Conventions

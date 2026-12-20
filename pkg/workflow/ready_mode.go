@@ -38,10 +38,11 @@ import (
 // state, and what it writes there — data keys, outputs, waits, any node's status — is discarded; the engine alone
 // records the node as Compensated or CompensationFailed. (LevelExecution keeps its compensations' shared view.)
 //
-// WithDurableRetry requires a direct drive on a single-process *SQLiteStore. A lost attempt consumes a number.
-// A forward retry requires remaining budget and a due deadline. An unknown final outcome blocks the node
-// until resolved or stopped. The queue and queued-child behavior below excludes graphs with durable forward
-// retries. WithCompensationRetries alone works on queued ready graphs.
+// A prepared drive uses [SQLiteStore.PrepareDrive] and [Workflow.ExecuteDrive] for durable operator
+// cancellation. WithDurableRetry requires an ordinary direct drive on single-process SQLite or a top-level
+// queued drive on multi-process SQLite. Prepared drives and queued children refuse it. A lost attempt
+// consumes a number. A forward retry requires remaining budget and a due deadline. An unknown final
+// outcome blocks the node until resolved or stopped. WithCompensationRetries alone works on queued ready graphs.
 //
 // Queue dispatch (RunNext, RunNextResult, Pool and the runs scheduled fires enqueue; SQLite) binds an ordinary or
 // scheduled ready run to the queue under its first eligible claim — never a run that already has journal progress,

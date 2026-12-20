@@ -17,12 +17,6 @@ const (
 
 var errDirectRedirect = errors.New("prepared settlement observed a pending cancellation")
 
-// executeDrive is private until public enablement. A replay returns the
-// immutable status, without reconstructing the previous caller's error.
-// A rollback timeout cancels undo cooperatively. A compensation that
-// ignores cancellation can block this call indefinitely. While waiting
-// for it to return, an enabled heartbeat keeps renewing a held grant.
-// Only a joined pass can release the pin and acknowledge drain.
 func (w *Workflow) executeDrive(ctx context.Context, ref driveRef) (directStatus, error) {
 	o, err := w.openDirectDrive(ctx, ref)
 	if err != nil {

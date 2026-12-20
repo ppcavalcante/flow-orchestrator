@@ -34,6 +34,15 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Durable cancellation for unqueued SQLite workflows** (M26 R5b). Use `SQLiteStore.PrepareDrive`
+  and `Workflow.ExecuteDrive` with a `DurableReadyNodes` graph. `RequestCancel` records the first
+  reason and `DriveStatus` reports settlement, drain and uncertainty about earlier owners.
+  Prepared drives do not yet support `WithDurableRetry`. The first preparation adds row triggers
+  that affect every write to the guarded engine tables on that store, including claims, heartbeat
+  renewals, queue and signal writes. Only delta checkpoints were measured. A local arm64 interleaved
+  A/B run of `BenchmarkSQLiteDeepDurable_Delta/delta-batched-wal/depth=1000` took 345 ms before
+  preparation and 420 ms after (about 20% longer).
+  See [Cancelling a direct workflow](docs/guides/direct-drive.md) before upgrading.
 - **Opt-in lease heartbeat for long actions** (M26 R5a). On a `WithMultiProcess()` SQLite store,
   `WithLeaseHeartbeat(0)` renews every third of the lease duration and adds a monotonic cutoff to
   dispatch and direct drives using `WithMultiProcessLocker`. Loss of ownership or an unconfirmed
