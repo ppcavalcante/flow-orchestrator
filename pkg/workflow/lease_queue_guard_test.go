@@ -71,13 +71,17 @@ func TestQueueGuard_AFirstDispatchKeepsItsClaimAcrossSeveralTTLs(t *testing.T) {
 			name = "durable"
 		}
 		t.Run(name, func(t *testing.T) {
-			a, b := lgStores(t, 600*time.Millisecond, 200*time.Millisecond)
+			// A 1.5s lease with a 250ms heartbeat: a 600ms lease lost its local cutoff to one
+			// scheduling stall on a loaded -race CI runner (CI 2026-12-20, fenced out — the safe
+			// direction). The node still spans more than two leases.
+			const ttl = 1500 * time.Millisecond
+			a, b := lgStores(t, ttl, 250*time.Millisecond)
 			_, err := a.Enqueue("wf", "job", nil)
 			require.NoError(t, err)
 			stop := make(chan struct{})
 			won := lqgContend(b, stop)
 			reg := lqgRegistry(t, durable, func(context.Context, *WorkflowData) error {
-				time.Sleep(2 * time.Second)
+				time.Sleep(ttl*2 + ttl/2)
 				return nil
 			})
 			res, err := RunNextResult(context.Background(), a, reg, "A")
