@@ -773,7 +773,7 @@ func (w *Workflow) executeReadyDurable(ctx context.Context, data *WorkflowData, 
 		}
 		return err
 	}
-	return w.executeReady(ctx, data, commit, ack, l.save, signals, resumable, l.qr, l)
+	return w.executeReady(ctx, data, commit, ack, l.save, signals, resumable, l.qr, l, nil)
 }
 
 // finishDurableRollback rolls a durable run back strictly: a failed level save stops the pass before any further
@@ -798,7 +798,7 @@ func (x *readyDrive) executeDurable(runCtx context.Context, n *Node, snapshot *W
 	if x.qr != nil {
 		admit = x.qr.admitForward // M26 R4d-3 (C3): the exact claim and no committed cancellation, in one read
 	}
-	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, admit)
+	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, nil, admit)
 	if !res.gated {
 		res.elapsed, res.elapsedKnown = int64(time.Since(start)), true
 	}

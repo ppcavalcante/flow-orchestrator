@@ -526,6 +526,7 @@ func (d *DAG) TopologicalSort() ([]*Node, error) {
 // Nodes are executed in topological order, with independent nodes potentially running in parallel.
 // Returns an error if execution fails.
 func (d *DAG) Execute(ctx context.Context, data *WorkflowData) (retErr error) {
+	ctx = clearPreparedGate(ctx)
 	if err := refuseReadyExecution(d); err != nil { // M26 R3: no ready executor in this build
 		return err
 	}

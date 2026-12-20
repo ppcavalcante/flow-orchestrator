@@ -853,6 +853,9 @@ func (f driveFence) checkGuards() error {
 // admitGuards observes the actual grants immediately before invocation. A wall jump can
 // allow takeover long before the timer. Never run this read from inside a write transaction.
 func admitGuards(ctx context.Context) error {
+	if err := admitPrepared(ctx); err != nil {
+		return err
+	}
 	sc, _ := ctx.Value(driveScopeKey{}).(*driveScope) //nolint:errcheck // no inherited guards
 	if sc == nil || len(sc.guards) == 0 {
 		return nil

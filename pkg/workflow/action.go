@@ -288,7 +288,13 @@ func (r *RetryableAction) Execute(ctx context.Context, data *WorkflowData) error
 		lastErr = err
 
 		// Should we retry?
-		if attempt == r.maxRetries || !r.retryIf(err) {
+		if attempt == r.maxRetries {
+			break
+		}
+		if e := admitPrepared(ctx); e != nil {
+			return e
+		}
+		if !r.retryIf(err) {
 			break
 		}
 

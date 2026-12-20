@@ -34,6 +34,9 @@ type mergeAction struct {
 // the executor, so reaching Execute means the merge fired.
 func (a *mergeAction) Execute(ctx context.Context, data *WorkflowData) error {
 	if a.userAction != nil {
+		if err := admitPrepared(ctx); err != nil {
+			return err
+		}
 		return a.userAction.Execute(ctx, data)
 	}
 	return nil

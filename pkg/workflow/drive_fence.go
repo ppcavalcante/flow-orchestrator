@@ -346,6 +346,7 @@ func (c *compositeLocker) acquireToken(ctx context.Context, workflowID string) (
 // one w writes to (Workflow.Store reassigned after WithMultiProcessLocker, or a locker shared across workflows) does
 // not cover w's writes: the drive is refused before anything runs.
 func (w *Workflow) acquireDrive(ctx context.Context) (context.Context, func(), error) {
+	ctx = clearPreparedGate(ctx)
 	if w.Store != nil && interfaceHoldsNil(w.Store) {
 		return ctx, nil, fmt.Errorf("%w: Workflow.Store holds a typed-nil store value", ErrValidation)
 	}

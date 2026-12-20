@@ -120,6 +120,7 @@ type readyResult struct {
 
 // readyDrive is one drive of a ready graph. Only the coordinator goroutine (run) touches base.
 type readyDrive struct {
+	direct  *directRun
 	owner   *leaseOwnership // M26 R5a-1: the lease assurance of a claimed direct drive (nil: none)
 	w       *Workflow
 	base    *WorkflowData
@@ -143,6 +144,9 @@ type readyDrive struct {
 
 // admitFn returns the queue drive's admission, or nil.
 func (x *readyDrive) admitFn() func(context.Context) error {
+	if x.direct != nil {
+		return x.direct.forward
+	}
 	if x.qr == nil {
 		if o := x.owner; o != nil { // M26 R5a-1: a claimed direct drive admits only while it has assurance of its lease
 			return func(context.Context) error { return o.admit() }
@@ -158,6 +162,9 @@ func (x *readyDrive) admitFn() func(context.Context) error {
 // tagPark tags a park of the queue drive: a queued durable run's carries its wake proposal (M26 R4d-3) — the journal
 // revision it read and whether a waiting node is external (anything but a timer or a deferred retry).
 func (x *readyDrive) tagPark() {
+	if x.direct != nil {
+		x.direct.result = readyParked
+	}
 	if x.qr == nil {
 		return
 	}
@@ -183,6 +190,9 @@ func (x *readyDrive) tagPark() {
 
 // tag tags the queue drive's result at a return site (no-op for any other drive).
 func (x *readyDrive) tag(end queueEnd, o readyOutcome, diag error) {
+	if x.direct != nil {
+		x.direct.result = o
+	}
 	if x.qr != nil {
 		x.qr.tag(end, o, diag)
 	}
@@ -431,14 +441,14 @@ func (w *Workflow) executeReadyLocked(ctx context.Context, data *WorkflowData, b
 		}
 		return nil
 	}
-	return w.executeReady(ctx, data, commit, ack, save, signals, resumable, queueRunOf(fence), nil)
+	return w.executeReady(ctx, data, commit, ack, save, signals, resumable, queueRunOf(fence), nil, nil)
 }
 
 // executeReady drives a ready graph from its loaded, identity-checked state. save is the drive's full save (fenced
 // when the drive is bound); commit checkpoints the base's captured changes and syncs them.
 func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit func() error, ack func([]string) error,
 	save func(*WorkflowData) error, signals SignalStore, resumable *resumableInvocation, qr *queueRun,
-	ledger *durableLedger) error {
+	ledger *durableLedger, direct *directRun) error {
 	d := w.dag
 	// What an earlier drive committed but could not confirm was confirmed before this drive loaded it (the deferred
 	// flush; SQLite's drive-start barrier), so a halt reported or a node launched here builds on durable state.
@@ -471,7 +481,7 @@ func (w *Workflow) executeReady(ctx context.Context, data *WorkflowData, commit 
 	}
 	x := &readyDrive{w: w, base: data, names: names, allowed: allowed, maxConc: maxConc, saga: w.hasCompensations(),
 		commit: commit, ack: ack, save: save, signals: signals, resumable: resumable, qr: qr, ledger: ledger,
-		owner: leaseOwnershipOf(ctx)}
+		owner: leaseOwnershipOf(ctx), direct: direct}
 	if d.hasBoundaries { // the read model's boundary metadata, as a level drive projects it
 		if err := d.projectBoundaries(data); err != nil {
 			return err
@@ -705,6 +715,11 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			return fmt.Errorf("ready drive of %q stopped: %w", x.w.WorkflowID, err)
 		}
 		execErr := newExecutionError(hard)
+		if x.direct != nil {
+			// The prepared driver confirms the durable first stop before undo.
+			x.direct.result = readyHalted
+			return execErr
+		}
 		if x.saga {
 			if x.qr != nil {
 				return x.w.queueRollback(x.qr, x.base, execErr, x.save)
@@ -858,7 +873,11 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 	ss SignalStore, tracer trace.Tracer) readyResult {
 	spanCtx, span := tracer.Start(runCtx, n.name)
 	defer span.End()
-	res := readyAttempts(spanCtx, n, snapshot, allowed, ss, x.resumable != nil, x.admitFn())
+	var nested preparedGate
+	if x.direct != nil {
+		nested = x.direct.forward
+	}
+	res := readyAttempts(spanCtx, n, snapshot, allowed, ss, x.resumable != nil, nested, x.admitFn())
 	if res.kind == readyFailed {
 		span.RecordError(res.err)
 		span.SetStatus(codes.Error, "node execution failed")
@@ -867,7 +886,7 @@ func (x *readyDrive) execute(runCtx context.Context, n *Node, snapshot *Workflow
 }
 
 func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
-	resumable bool, admit func(context.Context) error) readyResult {
+	resumable bool, nested preparedGate, admit func(context.Context) error) readyResult {
 	interrupted := func() readyResult { return readyResult{node: n, kind: readyInterrupted, err: context.Cause(ctx)} }
 	// own is this node's timeout, a value of its own: a timeout inherited from an enclosing scope (an outer node
 	// driving this workflow) carries another cause, and is the drive's interruption, not this node's failure.
@@ -904,7 +923,7 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 		if ctx.Err() != nil {
 			return interrupted()
 		}
-		return readyAttempt(ctx, n, snapshot, allowed, ss, nil, resumable, gate)
+		return readyAttempt(ctx, n, snapshot, allowed, ss, nil, resumable, nested, gate)
 	}
 	nodeCtx := ctx
 	if n.timeout > 0 {
@@ -934,7 +953,7 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 		case attempt > 0 && nodeCtx.Err() != nil: // the node's own timeout ended its retries: the last failure stands
 			return res
 		}
-		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss, own, resumable, gate)
+		res = readyAttempt(nodeCtx, n, snapshot, allowed, ss, own, resumable, nested, gate)
 		if res.gated {
 			return res // refused, interrupted or timed out at its admission: nothing ran
 		}
@@ -953,7 +972,7 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 // signal consumers see the mailbox (ss) and a consumed-signal collector.
 // gate, when set, admits the attempt right before user code runs; a stop it returns is the attempt's result (gated).
 func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed map[string]bool, ss SignalStore,
-	own error, resumable bool, gate func(context.Context) (readyResult, bool)) readyResult {
+	own error, resumable bool, nested preparedGate, gate func(context.Context) (readyResult, bool)) readyResult {
 	admitted := func() (readyResult, bool) {
 		if gate == nil {
 			return readyResult{}, false
@@ -969,6 +988,11 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		consumed = &consumedSignals{}
 	}
 	actx := withSignalStore(withConsumedSignals(ctx, consumed), ss)
+	// Only this attempt's callbacks need the prepared admission. Keep
+	// the drive, spans and retry loop free of the capability.
+	if nested != nil {
+		actx = context.WithValue(actx, preparedGateKey{}, nested)
+	}
 	failed := func(terminal bool, err error) readyResult {
 		return readyResult{node: n, kind: readyFailed, terminal: terminal, err: fmt.Errorf("node %s execution failed: %w", n.name, err)}
 	}
@@ -976,7 +1000,7 @@ func readyAttempt(ctx context.Context, n *Node, snapshot *WorkflowData, allowed 
 		if r, stop := admitted(); stop {
 			return r
 		}
-		return readyChoose(n, c, d, failed)
+		return readyChoose(actx, n, c, d, failed)
 	}
 	view := d
 	if !isEngineTrusted(n.action) {
@@ -1043,11 +1067,14 @@ func echoesCause(err, cause error) bool {
 
 // readyChoose selects a choice's branch. The engine evaluates the predicates itself, on a sealed copy (a predicate
 // can neither change node state nor write data), and bypasses every target but the selected one.
-func readyChoose(n *Node, c *choiceAction, d *WorkflowData, failed func(bool, error) readyResult) readyResult {
+func readyChoose(ctx context.Context, n *Node, c *choiceAction, d *WorkflowData, failed func(bool, error) readyResult) readyResult {
 	view := acquireSealedView(d, n.name)
 	defer releaseSealedView(view)
 	taken, ok := "", false
 	for _, br := range c.branches {
+		if err := admitPrepared(ctx); err != nil {
+			return readyResult{node: n, kind: readyInterrupted, err: err, gated: true}
+		}
 		if br.predicate(view) {
 			taken, ok = br.target, true
 			break

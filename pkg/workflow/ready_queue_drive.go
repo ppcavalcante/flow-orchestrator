@@ -341,6 +341,7 @@ func (w *Workflow) driveQueued(ctx context.Context, s *SQLiteStore, c claimRef, 
 // cancellation is requested — prompt diversion only: the settlement, run with the host's ctx, decides it (a live
 // drive can launch nodes until it sees the interruption). Both stop, and are joined, once the authority is closed.
 func (w *Workflow) driveQueuedWith(ctx context.Context, s *SQLiteStore, c claimRef, maxAttempts int, input []byte) (queueDriveResult, error) {
+	ctx = clearPreparedGate(ctx)
 	switch {
 	case maxAttempts < 1:
 		return queueDriveResult{}, fmt.Errorf("%w: a queue drive needs an attempt budget of at least 1", ErrValidation)

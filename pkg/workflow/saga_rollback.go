@@ -343,6 +343,9 @@ type rollbackOpts struct {
 	// owner, when set, is the drive's lease ownership (M26 R5a-1): checked immediately before each compensation
 	// attempt (a failure stops the pass like a refused admission), and its loss cancels the pass's fresh context.
 	owner *leaseOwnership
+	// A prepared drive cannot acknowledge drain with an outstanding undo.
+	// Nested attempts use the ownership-only gate, never forward intent.
+	prepared preparedGate
 }
 
 // stop records the pass's control stop (the first one wins).
@@ -524,7 +527,11 @@ func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, 
 				}
 			}
 			admitted <- nil
-			errCh <- n.compensation.Execute(ctx, view)
+			actx := ctx
+			if out.opts.prepared != nil {
+				actx = context.WithValue(actx, preparedGateKey{}, out.opts.prepared)
+			}
+			errCh <- n.compensation.Execute(actx, view)
 		}()
 		// The admission handshake is awaited whatever the deadline does: a deadline reached while it is pending must
 		// not publish a status for this node. Only an admitted attempt is bounded by the deadline below.
@@ -541,6 +548,11 @@ func runCompensationWithRetry(ctx context.Context, n *Node, data *WorkflowData, 
 			}
 			lastErr = err
 		case <-ctx.Done():
+			if out.opts.prepared != nil {
+				// The timeout requests a stop. A late successful undo still counts.
+				// Wait for the invocation even when the owner is already fenced.
+				return <-errCh
+			}
 			return ctx.Err()
 		}
 		// ctx-aware backoff before the next attempt (skip after the last).

@@ -37,7 +37,10 @@ type directOpening struct {
 	unlock func()
 }
 
-// openDirectDrive is the acquisition part of the future ExecuteDrive.
+// openDirectDrive acquires the prepared incarnation. A committed grant
+// that cannot be confirmed stays pinned even if no admission occurred.
+// Its successor must conservatively report an unknown predecessor. Never
+// release an ambiguous owner on the strength of predicted counters.
 // It never goes through raw-start arbitration, public Claim or migration.
 func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOpening, error) {
 	if err := ref.validate(); err != nil {
@@ -49,6 +52,13 @@ func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOp
 	s, ok := w.Store.(*SQLiteStore)
 	if !ok || s == nil {
 		return nil, fmt.Errorf("%w: prepared drives need a concrete SQLiteStore", ErrValidation)
+	}
+	// Settlement is immutable. It can be observed even if today's graph
+	// has changed. Check the entire reference before returning anything.
+	if st, err := s.driveStatus(ctx, ref); err != nil {
+		return nil, err
+	} else if st.Terminal {
+		return &directOpening{store: s, status: st, unlock: func() {}}, nil
 	}
 	if err := w.checkGraph(); err != nil {
 		return nil, err
@@ -71,9 +81,6 @@ func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOp
 	}
 	owner, err := w.directOwner(s)
 	if err != nil {
-		return nil, err
-	}
-	if _, err = s.driveStatus(ctx, ref); err != nil {
 		return nil, err
 	}
 	o := &directOpening{store: s, auth: directAuthority{ref: ref, digest: def.digest, owner: owner}, unlock: func() {}}
@@ -140,6 +147,10 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
 	if st.Ref != a.ref {
 		return errDriveRefStale
 	}
+	o.status = st
+	if st.Terminal {
+		return nil
+	} // won while we waited for the writer
 	var mode int64
 	var digest []byte
 	var activeOwner sql.NullString
@@ -153,10 +164,6 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
 	}
 	if mode != 0 && string(digest) != a.digest {
 		return ErrDefinitionChanged
-	}
-	o.status = st
-	if st.Terminal {
-		return nil
 	}
 	if st.Epoch == math.MaxInt64 {
 		return errDirectCorrupt
@@ -245,26 +252,38 @@ func (o *directOpening) nextDirectToken(ctx context.Context, q directDB, owner s
 // verifyGrant is a single snapshot, including on an ambiguous acknowledgement.
 // Recovery does not repeat acquisition or assume wall freshness proves ownership.
 func (o *directOpening) verifyGrant(ctx context.Context, q rowQuerier) error {
+	_, err := o.observeGrant(ctx, q, &o.rev)
+	return err
+}
+
+// Admission uses the immutable grant alone, since a sibling may publish a
+// new checkpoint concurrently. The writer also requires the exact revisions.
+func (o *directOpening) observeGrant(ctx context.Context, q rowQuerier, rev *directRevision) (int64, error) {
 	a := o.auth
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM direct_drives d
+	var writer, journal any
+	if rev != nil {
+		writer, journal = rev.writer, rev.journal
+	}
+	var stop int64
+	err := q.QueryRowContext(ctx, `SELECT coalesce(d.stop_trigger,0) FROM direct_drives d
  JOIN direct_pin_receipts p USING(workflow_id) JOIN store_identity i ON i.store_id=d.store_id
  JOIN drive_namespace n USING(workflow_id)
  WHERE d.workflow_id=?1 AND d.generation=?2 AND d.store_id=?3 AND d.active_epoch=?4 AND d.epoch=?4
- AND p.epoch=?4 AND p.nonce=?5 AND d.def_digest=?6 AND d.mode=?7 AND d.w_open=0 AND d.state<>7 AND n.kind=2
- AND d.w_rev=?8 AND coalesce((SELECT rev FROM journal_revs WHERE workflow_id=?1),0)=?9
+ AND p.epoch=?4 AND p.nonce=?5 AND d.def_digest=?6 AND d.mode=?7 AND d.w_open=0 AND d.state IN (2,5,6) AND n.kind=2
+ AND (?8 IS NULL OR (d.w_rev=?8 AND coalesce((SELECT rev FROM journal_revs WHERE workflow_id=?1),0)=?9))
  AND NOT EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=?1)
+ AND EXISTS(SELECT 1 FROM engine_features WHERE name='direct_drive.v1')
  AND ((d.mode=1 AND NOT EXISTS(SELECT 1 FROM leases WHERE workflow_id=?1))
  OR (d.mode=2 AND d.active_owner=?10 AND d.active_token=?11 AND EXISTS
- (SELECT 1 FROM leases WHERE workflow_id=?1 AND owner_id=?10 AND fencing_token=?11))))`,
-		a.ref.WorkflowID, a.ref.Generation, a.ref.StoreID[:], a.epoch, o.nonce[:], []byte(a.digest), 1+boolToInt(o.store.dur.mp), o.rev.writer, o.rev.journal, a.owner, a.token).Scan(&held)
+ (SELECT 1 FROM leases WHERE workflow_id=?1 AND owner_id=?10 AND fencing_token=?11)))`,
+		a.ref.WorkflowID, a.ref.Generation, a.ref.StoreID[:], a.epoch, o.nonce[:], []byte(a.digest), 1+boolToInt(o.store.dur.mp), writer, journal, a.owner, a.token).Scan(&stop)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrFencedOut
+	}
 	if err != nil {
-		return classifyTxErr("confirm prepared grant", err)
+		return 0, classifyTxErr("confirm prepared grant", err)
 	}
-	if !held {
-		return ErrFencedOut
-	}
-	return nil
+	return stop, nil
 }
 
 func (o *directOpening) confirm(ctx context.Context, err error) error {
@@ -370,7 +389,9 @@ func (w *Workflow) loadDirectTx(ctx context.Context, q directDB, o *directOpenin
 			if !saga || facts.trigger != TriggerCanceled || o.status.State != directStopping {
 				return errDirectCorrupt
 			}
-		} else if facts.trigger != TriggerNone || o.status.State == directStopping {
+		} else if facts.trigger != TriggerNone || (o.status.State == directStopping && (saga || !halted)) {
+			// A non-saga hard failure during a cancellation drain records
+			// state 6 and Failed. Intent still owns the outcome. No undo marker.
 			return errDirectCorrupt
 		}
 	default:

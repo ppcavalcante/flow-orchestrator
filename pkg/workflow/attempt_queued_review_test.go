@@ -33,7 +33,7 @@ func TestReviewR4d3b_AlreadyInterruptedAtGate(t *testing.T) {
 	n := &Node{name: "a", action: ActionFunc(flaky(&runs, 0)), durableRetry: &p}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(errQueueCancelObserved)
-	res := readyAttempts(ctx, n, NewWorkflowData("rq"), nil, nil, true, func(context.Context) error { checks.Add(1); return errAdmissionCancelled })
+	res := readyAttempts(ctx, n, NewWorkflowData("rq"), nil, nil, true, nil, func(context.Context) error { checks.Add(1); return errAdmissionCancelled })
 	require.EqualValues(t, 1, checks.Load())
 	require.True(t, res.gated && res.refused)
 	require.Zero(t, runs.Load())

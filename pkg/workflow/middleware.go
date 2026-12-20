@@ -87,6 +87,10 @@ func TimeoutMiddleware(timeout time.Duration) Middleware {
 			// Execute in a goroutine — the action receives timeoutCtx
 			// so it can detect cancellation and exit promptly.
 			go func() {
+				if err := admitPrepared(timeoutCtx); err != nil {
+					resultChan <- err
+					return
+				}
 				resultChan <- next.Execute(timeoutCtx, data)
 			}()
 
@@ -287,7 +291,13 @@ func ConditionalRetryMiddleware(maxRetries int, backoff time.Duration, predicate
 
 				lastErr = err
 
-				// Check if we should retry this error
+				// No decision or admission is due on the final failure.
+				if attempt == maxRetries {
+					break
+				}
+				if e := admitPrepared(ctx); e != nil {
+					return e
+				}
 				if !predicate(err) {
 					return err
 				}

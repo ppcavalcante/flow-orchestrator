@@ -53,7 +53,7 @@ func TestReview2bR2_OwnTimeoutFirst(t *testing.T) {
 	b := readyBuilder()
 	b.AddNode("a").WithAction(readyNoop()).WithTimeout(time.Nanosecond)
 	w := readyWF(t, b, nil)
-	r := readyAttempts(ctx, w.dag.nodes["a"], NewWorkflowData("rw"), nil, nil, true, func(ctx context.Context) error {
+	r := readyAttempts(ctx, w.dag.nodes["a"], NewWorkflowData("rw"), nil, nil, true, nil, func(ctx context.Context) error {
 		cancel() // parent stopped while the gate was reading ownership, after node deadline
 		return ctx.Err()
 	})
