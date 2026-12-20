@@ -85,6 +85,11 @@ type WorkflowData struct {
 	// incidental Failed node. Written only at the rollback trigger.
 	triggerCause TriggerCause
 
+	// sagaDebt is the durable saga debt of a level run (M26 R5, SQLite-journaled beside rollingBack): sagaDebtOwn while
+	// a committed rollback is not confirmed finished, sagaDebtChild while an inline sub-workflow child owes its rollback.
+	// Engine-only; a run with debt is never terminalized by the queue.
+	sagaDebt uint8
+
 	// Keep the ID and metrics configuration
 	ID      string
 	metrics *metrics.MetricsCollector
@@ -240,6 +245,30 @@ func (w *WorkflowData) TriggerCause() TriggerCause {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.triggerCause
+}
+
+// Saga debt bits (M26 R5).
+const (
+	sagaDebtOwn   uint8 = 1 << iota // a committed rollback marker whose final partition is not confirmed
+	sagaDebtChild                   // an inline sub-workflow child owes its rollback
+)
+
+// sagaDebtBits reports the run's saga debt (M26 R5).
+func (w *WorkflowData) sagaDebtBits() uint8 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.sagaDebt
+}
+
+// setSagaDebt sets (on) or clears the given debt bits. Engine-only: called on the executor's unsealed data.
+func (w *WorkflowData) setSagaDebt(bits uint8, on bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if on {
+		w.sagaDebt |= bits
+	} else {
+		w.sagaDebt &^= bits
+	}
 }
 
 // Set stores a value in the workflow data.
@@ -615,6 +644,10 @@ func (w *WorkflowData) createSnapshot() ([]byte, error) {
 	if w.triggerCause != TriggerNone {
 		snapshot["trigger_cause"] = uint8(w.triggerCause)
 	}
+	// M26 R5: saga debt, omitted when none (additive, byte-identical otherwise).
+	if w.sagaDebt != 0 {
+		snapshot["saga_debt"] = w.sagaDebt
+	}
 
 	// AF2: the CRASH axis, and it must run BEFORE the marshal, not after it. json.Marshal
 	// is recursive with no depth limit; the checkJSONDepth below measures bytes that only
@@ -805,6 +838,14 @@ func (w *WorkflowData) loadSnapshotInternal(data []byte, maxElements int) error 
 		}
 	}
 
+	// M26 R5: saga debt; absent -> none. Unknown bits are dropped.
+	w.sagaDebt = 0
+	if d, ok := snapshot["saga_debt"].(json.Number); ok {
+		if n, err := d.Int64(); err == nil {
+			w.sagaDebt = sagaDebtBitsOf(n)
+		}
+	}
+
 	return nil
 }
 
@@ -974,6 +1015,7 @@ func (w *WorkflowData) Clone() *WorkflowData {
 		waits:          make(map[string]int64, len(w.waits)),
 		rollingBack:    w.rollingBack,  // M12: run-level saga marker (value type — a full copy)
 		triggerCause:   w.triggerCause, // M12 ph49: durable rollback trigger cause (value type)
+		sagaDebt:       w.sagaDebt,     // M26 R5: durable saga debt (value type)
 		stringInterner: newStringInternerWithCapacity(internCap, 0),
 	}
 

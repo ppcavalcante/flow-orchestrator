@@ -74,7 +74,8 @@ func TestRetention_Census(t *testing.T) {
 		"type_policies":       "type,require_business_key,updated_at",
 		"waits":               "workflow_id,node_name,fire_at",
 		"work_queue":          "workflow_id,type,input,enqueued_at,state,attempts,updated_at,wq_rev,cancel_requested,parent_id,parent_signal,depth,parked,owner_host,business_key,child_version,claim_rev,ready_rev,sched_id,sched_seq,retry_rev,wake_at,poll_at,poll_base,decided_max,park_reason",
-		"workflows":           "id,rolling_back,trigger_cause,updated_at,attempt_rev",
+		// saga_debt (M26 R5) is a bit field, not a workflow ID reference; recordMember refuses a proof while it is set.
+		"workflows": "id,rolling_back,trigger_cause,updated_at,saga_debt,attempt_rev",
 	} {
 		var cols string
 		require.NoError(t, s.db.QueryRow("SELECT group_concat(name) FROM pragma_table_xinfo(?)", table).Scan(&cols))
@@ -109,6 +110,12 @@ func TestRetention_Census(t *testing.T) {
 			}
 		}
 	}
+	// M26 R5: the saga-debt guard on the queue table is not an invalidation trigger (it refuses a terminal flip while
+	// a run owes debt, so no proof candidate arises from the flip it guards). It is installed lazily, by the first
+	// write that records debt: a store that never owed any, like this one, has none.
+	var debtGuards int
+	require.NoError(t, s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='trg_wq_saga_debt_not_terminal'").Scan(&debtGuards))
+	require.Zero(t, debtGuards)
 	// Independently check the per-drive funnels. Count call sites, including
 	// Tick's two paths. Detect a new entry or a lost hook even if that route
 	// was not reached by today's behavioral tests.

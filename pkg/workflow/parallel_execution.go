@@ -228,6 +228,10 @@ launchLoop:
 				}
 				span.RecordError(err)
 				span.SetStatus(codes.Error, "node execution failed")
+				if childObligation(err, data.ID, n.name) {
+					failChan <- NodeError{NodeName: n.name, Err: err} // M26 R5: stops the run (DAG.Execute), cancels no sibling
+					return
+				}
 				if n.continueOnError {
 					// Continue-on-error: the node is already marked Failed by
 					// n.Execute. Do NOT cancel siblings and do NOT record a

@@ -155,8 +155,10 @@ var errNotSettled = errors.New("the claimed item did not take the transition")
 // that holds a token but recorded no queue claim (a direct Claim) settles nothing — a token alone could name another
 // handle's claim, or a later one.
 type claimRef struct {
-	token FencingToken
-	seq   uint64
+	rollback     *legacyRollback // this dispatch alone can confirm its final save
+	rollbackHold bool            // an observed failure, even if the marker itself did not land
+	token        FencingToken
+	seq          uint64
 	// guard is the lease guard of this claim's drive on a store with one (M26 R5a-2; nil: none). Every settlement under
 	// the claim is authorized by it, last, immediately before COMMIT.
 	guard *leaseGuard
@@ -450,6 +452,26 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		return DispositionUnknown, false, errNotSettled
 	}
 	hold, retire := false, false
+	if rs == nil {
+		hold = c.rollbackHold
+		// Construction, load and preflight can fail on the next reclaim. Neither
+		// the error class nor a spent budget can discharge a persisted rollback.
+		// M26 R5: committed saga debt (an unconfirmed rollback, an inline child's) holds too, whoever settles.
+		// A requeue stays allowed: the next claim resumes the journal (its rollback), never forward.
+		// The rolling_back arm deliberately holds a run whose rollback finished (debt 0) unless this drive confirmed
+		// it: a factory failure or a changed graph cannot prove the undo, and only a drive can. Such a run is never
+		// dead-lettered by dispatch; an operator's MarkFailed, which debt 0 does not refuse, is its exit.
+		if want == DispositionFailed || want == DispositionCancelled || (want == DispositionDone && !executed) {
+			rb, debt, rerr := sagaJournalState(ctx, tx, workflowID)
+			if rerr != nil {
+				return DispositionUnknown, false, rerr
+			}
+			hold = hold || debt != 0 || (rb && (c.rollback == nil || !c.rollback.confirmed))
+		}
+		if hold {
+			want = DispositionLeftClaimed
+		}
+	}
 	if rs != nil {
 		var durable bool
 		want, durable, err = decideReadyLocked(ctx, tx, workflowID, c, rs)
@@ -522,8 +544,8 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		// The row stops holding a running slot (a reclaim of a claimed∧parked row is cap-gated, like a re-driving
 		// parked child); attempts, state, key and lease owner are kept; the lease expiry restarts from now, so the
 		// held run is not immediately reclaimable ahead of other work. Each write changes exactly this claim's row.
-		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+1, `+retryRevBump+`, `+clearWake+`
-			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, workflowID, int64(c.token)); err != nil {
+		if err := execOneRow(ctx, tx, "settle hold park", `UPDATE work_queue SET parked=?, updated_at=?, ready_rev=ready_rev+?, `+retryRevBump+`, `+clearWake+`
+			 WHERE workflow_id=? AND state='claimed'`+fence, now, now, readyBump, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, false, err
 		}
 		expiry, err := s.checkedExpiry(s.clock.Now())
@@ -533,8 +555,8 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 			}
 			return DispositionUnknown, false, err
 		}
-		if err := execOneRow(ctx, tx, "settle hold lease", `UPDATE leases SET expiry=?, lease_rev=lease_rev+1, ready_rev=ready_rev+1
-			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, expiry, workflowID, int64(c.token)); err != nil {
+		if err := execOneRow(ctx, tx, "settle hold lease", `UPDATE leases SET expiry=?, lease_rev=lease_rev+1, ready_rev=ready_rev+?
+			 WHERE workflow_id=? AND fencing_token=? AND owner_id<>''`, expiry, readyBump, workflowID, int64(c.token)); err != nil {
 			return DispositionUnknown, false, err
 		}
 	}

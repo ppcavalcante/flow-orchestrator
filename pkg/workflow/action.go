@@ -284,6 +284,11 @@ func (r *RetryableAction) Execute(ctx context.Context, data *WorkflowData) error
 		if errors.Is(err, ErrSuspended) {
 			return err
 		}
+		// M26 R5: an inline child's unsettled rollback is the parent's obligation, not a failure: it is never retried,
+		// and returning it now keeps a later cancel or deadline (the checks below) from masking it as ctx.Err().
+		if ob := (*childObligationError)(nil); errors.As(err, &ob) {
+			return err
+		}
 
 		lastErr = err
 

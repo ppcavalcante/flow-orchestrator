@@ -137,6 +137,9 @@ stateDiagram-v2
 > each `Compensated` (effect undone) or `CompensationFailed` (compensation attempted, failed;
 > effect NOT undone). Both are terminal and neither is a forward failure. A node that never
 > ran successfully (`Failed`/`Bypassed`/`Skipped`/`Waiting`/never-run) is never compensated.
+> A failure whose rollback marker never committed is treated as a crash: the run resumes forward,
+> at-least-once. A committed rollback is never replayed forward or settled before it finishes
+> (see ADR-0011 §5).
 > The rollback is crash-safe (checkpointed per reverse level) and its honest partition is a
 > [`*SagaError`](../reference/api-reference.md#saga--compensation-added-v0120). See
 > [Saga / Compensation](../reference/api-reference.md#saga--compensation-added-v0120).

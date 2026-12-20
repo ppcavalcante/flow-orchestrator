@@ -93,6 +93,9 @@ func classifyTxErr(op string, err error) error {
 	if strings.Contains(err.Error(), sqlReadyRunManagedMsg) { // a ready-run guard trigger: the run is managed
 		return fmt.Errorf("%w: %s: %w", ErrReadyRunManaged, op, err)
 	}
+	if strings.Contains(err.Error(), sqlSagaDebtMsg) { // trg_wq_saga_debt_not_terminal: the run owes a saga rollback
+		return fmt.Errorf("%w: %s: %w", errSagaDebtOwed, op, err)
+	}
 	if strings.Contains(err.Error(), sqlReadyMarkerMsg) { // a write that would clear a managed rollback marker
 		return fmt.Errorf("%w: %s: %w", ErrValidation, op, err)
 	}

@@ -784,6 +784,12 @@ func (d *DAG) Execute(ctx context.Context, data *WorkflowData) (retErr error) {
 		// scheduling further levels. Before returning, run the Skipped sweep so
 		// nodes transitively blocked by the failure are marked Skipped (and
 		// independent unreached nodes stay Pending). (DEC-CHUNK3-status.)
+		if len(levelFailures) > 0 {
+			var owed error
+			if levelFailures, owed = splitObligations(levelFailures, data.ID); owed != nil && len(levelFailures) == 0 {
+				return owed // M26 R5: only an inline child's owed rollback — the run stops, nothing failed
+			}
+		}
 		if execErr := newExecutionError(levelFailures); execErr != nil {
 			// Fail-fast outranks park: a failing run does not suspend. A parked
 			// sibling in this level is reset off Waiting by the suspend chokepoint
@@ -919,4 +925,24 @@ func markSkippedFrom(levels [][]*Node, startLevel int, data *WorkflowData) {
 			}
 		}
 	}
+}
+
+// splitObligations separates inline-child obligations (M26 R5) from a level's genuine failures. owed is non-nil when
+// any obligation was present: an unsettled stop naming them (their child results kept as text).
+func splitObligations(failures []NodeError, workflowID string) (genuine []NodeError, owed error) {
+	var names []string
+	var msgs []string
+	for _, f := range failures {
+		if childObligation(f.Err, workflowID, f.NodeName) {
+			names = append(names, f.NodeName)
+			msgs = append(msgs, f.Err.Error())
+			continue
+		}
+		genuine = append(genuine, f)
+	}
+	if names == nil {
+		return failures, nil
+	}
+	return genuine, fmt.Errorf("%w: inline sub-workflow node(s) %v owe a rollback: %s", errRollbackUnproven, names,
+		strings.Join(msgs, "; "))
 }

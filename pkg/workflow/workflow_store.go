@@ -1238,6 +1238,10 @@ func buildFullStateBuffer(data *WorkflowData) ([]byte, int, error) {
 	// the same atomic snapshot. Old buffers read 0 = TriggerNone.
 	fb.WorkflowStateAddTriggerCause(builder, byte(data.TriggerCause()))
 
+	// M26 R5: saga debt (additive scalar ubyte, field id 11). The zero default is not written, so a run without debt
+	// serializes byte-identically; old buffers read 0 = no debt.
+	fb.WorkflowStateAddSagaDebt(builder, data.sagaDebtBits())
+
 	workflowState := fb.WorkflowStateEnd(builder)
 
 	// Finish the buffer
@@ -1468,6 +1472,7 @@ func (s *FlatBuffersStore) Load(workflowID string) (data *WorkflowData, err erro
 	if b := fbState.TriggerCause(); b <= byte(TriggerDeadlineExceeded) {
 		data.SetTriggerCause(TriggerCause(b))
 	}
+	data.setSagaDebt(sagaDebtBitsOf(int64(fbState.SagaDebt())), true) // M26 R5 (field id 11)
 
 	return data, nil
 }

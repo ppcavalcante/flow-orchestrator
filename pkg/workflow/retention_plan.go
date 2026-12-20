@@ -189,6 +189,8 @@ func (m *memberPlan) validate(ctx context.Context, q sqliteWorkflowQueryer) erro
 	}
 	// EXCEPT is NULL-safe across all columns. The current row must still
 	// be obtainable from the same authoritative settlement and incarnation.
+	// memberEvidence refuses saga debt (M26 R5), so a run that owes a
+	// rollback is ineligible here, never corrupt.
 	var ok bool
 	if err := q.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT `+memberProofColumns+` FROM member_terminals WHERE id=?1
  EXCEPT `+memberEvidence+`)`, m.id, epoch, authority, outcome, receipt, t, m.token, rollback, nonce, undo, stamp).Scan(&ok); err != nil {

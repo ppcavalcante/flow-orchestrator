@@ -140,10 +140,11 @@ func TestRequeuedMidRollback_IsCapGatedAndNotCancelledPending(t *testing.T) {
 	require.Equal(t, wqPending, wqState(t, b, "wf"))
 
 	cancelled, err := b.CancelPending("wf")
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errSagaDebtOwed, "M26 R5: the refusal is typed, not a bare false")
 	require.False(t, cancelled, "a pending run mid-rollback is not cancelled before it is compensated")
-	_, err = b.db.Exec(`UPDATE work_queue SET state='cancelled' WHERE workflow_id='wf' AND state='pending'`) // 74d5e28 CancelPending shape
-	require.NoError(t, err)
+	// 74d5e28 CancelPending shape. The run owes saga debt (R5), so the older binary's write aborts.
+	_, err = b.db.Exec(`UPDATE work_queue SET state='cancelled' WHERE workflow_id='wf' AND state='pending'`)
+	require.ErrorContains(t, err, sqlSagaDebtMsg)
 	require.Equal(t, wqPending, wqState(t, b, "wf"), "nor by an older binary")
 
 	_, err = b.Enqueue("other", "job", nil)

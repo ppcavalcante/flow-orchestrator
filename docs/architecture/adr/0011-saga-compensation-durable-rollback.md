@@ -84,6 +84,30 @@ The locked elements (`DEC-M12`):
    may not park (bounded/terminal keeps the rollback finite and the TLA model tractable);
    they reuse the node's `RetryCount`.
 
+   **An unrecorded failure is a crash (M26 R5).** A failure is "recorded" once the level
+   path commits the rollback marker. If that marker save fails (or the drive dies first),
+   nothing of the failure is durable, and the run resumes exactly as after a crash: forward
+   from its last checkpoint, at-least-once. The failing node, and any sibling of its level,
+   runs again, and no compensation runs unless the failure recurs. The same applies to a
+   cancel that arrives in that window: like a crash there, the run is settled `cancelled`
+   without compensation. Once the marker commits, the run owes durable saga debt
+   (`workflows.saga_debt` in SQLite; the JSON and FlatBuffers snapshots carry it too). An
+   inline sub-workflow's unfinished rollback is also recorded as debt on its parent, whose
+   node stays non-terminal; the node's retries neither retry nor mask it. The parent's next
+   drive first finishes that undo at every depth (a child owing only its own child's debt
+   discharges it and stops, never running forward), and clears the debt only once the
+   child's journal reloads owing nothing. A fan-out branch cannot owe debt: its child graph is one node
+   without a compensation. A run owing debt is never replayed forward and never settled
+   failed, cancelled, or dead-lettered:
+   - a later cancel, a factory failure on reclaim, or a spent attempt budget holds the claim,
+     and the next drive finishes the rollback;
+   - `MarkFailed`, `CancelPending` and `Delete` return a validation error, and a raw state
+     update by another writer (an older binary) aborts. The trigger behind that abort is
+     installed by a store's first debt, so a store that never owes pays nothing for it and
+     an older binary is protected from that point on; before it there is nothing to protect;
+   - with retention enabled, no terminal proof is published for it, and pruning skips it.
+   Only the drive whose final save confirms the rollback clears the debt.
+
 6. **Best-effort + the honest `SagaError` partition (`DEC-M12-COMPFAIL`).** A compensation
    that fails (after retries) does not abort the pass — the node is `CompensationFailed`,
    every other compensation still runs, and the run returns a typed `*SagaError` reporting

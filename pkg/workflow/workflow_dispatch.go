@@ -258,6 +258,14 @@ func settleAndRelease(store *SQLiteStore, workflowID string, c claimRef, want Di
 	return store.settleClaim(workflowID, c, want, maxAttempts, executed)
 }
 
+// A level dispatch records confirmation only at its own successful final save.
+// A nested Workflow may inherit the context. It cannot certify this drive.
+type legacyRollbackKey struct{}
+type legacyRollback struct {
+	drive     *Workflow
+	confirmed bool
+}
+
 func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, host, wantID string, maxAttempts int) (DispatchResult, error) {
 	if err := store.rawEntry(ctx, wantID); err != nil {
 		return DispatchResult{}, err
@@ -444,6 +452,10 @@ func dispatch(ctx context.Context, store *SQLiteStore, reg *Registry, ownerID, h
 	execCtx := offerDriveFence(withDepthSeed(runCtx, item.Depth), w, claimFence)
 	if item.slot != nil { // an unscheduled run passes nothing; executeLocked masks any slot inherited from ctx
 		execCtx = offerScheduledSlot(execCtx, w, item.slot)
+	}
+	if w.hasCompensations() {
+		claim.rollback = &legacyRollback{drive: w}
+		execCtx = context.WithValue(execCtx, legacyRollbackKey{}, claim.rollback)
 	}
 	execErr := w.Execute(execCtx)
 	close(done) // Execute returned → tell the watcher to exit (leak-free).
@@ -654,6 +666,13 @@ func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAt
 		store.metrics.incSupersededAborts() // OBS-MET-02 (nil-safe: no-op when metrics unset)
 		return abortSuperseded()            // lost the workflow to a re-claim → abort, leave the queue row to the live owner.
 	}
+	// Do not terminalize an unresolved rollback on this claim, even with a spent budget.
+	// Only a persisted marker can route the successor back into compensation.
+	// Keep the business key, but let other work use the slot while this lease lapses.
+	if rollbackUnsettled(execErr) {
+		claim.rollbackHold = true
+		return leaveClaimed()
+	}
 	// GRACEFUL SHUTDOWN / DEADLINE is NOT a failure (review ph82-AF1, HIGH — data loss on the normal drain
 	// path). Pool.Run's drain cancels the ctx handed to the in-flight runNext → when the PARENT ctx is
 	// cancelled DAG.Execute returns a %w-wrapped bare context.Canceled (dag.go drops the *ExecutionError on
@@ -751,6 +770,31 @@ func disposeExecErr(store *SQLiteStore, workflowID string, claim claimRef, maxAt
 		// budget exhausted → fall through to dead-letter.
 	}
 	return deadLetter() // poison / drift / unclassified / budget-spent
+}
+
+// rollbackUnsettled reports whether a level drive's result says ITS OWN rollback is owed and not durably settled
+// (errRollbackUnproven: the marker or the final rollback state was not persisted, or the pass stopped). A node's
+// failure (inside an *ExecutionError, e.g. an inline child's unsettled rollback) is that node's outcome, not this
+// run's, so it is never read through.
+func rollbackUnsettled(err error) bool {
+	for err != nil {
+		if err == errRollbackUnproven { //nolint:errorlint // the walk is the unwrapping
+			return true
+		}
+		switch e := err.(type) { //nolint:errorlint // the walk is the unwrapping
+		case *ExecutionError:
+			return false
+		case interface{ Unwrap() []error }:
+			for _, x := range e.Unwrap() {
+				if rollbackUnsettled(x) {
+					return true
+				}
+			}
+			return false
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
 }
 
 // isRetryableInfra reports whether an Execute failure is a TRANSIENT INFRASTRUCTURE fault worth retrying

@@ -285,6 +285,7 @@ const memberEvidence = ` SELECT m.id,m.root,m.generation,?2,coalesce(j.rev,0),?3
  AND (l.workflow_id IS NULL OR (l.owner_id='' AND l.expiry=0))
  AND ((?7=0 AND ?3<>'raw') OR ?7=coalesce(l.fencing_token,0))
  AND (coalesce(jr.rolling_back,0)=0 OR (?8=1 AND jr.trigger_cause BETWEEN 1 AND 3))
+ AND coalesce(jr.saga_debt,0)=0
  AND NOT EXISTS(SELECT 1 FROM waits WHERE workflow_id=m.id)
  AND NOT EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=m.id)
  AND NOT EXISTS(SELECT 1 FROM dispatch_receipts WHERE workflow_id=m.id AND disposition IN (0,8))

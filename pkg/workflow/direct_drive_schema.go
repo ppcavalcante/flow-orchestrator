@@ -219,7 +219,8 @@ func installDirectSchemaIn(ctx context.Context, tx *sql.Conn) error {
 			return err
 		}
 	}
-	return nil
+	// M26 R5: the lazily installed saga-debt guard rides the same read-first transaction.
+	return installSagaDebtGuard(ctx, tx, false)
 }
 
 // The first Prepare installs these persistent guards under the same writer

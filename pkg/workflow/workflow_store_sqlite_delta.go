@@ -140,12 +140,18 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 		return err
 	}
 
+	if d.sagaDebtBits() != 0 { // M26 R5: the guard precedes the first debt bit
+		if err := installSagaDebtGuard(ctx, tx, true); err != nil {
+			return err
+		}
+	}
 	// workflows row — unconditional idempotent UPSERT (one row, cheap; keeps the anchor
 	// current incl. rolling_back/trigger_cause without a scalar-change gate — ph68 shape).
 	if err := journalWrite(ctx, tx,
-		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at`,
-		id, boolToInt(d.IsRollingBack()), int64(d.TriggerCause()), unixNanoNow(),
+		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at, saga_debt) VALUES (?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at,
+		 saga_debt=excluded.saga_debt`,
+		id, boolToInt(d.IsRollingBack()), int64(d.TriggerCause()), unixNanoNow(), int64(d.sagaDebtBits()),
 	); err != nil {
 		return fmt.Errorf("upsert workflow: %w", err)
 	}
@@ -183,6 +189,7 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	}
 	base.rollingBack = d.IsRollingBack()
 	base.triggerCause = int64(d.TriggerCause())
+	base.sagaDebt = int64(d.sagaDebtBits())
 	s.setShadowLocked(id, base, rev)
 
 	// ph69-F2: the Batched(K) durability cadence — same as saveIncremental (incremental.go).

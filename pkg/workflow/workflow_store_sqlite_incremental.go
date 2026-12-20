@@ -83,6 +83,7 @@ func ptrStrEq(a, b *string) bool {
 type shadowState struct {
 	rollingBack  bool
 	triggerCause int64
+	sagaDebt     int64
 	nodes        map[string]encNodeRow
 	data         map[string]encKVRow
 	waits        map[string]int64
@@ -107,6 +108,7 @@ func (s *shadowState) clone() *shadowState {
 	next := &shadowState{
 		rollingBack:  s.rollingBack,
 		triggerCause: s.triggerCause,
+		sagaDebt:     s.sagaDebt,
 		nodes:        make(map[string]encNodeRow, len(s.nodes)),
 		data:         make(map[string]encKVRow, len(s.data)),
 		waits:        make(map[string]int64, len(s.waits)),
@@ -140,6 +142,7 @@ func shadowFromData(data *WorkflowData) (*shadowState, error) {
 	st := &shadowState{
 		rollingBack:  data.IsRollingBack(),
 		triggerCause: int64(data.TriggerCause()),
+		sagaDebt:     int64(data.sagaDebtBits()),
 		nodes:        make(map[string]encNodeRow),
 		data:         make(map[string]encKVRow),
 		waits:        make(map[string]int64),
@@ -285,10 +288,16 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 	// on whether the row exists — a fragile distinction (base is never nil here after
 	// hydration, and an UPDATE on an absent row would silently no-op the anchor). The
 	// UPSERT is correct on the first write, a reopen-without-Load, and a normal level alike.
+	if target.sagaDebt != 0 { // M26 R5: the guard precedes the first debt bit
+		if err := installSagaDebtGuard(ctx, tx, true); err != nil {
+			return err
+		}
+	}
 	if err := journalWrite(ctx, tx,
-		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)
-		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at`,
-		id, boolToInt(target.rollingBack), target.triggerCause, unixNanoNow(),
+		`INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at, saga_debt) VALUES (?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET rolling_back=excluded.rolling_back, trigger_cause=excluded.trigger_cause, updated_at=excluded.updated_at,
+		 saga_debt=excluded.saga_debt`,
+		id, boolToInt(target.rollingBack), target.triggerCause, unixNanoNow(), target.sagaDebt,
 	); err != nil {
 		return fmt.Errorf("upsert workflow: %w", err)
 	}
@@ -339,10 +348,10 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 // diff correctly treats every target row as new). Reuses the same scan helpers as Load so
 // the baseline equals exactly what Load would reconstruct. Caller holds s.mu.
 func (s *SQLiteStore) hydrateShadowFromDB(ctx context.Context, id string) (*shadowState, error) {
-	var rollingBack, triggerCause int64
+	var rollingBack, triggerCause, sagaDebt int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT rolling_back, trigger_cause FROM workflows WHERE id = ?`, id,
-	).Scan(&rollingBack, &triggerCause)
+		`SELECT rolling_back, trigger_cause, saga_debt FROM workflows WHERE id = ?`, id,
+	).Scan(&rollingBack, &triggerCause, &sagaDebt)
 	if errors.Is(err, sql.ErrNoRows) {
 		// No durable state yet → an EMPTY (non-nil) baseline: the diff treats every target
 		// row as new and has nothing to delete — exactly the true-first-write path, with no
@@ -379,6 +388,7 @@ func (s *SQLiteStore) hydrateShadowFromDB(ctx context.Context, id string) (*shad
 	if triggerCause >= 0 && triggerCause <= int64(TriggerDeadlineExceeded) {
 		tmp.SetTriggerCause(TriggerCause(triggerCause))
 	}
+	tmp.setSagaDebt(sagaDebtBitsOf(sagaDebt), true)
 	return shadowFromData(tmp)
 }
 

@@ -265,8 +265,9 @@ func (w *Workflow) WithRollbackTimeout(d time.Duration) *Workflow {
 //
 // ctx is the drive's: only its lease guards are read from it (M26 R5a-1) — the pass itself runs on a fresh context.
 func (w *Workflow) finishRollback(ctx context.Context, data *WorkflowData, cause error, save func(*WorkflowData) error) error {
+	rb, _ := ctx.Value(legacyRollbackKey{}).(*legacyRollback) //nolint:errcheck // absent outside level dispatch
 	return w.finishRollbackWith(data, cause, save, rollbackOpts{isolate: w.dag.mode == DurableReadyNodes,
-		owner: leaseOwnershipOf(ctx), family: activeFamily(ctx, w)})
+		owner: leaseOwnershipOf(ctx), family: activeFamily(ctx, w), legacy: rb})
 }
 
 // finishRollbackWith is finishRollback with the pass's options (M26 R3d-2b). Under strict options a stopped pass, an
@@ -284,7 +285,7 @@ func (w *Workflow) finishRollbackWith(data *WorkflowData, cause error, save func
 	if fresh.fenced != nil {
 		// This drive lost its claim mid-rollback (or could not confirm it still holds it): its successor, or a re-drive,
 		// owns the rollback. Write nothing more.
-		return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", fresh.fenced, cause) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
+		return fmt.Errorf("rollback stopped: %w: %w (rolling back after: %v)", errRollbackUnproven, fresh.fenced, cause) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
 	}
 
 	// Final authoritative Save (also the ph47-F2 partition-carrying persist). The final
@@ -292,15 +293,24 @@ func (w *Workflow) finishRollbackWith(data *WorkflowData, cause error, save func
 	// checkpoint error (fresh.saveErr) — a transient mid-pass checkpoint failure on a
 	// fully-persisted run is NOT surfaced (review ph48-F3). Only when the final Save
 	// ITSELF fails does the persist genuinely fail.
+	if !w.hasPendingCompensation(data) {
+		data.setSagaDebt(sagaDebtOwn, false) // M26 R5: the partition is complete; the final save confirms it
+	}
 	var saveErr error
 	switch {
 	case opts.strict:
 		saveErr = opts.finalSave(data)
 	case w.Store != nil:
 		saveErr = save(data)
+		if rb := opts.legacy; rb != nil && rb.drive == w && saveErr == nil && !w.hasPendingCompensation(data) {
+			rb.confirmed = true
+		}
+	}
+	if saveErr != nil {
+		saveErr = fmt.Errorf("%w: %w", errRollbackUnproven, saveErr) // M26 R5 (P5): the partition is not durable; still owed
 	}
 
-	if opts.family != nil && saveErr == nil && fresh.saveErr == nil && !w.hasPendingCompensation(data) {
+	if opts.family != nil && saveErr == nil && fresh.saveErr == nil && !w.hasPendingCompensation(data) && data.sagaDebtBits() == 0 {
 		opts.family.outcome = "rollback"
 	}
 	// §2 reconstruct the full partition + the forward cause from durable statuses.
@@ -893,8 +903,24 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	if qr := queueRunOf(fence); qr != nil {
 		return w.enterQueuedLocked(ctx, qr, data, binder, fence, isBound, save, resumable)
 	}
+	if data.sagaDebtBits()&sagaDebtChild != 0 {
+		// M26 R5: an inline child owes its rollback: finish it (undo only) before this run moves either way.
+		if err := w.dischargeChildDebt(ctx, data); err != nil {
+			return err
+		}
+	}
+	if ctx.Value(undoOnlyKey{}) != nil && !data.IsRollingBack() {
+		// M26 R5: a parent's discharge drives this child only to finish owed undo. It has none of its own: persist
+		// the discharged debt and stop; its node in the parent decides whether it ever runs forward.
+		if w.Store != nil {
+			if err := save(data); err != nil {
+				return fmt.Errorf("%w: save discharged debt: %w", errRollbackUnproven, err)
+			}
+		}
+		return nil
+	}
 	if data.IsRollingBack() {
-		return w.finishRollback(ctx, data, nil, save)
+		return owesChild(data, w.finishRollback(ctx, data, nil, save))
 	}
 	if w.dag.mode == DurableReadyNodes {
 		err := w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
@@ -1058,7 +1084,7 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			// compensated state. The run still FAILED: return the original error
 			// (ph47: finishRollback returns a typed *SagaError if any compensation
 			// failed, else the original err — never a false-clean).
-			return w.rollBackAfter(ctx, data, err, triggerCauseOf(err, execErr != nil), save)
+			return owesChild(data, w.rollBackAfter(ctx, data, err, triggerCauseOf(err, execErr != nil), save))
 		}
 
 		// Non-triggering failure (e.g. a checkpoint-flush error): save the failed
@@ -1068,13 +1094,13 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		// reclaimed by Store.Delete (no background GC; ph37 F2).
 		if w.Store != nil {
 			if saveErr := save(data); saveErr != nil {
-				return fmt.Errorf("%w (additionally, failed to save state: %w)", err, saveErr)
+				return owesChild(data, fmt.Errorf("%w (additionally, failed to save state: %w)", err, saveErr))
 			}
-			if fence.family != nil && execErr != nil && ctx.Err() == nil {
+			if fence.family != nil && execErr != nil && ctx.Err() == nil && data.sagaDebtBits() == 0 {
 				fence.family.outcome = "halt"
 			}
 		}
-		return err
+		return owesChild(data, err)
 	}
 
 	// Save final state
@@ -1116,6 +1142,7 @@ func (w *Workflow) rollBackAfter(ctx context.Context, data *WorkflowData, err er
 	// (ph47: finishRollback returns a typed *SagaError if any compensation
 	// failed, else the original err — never a false-clean).
 	data.SetRollingBack(true)
+	data.setSagaDebt(sagaDebtOwn, true) // M26 R5 (level path only): committed with the marker; cleared by the confirmed final save
 	// M12 ph49: journal WHY we are rolling back, in the SAME snapshot as the
 	// marker (resolves ph48-F2). On resume, reconstructCause reads this to return the TRUE cause (a cancel as a
 	// cancel), not a node-failure inferred from an incidental Failed node.
@@ -1130,11 +1157,13 @@ func (w *Workflow) rollBackAfter(ctx context.Context, data *WorkflowData, err er
 		saveErr := save(data)
 		switch {
 		case saveErr == nil:
+		// M26 R5 (P5): a marker that is not known durable leaves the rollback owed (errRollbackUnproven): dispatch
+		// never settles such a run terminal, and a reclaim resumes it from whatever the journal holds.
 		case errors.Is(saveErr, errCommittedNotDurable) && errors.Is(saveErr, errClaimUnverified):
-			return fmt.Errorf("rollback stopped: %w (rolling back after: %v)", saveErr, err) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
+			return fmt.Errorf("rollback stopped: %w: %w (rolling back after: %v)", errRollbackUnproven, saveErr, err) //nolint:errorlint // the secondary error is diagnostic text only: it must not change how the result is classified
 		case errors.Is(saveErr, errCommittedNotDurable):
 		default:
-			return fmt.Errorf("%w (additionally, failed to persist rollback marker: %w)", err, saveErr)
+			return fmt.Errorf("%w (additionally, failed to persist rollback marker: %w: %w)", err, errRollbackUnproven, saveErr)
 		}
 	}
 	// finishRollback drives best-effort compensation, persists the compensated
@@ -1142,6 +1171,62 @@ func (w *Workflow) rollBackAfter(ctx context.Context, data *WorkflowData, err er
 	// {compensated, failed, skipped} partition when >=1 compensation failed, or
 	// the original err (`cause`) on a fully-clean rollback.
 	return w.finishRollback(ctx, data, err, save)
+}
+
+// undoOnlyKey marks a child drive started by dischargeChildDebt: it may finish owed undo, never run forward (M26 R5).
+type undoOnlyKey struct{}
+
+// owesChild marks a level drive's failed result unsettled while an inline child of this run owes its rollback (M26
+// R5): the queue then holds the run, never terminalizes it, and the next drive discharges the child first.
+func owesChild(data *WorkflowData, err error) error {
+	if err == nil || data.sagaDebtBits()&sagaDebtChild == 0 || rollbackUnsettled(err) {
+		return err
+	}
+	return fmt.Errorf("%w: an inline sub-workflow still owes its rollback: %w", errRollbackUnproven, err)
+}
+
+// dischargeChildDebt finishes the rollback of every inline child that may owe one (M26 R5): the children of this
+// run's non-terminal inline sub-workflow nodes whose journal is rolling back or owes debt. Each is driven undo-only
+// under this drive's inherited fences: a rolling-back journal resumes its rollback (executeLocked routes it to
+// finishRollback); one that owes only its own child's debt (bit 2 at depth >= 2) discharges that recursively and
+// stops, never running forward. The debt is cleared — durable with this run's next write — only when every such
+// child settled and its reloaded journal owes nothing.
+func (w *Workflow) dischargeChildDebt(ctx context.Context, data *WorkflowData) error {
+	ctx = context.WithValue(ctx, undoOnlyKey{}, true)
+	for name, n := range w.dag.nodes {
+		a, ok := n.action.(*subWorkflowAction)
+		if !ok {
+			continue
+		}
+		if st, _ := data.GetNodeStatus(name); isTerminalStatus(st) {
+			continue // never terminal while owing (node.execute)
+		}
+		childID := SubWorkflowChildID(w.WorkflowID, name)
+		existing, err := w.Store.Load(childID)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("%w: load inline child %q: %w", errRollbackUnproven, childID, err)
+		}
+		if !existing.IsRollingBack() && existing.sagaDebtBits() == 0 {
+			continue // no committed marker: the child replays from its frontier when its node runs again
+		}
+		child := &Workflow{dag: a.child, WorkflowID: childID, Store: w.Store}
+		cerr := child.Execute(asEngineChild(withDriveID(ctx, childID)))
+		var se *SagaError
+		if cerr != nil && !errors.Is(cerr, ErrRolledBack) && !errors.As(cerr, &se) {
+			if rollbackUnsettled(cerr) {
+				return cerr
+			}
+			return fmt.Errorf("%w: inline child %q: %w", errRollbackUnproven, childID, cerr)
+		}
+		if after, err := w.Store.Load(childID); err != nil || after.sagaDebtBits() != 0 {
+			return fmt.Errorf("%w: inline child %q still owes its rollback (reload: %v)", errRollbackUnproven, childID, err) //nolint:errorlint // the reload error is diagnostic: the debt classifies the result
+		}
+	}
+	data.setSagaDebt(sagaDebtChild, false)
+	return nil
 }
 
 // checkGraphIdentity verifies that the persisted state being resumed is

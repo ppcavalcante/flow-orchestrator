@@ -858,6 +858,8 @@ func (s *SQLiteStore) flipState(workflowID, from, to string) (flipped bool, err 
 	if err := s.refuseReadyManagedNow("queue transition", workflowID); err != nil { // M26 R3d-2a
 		return false, err
 	}
+	// M26 R5: a run owing saga debt is refused by trg_wq_saga_debt_not_terminal (installed with the store's first
+	// debt), atomically with this UPDATE; classifyTxErr returns it as errSagaDebtOwed.
 	res, err := s.retentionFlip(ctx, workflowID, to, "pending-cancel",
 		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?`,
 		to, unixNanoNow(), workflowID, from)
@@ -939,6 +941,12 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 	if err := s.refuseReadyManagedNow("terminal transition", workflowID); err != nil {
 		s.mu.Unlock()
 		return false, err
+	}
+	if to != wqDone {
+		if err := refuseSagaDebt(ctx, s.db, workflowID); err != nil { // M26 R5: never settle a run that owes undo
+			s.mu.Unlock()
+			return false, err
+		}
 	}
 	held := s.tokenState[workflowID]
 	if held == 0 {
@@ -1106,20 +1114,29 @@ func (s *SQLiteStore) CancelRunning(workflowID string) (requested bool, err erro
 	return n == 1, nil // 1 = the flag was set now; 0 = already-cancelled | already-terminal | not present.
 }
 
-// rollingBack reports whether workflowID's journal is mid-rollback (workflows.rolling_back=1), read through q (the
-// store's db, or a txn). A missing journal is not rolling back.
+// rollingBack reports whether workflowID's journal is mid-rollback (workflows.rolling_back=1) or owes saga debt (M26
+// R5: workflows.saga_debt, e.g. an inline child's rollback), read through q (the store's db, or a txn). Either way
+// the run must be driven, never cleaned up. A missing journal is not rolling back.
 func rollingBack(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, workflowID string) (bool, error) {
-	var rb sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT rolling_back FROM workflows WHERE id=?`, workflowID).Scan(&rb)
+	rb, debt, err := sagaJournalState(ctx, q, workflowID)
+	return rb || debt != 0, err
+}
+
+// sagaJournalState reads workflowID's rollback marker and saga debt (M26 R5). A missing journal has neither.
+func sagaJournalState(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, workflowID string) (rolling bool, debt int64, err error) {
+	var rb, d sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT rolling_back, saga_debt FROM workflows WHERE id=?`, workflowID).Scan(&rb, &d)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, 0, nil
 	}
 	if err != nil {
-		return false, classifyTxErr("rolling-back check", err)
+		return false, 0, classifyTxErr("rolling-back check", err)
 	}
-	return rb.Valid && rb.Int64 != 0, nil
+	return rb.Valid && rb.Int64 != 0, d.Int64, nil
 }
 
 // rollbackGuardSchema binds every writer, including older engine binaries: a run requeued (pending) MID-ROLLBACK is
@@ -1131,6 +1148,81 @@ CREATE TRIGGER IF NOT EXISTS trg_wq_pending_rollback_not_cancelled BEFORE UPDATE
     WHEN OLD.state = 'pending' AND NEW.state = 'cancelled'
      AND EXISTS (SELECT 1 FROM workflows WHERE id = OLD.workflow_id AND rolling_back = 1)
 BEGIN SELECT RAISE(IGNORE); END;`
+
+// sagaDebtGuard (M26 R5) is the backstop for every writer outside the settlement transaction: a run owing saga debt
+// (a committed rollback not yet confirmed, an inline child's) is never flipped failed or cancelled. It ABORTS with
+// sqlSagaDebtMsg rather than skipping the row, so no writer commits its other effects believing the run terminal (an
+// older binary's ClaimNext cancel cleanup would also commit a parent's completion wake). Engine paths get
+// errSagaDebtOwed (flipState via this abort; flipTerminalFenced and Delete check first); settleTx holds instead;
+// ClaimNext's cancel gate reclaims such a run to finish it. 'done' is not covered: no drive succeeds while it owes.
+// It fires first on a run that is also mid-rollback, so CancelPending's refusal there is typed too.
+//
+// It costs about 3us of statement preparation per work_queue state UPDATE (measured), so it is installed lazily: the
+// first write that records debt enables featureSagaDebt and installs it in that transaction, before the bit. A store
+// that never owes pays nothing. An older binary is therefore protected only after a store's first debt; before it
+// there is nothing to protect. An M26 binary that does not know featureSagaDebt refuses to open such a store; a
+// pre-M26 binary, which does not read engine_features, is held off by the guard. Every open reinstalls the guard of
+// an enabled store, read-only when it is present. sqlite_schema keeps the text without IF NOT EXISTS.
+const sagaDebtGuard = `CREATE TRIGGER IF NOT EXISTS trg_wq_saga_debt_not_terminal BEFORE UPDATE OF state ON work_queue
+    WHEN NEW.state IN ('failed', 'cancelled')
+     AND EXISTS (SELECT 1 FROM workflows WHERE id = OLD.workflow_id AND saga_debt <> 0)
+BEGIN SELECT RAISE(ABORT, '` + sqlSagaDebtMsg + `'); END`
+
+// featureSagaDebt is enabled by the first write that records saga debt on a store (see sagaDebtGuard).
+const featureSagaDebt = "saga_debt.v1"
+
+// installSagaDebtGuard installs sagaDebtGuard and checks its definition (IF NOT EXISTS accepts a same-name trigger
+// with another body). enable also records featureSagaDebt: the caller is about to write debt in this transaction.
+// Without enable it installs only on a store that already enabled the feature (the open path), reading only when the
+// guard is present.
+func installSagaDebtGuard(ctx context.Context, q directSQL, enable bool) error {
+	if enable {
+		if err := enableEngineFeature(ctx, q, featureSagaDebt); err != nil {
+			return err
+		}
+	} else {
+		var enabled bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine_features WHERE name=?)`, featureSagaDebt).Scan(&enabled); err != nil {
+			return classifyTxErr("read saga debt feature", err)
+		}
+		if !enabled {
+			return nil
+		}
+	}
+	if _, err := q.ExecContext(ctx, sagaDebtGuard); err != nil {
+		return classifyTxErr("install saga debt guard", err)
+	}
+	var ok bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND sql=?)`,
+		strings.Replace(sagaDebtGuard, " IF NOT EXISTS", "", 1)).Scan(&ok); err != nil {
+		return classifyTxErr("verify saga debt guard", err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: saga debt guard definition differs", ErrCorruptData)
+	}
+	return nil
+}
+
+// sqlSagaDebtMsg is trg_wq_saga_debt_not_terminal's abort message; classifyTxErr maps it to errSagaDebtOwed.
+const sqlSagaDebtMsg = "flow-orchestrator: the run owes a saga rollback"
+
+// errSagaDebtOwed refuses to settle, cancel or delete a run that owes saga debt (M26 R5): a committed rollback not yet
+// confirmed, or an inline child's. Only a drive that finishes the rollback discharges it.
+var errSagaDebtOwed = fmt.Errorf("%w: the run owes a saga rollback", ErrValidation)
+
+// refuseSagaDebt returns errSagaDebtOwed when workflowID owes saga debt, read through q (M26 R5).
+func refuseSagaDebt(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, workflowID string) error {
+	_, debt, err := sagaJournalState(ctx, q, workflowID)
+	if err != nil {
+		return err
+	}
+	if debt != 0 {
+		return fmt.Errorf("%w: %q", errSagaDebtOwed, workflowID)
+	}
+	return nil
+}
 
 // isCancelRequested reports whether a workflow's cancel_requested flag is SET (non-NULL). Lock-free BY
 // DESIGN — it does NOT hold s.mu (unlike the granular store methods): its callers (the cancelWatcher

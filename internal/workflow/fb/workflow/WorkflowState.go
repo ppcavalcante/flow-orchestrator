@@ -225,8 +225,20 @@ func (rcv *WorkflowState) MutateTriggerCause(n byte) bool {
 	return rcv._tab.MutateByteSlot(24, n)
 }
 
+func (rcv *WorkflowState) SagaDebt() byte {
+	o := flatbuffers.UOffsetT(rcv._tab.Offset(26))
+	if o != 0 {
+		return rcv._tab.GetByte(o + rcv._tab.Pos)
+	}
+	return 0
+}
+
+func (rcv *WorkflowState) MutateSagaDebt(n byte) bool {
+	return rcv._tab.MutateByteSlot(26, n)
+}
+
 func WorkflowStateStart(builder *flatbuffers.Builder) {
-	builder.StartObject(11)
+	builder.StartObject(12)
 }
 func WorkflowStateAddWorkflowId(builder *flatbuffers.Builder, workflowId flatbuffers.UOffsetT) {
 	builder.PrependUOffsetTSlot(0, flatbuffers.UOffsetT(workflowId), 0)
@@ -281,6 +293,9 @@ func WorkflowStateAddRollingBack(builder *flatbuffers.Builder, rollingBack bool)
 }
 func WorkflowStateAddTriggerCause(builder *flatbuffers.Builder, triggerCause byte) {
 	builder.PrependByteSlot(10, triggerCause, 0)
+}
+func WorkflowStateAddSagaDebt(builder *flatbuffers.Builder, sagaDebt byte) {
+	builder.PrependByteSlot(11, sagaDebt, 0)
 }
 func WorkflowStateEnd(builder *flatbuffers.Builder) flatbuffers.UOffsetT {
 	return builder.EndObject()

@@ -66,7 +66,8 @@ table WorkflowState {
   timestamp:long; // Unix timestamp in milliseconds
   waits:[TimerWaitEntry]; // M10 additive: durable timer fireAt per parked node
   rolling_back:bool; // M12 additive: run-level saga rollback marker
-  trigger_cause:ubyte; // M12 ph49 additive: rollback trigger cause {none=0,failure,canceled,deadline} (highest field id; old buffers read 0=none)
+  trigger_cause:ubyte; // M12 ph49 additive: rollback trigger cause {none=0,failure,canceled,deadline} (old buffers read 0=none)
+  saga_debt:ubyte; // M26 R5 additive: saga debt bits {own rollback=1, inline child=2} (highest field id; old buffers read 0=none)
 }
 
 root_type WorkflowState; 

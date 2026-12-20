@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS workflows (
     id            TEXT PRIMARY KEY,
     rolling_back  INTEGER NOT NULL DEFAULT 0,
     trigger_cause INTEGER NOT NULL DEFAULT 0,
-    updated_at    INTEGER NOT NULL DEFAULT 0
+    updated_at    INTEGER NOT NULL DEFAULT 0,
+    saga_debt     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS nodes (
     workflow_id TEXT NOT NULL,
@@ -372,6 +373,12 @@ func openRetentionStore(path string, exclusive bool, opts ...SQLiteOption) (resu
 		!strings.Contains(err.Error(), "duplicate column name") {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: cancel_requested migration: %w", ErrIO, err)
+	}
+	// M26 R5: additive saga-debt column (same idempotent ADD COLUMN pattern; an existing row backfills to 0 = no debt).
+	if _, err := db.ExecContext(ctx, `ALTER TABLE workflows ADD COLUMN saga_debt INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name") {
+		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
+		return nil, fmt.Errorf("%w: saga_debt migration: %w", ErrIO, err)
 	}
 	// M19 ph94: additive parent-address columns for sub-workflow queue children (same ADD COLUMN
 	// pattern — an existing DB gains them on next open; "duplicate column name" = already migrated).
@@ -721,14 +728,19 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 		}
 	}
 
+	if data.sagaDebtBits() != 0 { // M26 R5: the guard precedes the first debt bit
+		if err := installSagaDebtGuard(ctx, tx, true); err != nil {
+			return err
+		}
+	}
 	// workflows row (run-level scalars).
-	anchor := `INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at) VALUES (?,?,?,?)`
+	anchor := `INSERT INTO workflows (id, rolling_back, trigger_cause, updated_at, saga_debt) VALUES (?,?,?,?,?)`
 	if managed {
 		anchor += ` ON CONFLICT(id) DO UPDATE SET rolling_back = excluded.rolling_back, trigger_cause = excluded.trigger_cause,
-		  updated_at = excluded.updated_at`
+		  updated_at = excluded.updated_at, saga_debt = excluded.saga_debt`
 	}
 	if err := journalWrite(ctx, tx, anchor,
-		id, boolToInt(data.IsRollingBack()), int64(data.TriggerCause()), unixNanoNow(),
+		id, boolToInt(data.IsRollingBack()), int64(data.TriggerCause()), unixNanoNow(), int64(data.sagaDebtBits()),
 	); err != nil {
 		return fmt.Errorf("insert workflow: %w", err)
 	}
@@ -870,10 +882,10 @@ type sqliteWorkflowQueryer interface {
 
 func loadSQLiteWorkflow(ctx context.Context, q sqliteWorkflowQueryer, workflowID string) (*WorkflowData, error) {
 	// The workflows row anchors even a workflow without data or nodes.
-	var rollingBack, triggerCause int64
+	var rollingBack, triggerCause, sagaDebt int64
 	err := q.QueryRowContext(ctx,
-		`SELECT rolling_back, trigger_cause FROM workflows WHERE id = ?`, workflowID,
-	).Scan(&rollingBack, &triggerCause)
+		`SELECT rolling_back, trigger_cause, saga_debt FROM workflows WHERE id = ?`, workflowID,
+	).Scan(&rollingBack, &triggerCause, &sagaDebt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s", ErrNotFound, workflowID)
 	}
@@ -907,8 +919,12 @@ func loadSQLiteWorkflow(ctx context.Context, q sqliteWorkflowQueryer, workflowID
 	if triggerCause >= 0 && triggerCause <= int64(TriggerDeadlineExceeded) {
 		data.SetTriggerCause(TriggerCause(triggerCause))
 	}
+	data.setSagaDebt(sagaDebtBitsOf(sagaDebt), true)
 	return data, nil
 }
+
+// sagaDebtBitsOf keeps only the known saga-debt bits of a stored value (M26 R5).
+func sagaDebtBitsOf(v int64) uint8 { return uint8(v) & (sagaDebtOwn | sagaDebtChild) } //nolint:gosec // masked to two bits
 
 // ListWorkflows returns all workflow IDs (the workflows-table PKs).
 func (s *SQLiteStore) ListWorkflows() ([]string, error) {
@@ -970,6 +986,11 @@ func (s *SQLiteStore) Delete(workflowID string) error {
 	}
 	if activeManaged == 1 {
 		return readyManagedError("delete", workflowID)
+	}
+	// M26 R5: a journal owing saga debt (a committed rollback not confirmed, an inline child's) is the only record of
+	// effects still to undo — refused until the debt is discharged.
+	if err := refuseSagaDebt(ctx, tx, workflowID); err != nil {
+		return err
 	}
 
 	// Reclaim the durable mailbox FIRST + UNCONDITIONALLY — the SQLite analog of the file stores'

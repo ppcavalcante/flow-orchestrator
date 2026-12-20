@@ -194,6 +194,26 @@ func withDriveID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, driveStackCtxKey{}, next)
 }
 
+// childObligationError is an inline child's unsettled result (M26 R5): an engine-owned obligation of the parent node,
+// never its failure. node.execute leaves the node pending and marks the parent's saga debt; the parent drive stops.
+type childObligationError struct {
+	childID string
+	err     error
+}
+
+func (e *childObligationError) Error() string {
+	return fmt.Sprintf("inline sub-workflow %q owes its rollback: %v", e.childID, e.err)
+}
+
+func (e *childObligationError) Unwrap() error { return e.err }
+
+// childObligation reports whether err is node's own inline child's obligation (not one an action relayed from
+// another drive).
+func childObligation(err error, workflowID, node string) bool {
+	var ob *childObligationError
+	return errors.As(err, &ob) && ob.childID == SubWorkflowChildID(workflowID, node)
+}
+
 // SubWorkflowChildID derives the deterministic child WorkflowID from the parent ID and the
 // sub-workflow node name.
 //
@@ -314,7 +334,7 @@ func (a *subWorkflowAction) Execute(ctx context.Context, parentData *WorkflowDat
 	// terminal-Failed child as the parent-node failure without re-driving a run that can only
 	// fail again). A non-terminal or absent child falls through to the drive below.
 	if existing, err := store.Load(childID); err == nil && existing != nil {
-		if childUnambiguouslyComplete(existing) {
+		if childUnambiguouslyComplete(existing) && !existing.IsRollingBack() { // M26 R5: a rolling-back child is driven
 			// Fast-path: the child is durably complete with no Failed node → populate the
 			// result + return without re-driving (skip a redundant re-Execute + reload).
 			return a.applyResult(parentData, existing)
@@ -330,6 +350,11 @@ func (a *subWorkflowAction) Execute(ctx context.Context, parentData *WorkflowDat
 	// caught by the guard above. Parent ctx cancellation flows into child.Execute for free.
 	child := &Workflow{dag: a.child, WorkflowID: childID, Store: store}
 	if err := child.Execute(asEngineChild(withDriveID(ctx, childID))); err != nil {
+		if rollbackUnsettled(err) {
+			// M26 R5: the child's rollback is owed (or its stop was never recorded): the parent node must not become
+			// terminal — node.execute keeps it pending and records the debt on the parent.
+			return &childObligationError{childID: childID, err: err}
+		}
 		return err // child failure → non-ErrSuspended → parent node Failed (INV-01 terminal-no-op)
 	}
 

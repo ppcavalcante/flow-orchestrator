@@ -360,3 +360,32 @@ func TestDirectSchema_RetentionOpenBehindWriter(t *testing.T) {
 		})
 	}
 }
+
+// M26 R5: saga debt on a proven member is a live obligation. The in-writer
+// recheck skips the family quietly; it is neither retired nor corrupt.
+func TestPrune_SagaDebtIsIneligible(t *testing.T) {
+	ctx := t.Context()
+	s, c := sweepFixture(t)
+	require.NoError(t, retentionWorkflow(t, s, "owed").Execute(ctx))
+	// Plant debt under a standing proof. The invalidation trigger would
+	// otherwise drop the proof, and the journal rev must stay as proven.
+	tx, err := s.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	restore := suspendRetentionGuards(t, tx, "trg_retention_invalidate_workflows_UPDATE", "trg_workflows_rev_update")
+	_, err = tx.Exec("UPDATE workflows SET saga_debt=1 WHERE id='owed'")
+	require.NoError(t, err)
+	restore()
+	require.NoError(t, tx.Commit())
+	require.EqualValues(t, 1, pruneCount(t, s, "SELECT count(*) FROM member_terminals WHERE id='owed'"))
+	c.advance(retentionFloor)
+	p, err := s.pruneFamilies(ctx, c.opts(), nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, p.Examined)
+	require.Zero(t, p.Retired)
+	require.Empty(t, p.Corrupt)
+	require.Empty(t, p.Oversized)
+	require.Nil(t, p.Next)
+	_, err = s.db.Exec("UPDATE workflows SET saga_debt=0 WHERE id='owed'")
+	require.NoError(t, err)
+	require.Zero(t, pruneCount(t, s, "SELECT count(*) FROM member_terminals WHERE id='owed'"))
+}
