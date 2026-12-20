@@ -731,3 +731,27 @@ The monitor only restricts transitions. Positive and mutation runs disable it.
 | `SecondReversal` | Rebase once, reverse again, observe on the same handle and reclaim by elapsed time alone |
 | `Frozen`, `Remaining`, `Poll` | Reach the original bound under a frozen wall, retain a partial interval across reversal, or wake on the shorter external poll |
 | `Fair` | Visit peer, target and peer again under contention, mature both, observe a blocked claim and reclaim after slot release |
+
+## `MPFencingHeartbeat.tla` — M26 R5a lease heartbeat
+
+Extends `MPFencing` (whose two configurations are unchanged) with guarded renewal, release, checkpoint refresh, an
+independent local loss (`Uncertain`: the drive's local cutoff) and two competing workers. Wall-clock lapse and the
+cutoff are abstract events: the model makes no quantitative timing claim.
+
+| Config | Distinct states | Checks |
+|---|---|---|
+| `MPFencingHeartbeat` | 4,609 | `NoStaleOverwrite`, `NoStaleRenewal` (no renewal with a superseded token), `NoUseAfterLoss` (no owner operation after a local loss) |
+
+`NoStaleOverwrite` alone cannot detect an old owner's renewal that extends the successor's expiry without a journal
+write; `NoStaleRenewal` does. Negative controls (each must violate exactly the named property):
+
+| Config | Fault or witness | Violates |
+|---|---|---|
+| `MPFencingHeartbeatBreakRenew` | renewal ignores the token | `NoStaleRenewal` |
+| `MPFencingHeartbeatBreakLoss` | no local check after a loss | `NoUseAfterLoss` |
+| `MPFencingHeartbeatBreakWrite` | fencing off | `NoStaleOverwrite` |
+| `MPFencingHeartbeatReject` | witness: an old owner's renewal is rejected | `NoRejectedOld` |
+| `MPFencingHeartbeatRevive` | witness: a lapsed but unclaimed lease is renewed by its owner | `NoRenewAfterLapse` |
+| `MPFencingHeartbeatCutoff` | witness: a live lease's owner cuts off locally | `NoLiveCutoff` |
+
+Both `MPFencing` configurations and every row above run in `scripts/formal/run_tlc.sh`.

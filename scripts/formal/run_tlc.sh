@@ -87,6 +87,9 @@ CAPSTONES=(
   "M26RetryQueueLegacy.cfg              M26RetryQueue   26"
   "M26RetryQueueMixed.cfg               M26RetryQueue   5106"
   "M26RetryQueueResolution.cfg          M26RetryQueue   3768"
+  # M16 multi-process fencing (was only in specs/run_mp_fencing.sh) and M26 R5a's lease heartbeat arm.
+  "MPFencing.cfg                        MPFencing           2809"
+  "MPFencingHeartbeat.cfg               MPFencingHeartbeat  4609"
 )
 
 # --- seeded-break negative controls (cfg -> model -> property that MUST be violated) ---
@@ -241,6 +244,14 @@ NEGATIVES=(
   "M26RetryQueueWRemaining.cfg                  M26RetryQueue NotRemaining"
   "M26RetryQueueWSecondReversal.cfg             M26RetryQueue NotSecondReversal"
   "M26RetryQueueWTakeover.cfg                   M26RetryQueue NotTakeover"
+  # M16 multi-process fencing and M26 R5a's lease heartbeat (MPFencingHeartbeat).
+  "MPFencingBreak.cfg                           MPFencing NoStaleOverwrite"
+  "MPFencingHeartbeatBreakRenew.cfg             MPFencingHeartbeat NoStaleRenewal"
+  "MPFencingHeartbeatBreakLoss.cfg              MPFencingHeartbeat NoUseAfterLoss"
+  "MPFencingHeartbeatBreakWrite.cfg             MPFencingHeartbeat NoStaleOverwrite"
+  "MPFencingHeartbeatReject.cfg                 MPFencingHeartbeat NoRejectedOld"
+  "MPFencingHeartbeatRevive.cfg                 MPFencingHeartbeat NoRenewAfterLapse"
+  "MPFencingHeartbeatCutoff.cfg                 MPFencingHeartbeat NoLiveCutoff"
 )
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
