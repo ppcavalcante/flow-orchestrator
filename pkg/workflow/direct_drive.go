@@ -87,12 +87,29 @@ type directDB struct {
 func (s *SQLiteStore) directImmediate(ctx context.Context, id string, authorize func() error, fn func(directDB) error) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.directImmediateLocked(ctx, id, authorize, fn, false)
+}
+
+// Retention cleanup uses the normal busy handler. Shorten it only for an
+// earlier caller deadline, since BEGIN itself runs without cancellation.
+func (s *SQLiteStore) directImmediateLocked(ctx context.Context, id string, authorize func() error, fn func(directDB) error, limitBusy bool) (err error) {
 	c, err := s.db.Conn(ctx)
 	if err != nil {
 		return classifyTxErr("direct pin", err)
 	}
 	defer c.Close()                                                               //nolint:errcheck // return the pin
 	discard := func() { _ = c.Raw(func(any) error { return driver.ErrBadConn }) } //nolint:errcheck // poison the connection
+	if deadline, ok := ctx.Deadline(); limitBusy && ok && time.Until(deadline) < 5*time.Second {
+		ms := max(int64(1), time.Until(deadline).Milliseconds()+1)
+		defer func() {
+			if _, e := c.ExecContext(context.Background(), "PRAGMA busy_timeout=5000"); e != nil {
+				discard()
+			}
+		}()
+		if _, e := c.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", ms)); e != nil {
+			return classifyTxErr("retention cleanup budget", e)
+		}
+	}
 	if err = pinFullSync(ctx, c); err != nil {
 		discard()
 		return err
@@ -187,6 +204,11 @@ func (w *Workflow) reserveRawStart(ctx context.Context) error {
 		case 2:
 			return errDirectDriveBound
 		default:
+			if s.retention {
+				if e = enrollRoot(ctx, q, id, "raw"); e != nil {
+					return e
+				}
+			}
 			return execOneRow(ctx, q, "reserve raw drive", `INSERT INTO drive_namespace(workflow_id,kind) VALUES (?,1)`, id)
 		}
 	})
@@ -328,6 +350,11 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 		}
 		if !enabled {
 			return errDirectCorrupt
+		}
+		if s.retention {
+			if e = enrollRoot(ctx, q, id, "prepared"); e != nil {
+				return e
+			}
 		}
 		if e = execOneRow(ctx, q, "reserve prepared id", `INSERT INTO drive_namespace(workflow_id,kind) VALUES (?,2)`, id); e != nil {
 			return e

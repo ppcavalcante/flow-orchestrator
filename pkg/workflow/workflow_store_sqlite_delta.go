@@ -170,6 +170,9 @@ func (s *SQLiteStore) saveDelta(changed ChangeSet, d *WorkflowData, f driveFence
 	}
 	committed = true
 	noteQueueRev(f, preRev)
+	if f.family != nil {
+		f.family.revision = rev
+	}
 	s.noteOwnRevLocked(id, rev)
 	// ph69-F1: apply the staged O(Δ) edits to the shadow only NOW, after a durable COMMIT. A
 	// rolled-back txn returns above (never reaching here), so `base` — which for a warm shadow

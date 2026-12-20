@@ -858,7 +858,7 @@ func (s *SQLiteStore) flipState(workflowID, from, to string) (flipped bool, err 
 	if err := s.refuseReadyManagedNow("queue transition", workflowID); err != nil { // M26 R3d-2a
 		return false, err
 	}
-	res, err := s.db.ExecContext(ctx,
+	res, err := s.retentionFlip(ctx, workflowID, to, "pending-cancel",
 		`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?`,
 		to, unixNanoNow(), workflowID, from)
 	if err != nil {
@@ -948,7 +948,7 @@ func (s *SQLiteStore) flipTerminalFenced(workflowID, to string) (bool, error) {
 		// another owner is driving. A LAPSED lease is not proof the owner is gone — a slow owner can still renew
 		// and keep running — so only a released lease (empty owner_id) or no lease row lets it settle. To take
 		// over a lapsed run, reclaim it (ClaimNext), which bumps the token and fences the old owner.
-		res, err := s.db.ExecContext(ctx,
+		res, err := s.retentionFlip(ctx, workflowID, to, "unowned",
 			`UPDATE work_queue SET state=?, updated_at=?, wq_rev=wq_rev+1 WHERE workflow_id=? AND state=?
 			   AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.workflow_id=work_queue.workflow_id AND l.owner_id<>'')`,
 			to, unixNanoNow(), workflowID, wqClaimed)

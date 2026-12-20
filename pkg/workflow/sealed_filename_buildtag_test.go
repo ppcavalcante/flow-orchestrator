@@ -130,6 +130,7 @@ func hasBuildConstraint(src []byte) bool {
 var deliberatelyIgnored = map[string]string{
 	"go125_off_test.go":          "//go:build !go1.25 — the det-tax calibration pair; its sibling go125_on_test.go compiles here",
 	"race_on_test.go":            "//go:build race — compiles only under -race, by design",
+	"retention_cutover_other.go": "//go:build !unix — retention activation is refused on platforms without the Unix directory lock in retention_cutover_unix.go",
 	"signal_store_lock_other.go": "platform lock implementation; its sibling compiles on this GOOS",
 	// AUD-002 retired the `adversarial_copyclass` tag: DAG.mu became a *sync.RWMutex, a value copy
 	// of a DAG no longer trips copylocks, and seal_adversarial_117_copyclass_test.go moved into the
@@ -155,7 +156,7 @@ var deliberatelyIgnored = map[string]string{
 //     can see.
 //
 // Measured, both directions: dropping an untagged zz_probe_arm_test.go into the package
-// makes it appear in IgnoredGoFiles here (verified), and the three entries below are
+// makes it appear in IgnoredGoFiles here (verified), and the entries in deliberatelyIgnored are
 // genuinely and deliberately excluded on this toolchain.
 //
 // BITE: removing any entry from deliberatelyIgnored reds with that filename listed as

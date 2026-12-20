@@ -266,7 +266,7 @@ func (w *Workflow) WithRollbackTimeout(d time.Duration) *Workflow {
 // ctx is the drive's: only its lease guards are read from it (M26 R5a-1) — the pass itself runs on a fresh context.
 func (w *Workflow) finishRollback(ctx context.Context, data *WorkflowData, cause error, save func(*WorkflowData) error) error {
 	return w.finishRollbackWith(data, cause, save, rollbackOpts{isolate: w.dag.mode == DurableReadyNodes,
-		owner: leaseOwnershipOf(ctx)})
+		owner: leaseOwnershipOf(ctx), family: activeFamily(ctx, w)})
 }
 
 // finishRollbackWith is finishRollback with the pass's options (M26 R3d-2b). Under strict options a stopped pass, an
@@ -300,6 +300,9 @@ func (w *Workflow) finishRollbackWith(data *WorkflowData, cause error, save func
 		saveErr = save(data)
 	}
 
+	if opts.family != nil && saveErr == nil && fresh.saveErr == nil && !w.hasPendingCompensation(data) {
+		opts.family.outcome = "rollback"
+	}
 	// §2 reconstruct the full partition + the forward cause from durable statuses.
 	out := w.reconstructOutcome(data, fresh)
 	effectiveCause := cause
@@ -448,6 +451,12 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	ctx, binder, fence, isBound, err := resolveDriveFence(ctx, w)
 	if err != nil {
 		return err
+	}
+	if p := activeFamily(ctx, w); p != nil {
+		fence.family = p
+		p.dag = w.dag
+		p.guard = fence.guard
+		binder, isBound = p.s, true
 	}
 	if w.dag.mode == DurableReadyNodes {
 		// M26 R3: each node's checkpoint is fenced to this drive's claim on a multi-process store; and a deferring
@@ -888,7 +897,11 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 		return w.finishRollback(ctx, data, nil, save)
 	}
 	if w.dag.mode == DurableReadyNodes {
-		return w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
+		err := w.executeReadyLocked(ctx, data, binder, fence, isBound, save, resumable)
+		if err == nil && fence.family != nil {
+			fence.family.outcome = "success"
+		}
+		return err
 	}
 
 	// Wire durable mid-run checkpointing when the Store supports it (M9). A Store
@@ -1057,6 +1070,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 			if saveErr := save(data); saveErr != nil {
 				return fmt.Errorf("%w (additionally, failed to save state: %w)", err, saveErr)
 			}
+			if fence.family != nil && execErr != nil && ctx.Err() == nil {
+				fence.family.outcome = "halt"
+			}
 		}
 		return err
 	}
@@ -1071,7 +1087,9 @@ func (w *Workflow) executeLocked(ctx context.Context) error {
 	// Ack consumed signals AFTER the final durable Save (take→apply→Completed→
 	// checkpoint→ack, D37-04).
 	ackConsumed()
-
+	if fence.family != nil {
+		fence.family.outcome = "success"
+	}
 	return nil
 }
 

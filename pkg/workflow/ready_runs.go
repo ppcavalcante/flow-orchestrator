@@ -493,6 +493,7 @@ const (
 // rollbackProof is the evidence that a rollback finished: built only by the drive that confirmed the final save of
 // that rollback (R3d-2b), for its own claim, the stored trigger and the journal revision that save produced.
 type rollbackProof struct {
+	dag        *DAG
 	claim      claimRef
 	trigger    TriggerCause
 	journalRev int64

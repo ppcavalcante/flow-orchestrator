@@ -560,7 +560,16 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 	// in which the claim's release could hit a later claim.
 	// A timed park releases its lease here too, after its Parked receipt closed under the present owner (P1): the
 	// token is kept, and only the claim scan's due branch reclaims it.
-	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued || timed
+	// An enrolled, drained ready cancellation can also relinquish its
+	// exact grant. A claim-time or legacy cancellation has no such proof.
+	releaseCancel := false
+	if s.retention && want == DispositionCancelled && rs != nil && (rs.outcome == readyCancelled || rs.proof != nil) {
+		releaseCancel, err = mayReleaseCancel(ctx, tx, workflowID, seq)
+		if err != nil {
+			return DispositionUnknown, false, err
+		}
+	}
+	release := want == DispositionDone || want == DispositionFailed || want == DispositionRequeued || timed || releaseCancel
 	retire = retire && (want == DispositionDone || want == DispositionFailed || want == DispositionCancelled)
 	if release {
 		// Exactly one lease row: a release that changed nothing would confirm a settlement whose lease still blocks the
@@ -568,7 +577,7 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 		if err := execOneRow(ctx, tx, "settle release", `UPDATE leases SET owner_id='', expiry=0, lease_rev = lease_rev + 1, ready_rev = ready_rev + ?
 			 WHERE workflow_id=? AND fencing_token=?
 			   AND (?=0 OR (owner_id<>'' AND owner_id=(SELECT owner_id FROM dispatch_receipts WHERE claim_seq=?)))`,
-			readyBump, workflowID, int64(c.token), boolToInt(timed), seq); err != nil {
+			readyBump, workflowID, int64(c.token), boolToInt(timed || releaseCancel), seq); err != nil {
 			return DispositionUnknown, false, err
 		}
 	}
@@ -592,6 +601,16 @@ func (s *SQLiteStore) settleTx(ctx context.Context, tx *sql.Tx, workflowID strin
 			if err := checkAnchorRevLocked(ctx, tx, workflowID, anchorRev{managed: true, pre: rs.proof.journalRev}); err != nil {
 				return DispositionUnknown, false, err
 			}
+		}
+	}
+	if s.retention && (want == DispositionDone || want == DispositionFailed || want == DispositionCancelled) {
+		outcome := map[Disposition]string{DispositionDone: wqDone, DispositionFailed: wqFailed, DispositionCancelled: wqCancelled}[want]
+		var dag *DAG
+		if rs != nil && rs.proof != nil {
+			dag = rs.proof.dag
+		}
+		if err := publishMember(ctx, tx, workflowID, terminalProof{dag: dag, authority: "settlement", outcome: outcome, epoch: seq, token: int64(c.token), receipt: seq, rollback: rs != nil && rs.proof != nil}, s.clock.Now()); err != nil {
+			return DispositionUnknown, false, err
 		}
 	}
 	return want, release, nil

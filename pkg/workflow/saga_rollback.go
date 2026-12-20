@@ -328,6 +328,7 @@ type sagaOutcome struct {
 
 // rollbackOpts adjusts the reverse pass (M26 R3d-2b). The zero value is level mode's pass, unchanged.
 type rollbackOpts struct {
+	family *familyPin
 	// isolate gives each compensation attempt (each retry too) a fresh clone of the state: what a compensation writes
 	// — data, outputs, waits, node statuses — is discarded, and only the engine records the node's outcome. Ready
 	// mode's rule, as for its forward actions.

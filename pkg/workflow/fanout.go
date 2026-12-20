@@ -792,6 +792,9 @@ func (a *fanOutAction) resolveExpansion(ctx context.Context, parentData *Workflo
 // it. Returns the branch's declared result value (resultFrom key) for the aggregate.
 func (a *fanOutAction) driveBranch(ctx context.Context, store WorkflowStore, parentID string, idx int, item interface{}) (interface{}, error) {
 	childID := FanOutChildID(parentID, a.nodeName, idx)
+	if err := retainChild(ctx, store, parentID, childID, "fan", a.nodeName, idx); err != nil {
+		return nil, err
+	}
 
 	// Terminal-fast-path (optimization, not the guarantee): an already-complete branch child is a no-op on resume.
 	if existing, err := store.Load(childID); err == nil && existing != nil {

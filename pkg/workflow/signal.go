@@ -227,7 +227,7 @@ func (w *Workflow) DeliverAndResume(ctx context.Context, sig Signal) (err error)
 
 // deliverAndResumeDurable is DeliverAndResume of a durable graph: the payload is encoded before any lock, then under
 // the drive's lease (taken once) the run is bound and the delivery is conditioned on that binding.
-func (w *Workflow) deliverAndResumeDurable(ctx context.Context, sig Signal) error {
+func (w *Workflow) deliverAndResumeDurable(ctx context.Context, sig Signal) (err error) {
 	payload, err := prepareSignal(w.WorkflowID, sig)
 	if err != nil {
 		return err
@@ -236,7 +236,7 @@ func (w *Workflow) deliverAndResumeDurable(ctx context.Context, sig Signal) erro
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer finishDriveGrant(ctx, w, release, &err)
 	s, auth, err := w.bindDurable()
 	if err != nil {
 		return err

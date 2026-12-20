@@ -103,6 +103,11 @@ func (a *queueSubWorkflowAction) Execute(ctx context.Context, parentData *Workfl
 	if err != nil {
 		return fmt.Errorf("queue sub-workflow %q: read durable child %q: %w", a.nodeName, childID, err)
 	}
+	if meta.exists && sqlStore.retention {
+		if err := retainChild(ctx, store, parentData.GetWorkflowID(), childID, "queued", completionSignalName(a.nodeName), -1); err != nil {
+			return err
+		}
+	}
 	if meta.exists && meta.capability != 0 {
 		if err := a.checkReadyChild(meta, childID, parentData.GetWorkflowID()); err != nil {
 			return err

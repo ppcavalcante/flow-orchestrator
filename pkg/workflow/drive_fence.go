@@ -24,6 +24,7 @@ import (
 //
 // An unbound fence (the public Save/SaveCheckpoint/SaveDeltaCheckpoint) uses the handle's current token, as before.
 type driveFence struct {
+	family  *familyPin
 	token   FencingToken
 	bound   bool
 	conds   []fenceCond
@@ -346,12 +347,42 @@ func (c *compositeLocker) acquireToken(ctx context.Context, workflowID string) (
 // one w writes to (Workflow.Store reassigned after WithMultiProcessLocker, or a locker shared across workflows) does
 // not cover w's writes: the drive is refused before anything runs.
 func (w *Workflow) acquireDrive(ctx context.Context) (context.Context, func(), error) {
+	caller := ctx // releasing a heartbeat grant cancels the offered context
+	offered := fenceOffered(ctx, w)
+	ctx, release, err := w.acquireDriveGrant(ctx)
+	if err != nil || offered {
+		return ctx, release, err
+	}
+	s, ok := w.Store.(*SQLiteStore)
+	if !ok || s == nil || !s.retention {
+		return ctx, release, nil
+	}
+	var token FencingToken
+	if offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer); offer != nil && offer.w == w { //nolint:errcheck // absent without a claiming locker
+		token = offer.f.token
+	}
+	p, err := s.pinFamily(ctx, w.WorkflowID, token)
+	if err != nil {
+		release()
+		return ctx, nil, err
+	}
+	if p == nil {
+		return ctx, release, nil
+	}
+	ctx = context.WithValue(ctx, familyPinKey{}, p)
+	return ctx, func() { p.finishErr = p.finish(caller, release) }, nil
+}
+
+func (w *Workflow) acquireDriveGrant(ctx context.Context) (context.Context, func(), error) {
 	ctx = clearPreparedGate(ctx)
 	if w.Store != nil && interfaceHoldsNil(w.Store) {
 		return ctx, nil, fmt.Errorf("%w: Workflow.Store holds a typed-nil store value", ErrValidation)
 	}
-	if b := backingSQLite(w.Store); b != nil && b.guardEvery > 0 {
+	if b := backingSQLite(w.Store); b != nil && (b.guardEvery > 0 || b.retention) {
 		if _, ok := w.Store.(*SQLiteStore); !ok {
+			if b.retention {
+				return ctx, nil, fmt.Errorf("%w: retention requires the SQLiteStore itself", ErrValidation)
+			}
 			return ctx, nil, fmt.Errorf("%w: lease heartbeat requires the SQLiteStore itself", ErrValidation)
 		}
 	}

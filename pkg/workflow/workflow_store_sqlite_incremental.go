@@ -318,6 +318,9 @@ func (s *SQLiteStore) saveIncremental(data *WorkflowData, f driveFence) error {
 	}
 	committed = true
 	noteQueueRev(f, preRev)
+	if f.family != nil {
+		f.family.revision = rev
+	}
 	s.noteOwnRevLocked(id, rev)
 	// Advance the shadow ONLY after a durable COMMIT (crash-safety ordering).
 	s.setShadowLocked(id, target, rev)

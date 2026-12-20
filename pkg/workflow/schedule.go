@@ -577,6 +577,13 @@ func (s *SQLiteStore) fireDueLocked(ctx context.Context, id, ownerID string) (fi
 				fmt.Errorf("%w: schedule %q paused: its run id %q is already used by another workflow", ErrSchedule, id, runID))
 		}
 		d.Reason, d.WorkflowID = SlotCreated, runID
+		// The Created decision is the first history for this run. Enroll
+		// before it, under the writer that will insert the queue row.
+		if s.retention {
+			if err := enrollRoot(ctx, tx, runID, "queue"); err != nil {
+				return false, err
+			}
+		}
 	}
 	if _, rerr := recordSlotDecisionTx(ctx, tx, &d); rerr != nil {
 		return false, rerr

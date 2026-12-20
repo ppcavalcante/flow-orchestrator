@@ -292,6 +292,9 @@ func (a *subWorkflowAction) Execute(ctx context.Context, parentData *WorkflowDat
 		return ErrSubWorkflowRequiresStore
 	}
 	childID := SubWorkflowChildID(parentData.GetWorkflowID(), a.nodeName)
+	if err := retainChild(ctx, store, parentData.GetWorkflowID(), childID, "inline", a.nodeName, -1); err != nil {
+		return err
+	}
 
 	// Ancestor-cycle guard (Task 2): refuse BEFORE child.Execute acquires the non-reentrant
 	// per-ID lease. A child ID already on the drive stack is an ancestor → self-deadlock.

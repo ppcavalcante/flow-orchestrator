@@ -732,6 +732,9 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 		if x.ledger != nil && x.qr == nil {
 			return x.ledger.retireHalt(x.base, execErr)
 		}
+		if p := activeFamily(hostCtx, x.w); p != nil {
+			p.outcome = "halt"
+		}
 		x.tag(queueEndOutcome, readyHalted, execErr) // a queued durable run retires in its settlement
 		return execErr
 	}

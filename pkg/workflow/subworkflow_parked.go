@@ -65,6 +65,9 @@ func (a *parkedSubWorkflowAction) Execute(ctx context.Context, parentData *Workf
 		return ErrSubWorkflowRequiresStore
 	}
 	childID := SubWorkflowChildID(parentData.GetWorkflowID(), a.nodeName)
+	if err := retainChild(ctx, store, parentData.GetWorkflowID(), childID, "manual", a.nodeName, -1); err != nil {
+		return err
+	}
 
 	// TERMINAL AUTHORITY by dispatch mode (DEC-P94-QUEUE-TERMINAL-AUTHORITY). A QUEUE-dispatched child's `work_queue`
 	// row IS its lifecycle record (M17 design), and the journal is only its RESULT-DATA source. M26 R3d-2d: the

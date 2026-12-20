@@ -84,7 +84,7 @@ const (
 
 // knownEngineFeatures is every engine_features name this binary implements.
 var knownEngineFeatures = map[string]bool{featureBusinessKey: true, featureChildVersion: true, featureScheduleDecisions: true,
-	featureReadyQueue: true, featureAttemptLedger: true, featureAttemptQueue: true, featureDirectDrive: true}
+	featureReadyQueue: true, featureAttemptLedger: true, featureAttemptQueue: true, featureDirectDrive: true, featureRetention: true}
 
 // admissionSchema runs AFTER the additive ALTERs (the index and triggers reference business_key, which an
 // existing database only gains there). Every statement is IF NOT EXISTS → idempotent on every open.
@@ -264,6 +264,9 @@ func checkEngineFeatures(ctx context.Context, db *sql.DB) error {
 // classifyAdmissionWriteErr is classifyTxErr for a work_queue/schedules insert: it maps the require-key
 // trigger's abort to ErrBusinessKeyRequired (the database is the single source of truth for that rule).
 func classifyAdmissionWriteErr(op string, err error) error {
+	if strings.Contains(err.Error(), "conflicting queue ancestry") {
+		return fmt.Errorf("%w: %s: %w", ErrValidation, op, err)
+	}
 	if strings.Contains(err.Error(), sqlKeyRequiredMsg) {
 		return fmt.Errorf("%w: %s: %w", ErrBusinessKeyRequired, op, err)
 	}

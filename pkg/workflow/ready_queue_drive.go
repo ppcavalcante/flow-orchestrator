@@ -792,7 +792,7 @@ func (w *Workflow) queueRollback(qr *queueRun, data *WorkflowData, cause error, 
 			return errRollbackUnproven
 		}
 		qr.mu.Lock()
-		qr.proof = &rollbackProof{claim: qr.a.claim, trigger: d.TriggerCause(), journalRev: rev}
+		qr.proof = &rollbackProof{dag: w.dag, claim: qr.a.claim, trigger: d.TriggerCause(), journalRev: rev}
 		qr.mu.Unlock()
 		return nil
 	}}

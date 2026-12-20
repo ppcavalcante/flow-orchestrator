@@ -21,6 +21,7 @@ package workflow
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -216,10 +217,14 @@ const (
 // pre-crash committed frontier. Guarded by mu (the *sql.DB already serializes writes via
 // SetMaxOpenConns(1); mu additionally guards the shadow map against a concurrent Load).
 type SQLiteStore struct {
-	db     *sql.DB
-	path   string
-	mu     sync.Mutex
-	bounds deferralBounds // M26 R4b-3c: this handle's monotonic deadlines of durable deferrals (own mutex)
+	familyHandle    string
+	familyPins      map[string]*familyPin // live local epochs, under mu, allocated only on first pin
+	retention       bool                  // immutable for this handle
+	unlockRetention func()
+	db              *sql.DB
+	path            string
+	mu              sync.Mutex
+	bounds          deferralBounds // M26 R4b-3c: this handle's monotonic deadlines of durable deferrals (own mutex)
 	// M26 R4d-2b: the timed-park maintenance cursor (rotating, with wraparound) and a test-only monotonic clock.
 	// Guarded by mu.
 	repairCursor string
@@ -287,6 +292,10 @@ type SQLiteStore struct {
 // synchronous and fullfsync itself on every connection, and switches the database to WAL once, after its
 // engine-feature check. With WithMultiProcess, a _txlock option other than "immediate" is refused too.
 func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
+	return openRetentionStore(path, false, opts...)
+}
+
+func openRetentionStore(path string, exclusive bool, opts ...SQLiteOption) (result *SQLiteStore, openErr error) {
 	ctx := context.Background()
 	dur := defaultDurability()
 	for _, opt := range opts {
@@ -322,6 +331,16 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, fmt.Errorf("%w: pragma busy_timeout: %w", ErrIO, err)
 	}
+	unlock, err := retentionBarrier(ctx, db, exclusive)
+	if err != nil {
+		_ = db.Close() //nolint:errcheck // failed open
+		return nil, err
+	}
+	defer func() {
+		if result == nil && unlock != nil {
+			unlock()
+		}
+	}()
 	if err := checkEngineFeatures(ctx, db); err != nil {
 		db.Close() //nolint:errcheck,gosec // best-effort cleanup on the error path
 		return nil, err
@@ -494,7 +513,21 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 	if leaseTTL <= 0 {
 		leaseTTL = defaultLeaseTTL
 	}
+	on, err := verifyRetention(ctx, db)
+	if err != nil || (on && unlock == nil) {
+		_ = db.Close() //nolint:errcheck // failed open
+		if err == nil {
+			err = fmt.Errorf("%w: missing retention barrier", ErrValidation)
+		}
+		return nil, err
+	}
+	var handle string
+	if on {
+		handle = rand.Text()
+		familyHandles.Store(handle, struct{}{})
+	}
 	return &SQLiteStore{
+		familyHandle: handle, retention: on, unlockRetention: unlock,
 		db:         db,
 		path:       path,
 		shadow:     make(map[string]*shadowState),
@@ -514,7 +547,16 @@ func NewSQLiteStore(path string, opts ...SQLiteOption) (*SQLiteStore, error) {
 }
 
 // Close releases the underlying DB. Not part of WorkflowStore; call at shutdown.
-func (s *SQLiteStore) Close() error { return s.db.Close() }
+func (s *SQLiteStore) Close() error {
+	err := s.db.Close()
+	if s.retention {
+		familyHandles.Delete(s.familyHandle)
+	}
+	if s.unlockRetention != nil {
+		s.unlockRetention()
+	}
+	return err
+}
 
 // Save writes the FULL decomposed state of data in ONE transaction (crash-atomic
 // level boundary — the spike-proven COMMIT atomicity). It replaces any prior state for
@@ -709,6 +751,9 @@ func (s *SQLiteStore) saveOnce(data *WorkflowData, precondition func(context.Con
 	}
 	committed = true
 	noteQueueRev(f, preRev)
+	if f.family != nil {
+		f.family.revision = rev
+	}
 	s.noteOwnRevLocked(id, rev)
 	// A full Save is a clean overwrite → the shadow now equals the full written state,
 	// so a subsequent SaveCheckpoint diffs against it correctly. Advanced AFTER commit

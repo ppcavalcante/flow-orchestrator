@@ -833,6 +833,9 @@ func leaseOwnershipOf(ctx context.Context) *leaseOwnership {
 // The dispatcher owns the end of its offered grant.
 func finishDriveGrant(ctx context.Context, w *Workflow, release func(), result *error) {
 	release()
+	if p := activeFamily(ctx, w); p != nil && p.finishErr != nil {
+		*result = errors.Join(*result, p.finishErr)
+	}
 	offer, _ := ctx.Value(driveFenceOfferKey{}).(*driveFenceOffer) //nolint:errcheck // no offered claim
 	if offer != nil && offer.w == w && offer.f.guard != nil {
 		if st := offer.f.guard.st.Load(); st.phase == guardLost {

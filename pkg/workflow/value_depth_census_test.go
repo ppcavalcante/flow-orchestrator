@@ -140,6 +140,10 @@ var censusExemptionsArgued = map[string]string{
 		"is inherited from the caller that produced snapshotData by marshalling successfully. BREAKS IF: " +
 		"this function is ever fed bytes from a producer that marshals lazily, or the guard upstream moves. " +
 		"The exemption would go silently false and this table would still read green.",
+	"retention_terminal.go:recordMember": "ARGUED: the marshalled value is a []string of DAG node names " +
+		"built in this function (one level, no host values, utf8-checked), so json.Marshal cannot recurse " +
+		"past depth 1 and cannot see a cycle. BREAKS IF: the slice element type stops being a plain string " +
+		"(e.g. node metadata or any host-supplied value is marshalled here).",
 }
 
 func censusExemption(site string) (string, bool) {

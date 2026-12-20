@@ -313,6 +313,20 @@ func checkAnchorRevLocked(ctx context.Context, tx *sql.Tx, workflowID string, ar
 
 // checkFencing is checkFencingLocked; d is the snapshot of a journal write, nil otherwise (see checkQueueAuthorityLocked).
 func (s *SQLiteStore) checkFencing(ctx context.Context, tx *sql.Tx, workflowID string, f driveFence, d *WorkflowData) error {
+	if s.retention && f.family == nil && d != nil {
+		var active bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM family_members WHERE id=? AND active=1)", workflowID).Scan(&active); err != nil {
+			return err
+		}
+		if active {
+			return errFamilyPinned
+		}
+	}
+	if f.family != nil {
+		if err := f.family.check(ctx, tx, workflowID); err != nil {
+			return err
+		}
+	}
 	// M26 R5a-1: a claimed drive that lost assurance of its lease writes nothing (checked again before COMMIT).
 	if err := f.checkGuards(); err != nil {
 		return err
@@ -548,6 +562,11 @@ func (s *SQLiteStore) Claim(ctx context.Context, workflowID, ownerID string) (Fe
 		return 0, err
 	} else if bound {
 		return 0, attemptBoundError("claim", workflowID)
+	}
+	if s.retention {
+		if err := enrollRoot(ctx, tx, workflowID, "raw"); err != nil {
+			return 0, err
+		}
 	}
 	token, err := s.claimLocked(ctx, tx, workflowID, ownerID)
 	if err != nil {

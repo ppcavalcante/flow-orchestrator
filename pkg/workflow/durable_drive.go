@@ -191,6 +191,10 @@ func (l *durableLedger) write(fn func(*attemptWrite) error) error {
 	l.noteWritten(lw.ops, decided)
 	if lw.retire {
 		l.s.bounds.dropRun(l.auth.id)
+		if p := l.fence.family; p != nil {
+			p.revision = lw.committedRev
+			p.outcome = "retired"
+		}
 	}
 	if err != nil {
 		return err
@@ -254,6 +258,10 @@ func (w *Workflow) executeDurableLocked(ctx context.Context, resumable *resumabl
 		return err
 	}
 	defer o.data.endDeltaCapture()
+	o.l.fence.family = activeFamily(ctx, w)
+	if p := o.l.fence.family; p != nil {
+		p.dag = w.dag
+	}
 	return w.driveDurable(ctx, o, resumable)
 }
 
@@ -425,11 +433,14 @@ func (l *durableLedger) retire(d *WorkflowData) error {
 	err := l.write(func(lw *attemptWrite) error {
 		lw.retire = true
 		if d.IsRollingBack() {
-			return l.s.saveLedger(d, driveFence{}, lw)
+			return l.s.saveLedger(d, l.fence, lw)
 		}
-		return l.s.saveDeltaLedger(changed, d, driveFence{}, lw)
+		return l.s.saveDeltaLedger(changed, d, l.fence, lw)
 	})
 	if err == nil || errors.Is(err, errFullTxCleanup) {
+		if d.IsRollingBack() && l.fence.family != nil {
+			l.fence.family.outcome = "rollback"
+		}
 		return nil
 	}
 	return fmt.Errorf("retire the attempt ledger of %q: %w", l.auth.id, err)

@@ -182,7 +182,7 @@ func (w *Workflow) RepairDeferred(ctx context.Context) (repaired bool, err error
 	if err != nil {
 		return false, err
 	}
-	defer release()
+	defer finishDriveGrant(ctx, w, release, &err)
 	s, ok := w.Store.(*SQLiteStore)
 	if !ok || s == nil {
 		return false, fmt.Errorf("%w: durable node retries need a single-process *SQLiteStore", ErrValidation)
@@ -199,6 +199,7 @@ func (w *Workflow) RepairDeferred(ctx context.Context) (repaired bool, err error
 		return false, err
 	}
 	defer o.data.endDeltaCapture()
+	o.l.fence.family = activeFamily(ctx, w)
 	before := o.l.rev
 	err = w.reconcileDurable(o.data, o.l, o.rebase)
 	if err != nil && !errors.Is(err, errFullTxCleanup) {
