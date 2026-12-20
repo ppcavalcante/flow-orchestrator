@@ -241,6 +241,8 @@ const (
 	capJobs       = 10                    // several jobs per worker
 	transcodeWork = 80 * time.Millisecond // the work window the cap bounds; long enough that the K admitted claims reliably overlap
 	capIdleGrace  = 500 * time.Millisecond
+	// transcodeMaxHold bounds how long a window waits for the fleet to reach the cap.
+	transcodeMaxHold = 2 * time.Second
 )
 
 // concurrencyMeter tracks live + peak concurrent transcodes across the fleet, plus a
@@ -270,6 +272,22 @@ func (m *concurrencyMeter) exit() {
 	m.live--
 }
 
+// hold keeps a work window open for at least work, then until want transcodes have been
+// live at once (bounded by most). A slow runner, where one claim can finish before the next
+// lands, then still shows the contention the cap bounds, and the extra overlap only makes an
+// over-admission likelier to be observed.
+func (m *concurrencyMeter) hold(work, most time.Duration, want int) {
+	time.Sleep(work)
+	for deadline := time.Now().Add(most); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		m.mu.Lock()
+		reached := m.peak >= want
+		m.mu.Unlock()
+		if reached {
+			return
+		}
+	}
+}
+
 func (m *concurrencyMeter) peakConcurrency() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -295,7 +313,7 @@ func buildTranscode(meter *concurrencyMeter) workflow.DAGFactory {
 			jobID, _ := d.GetString(keyJobID)
 			meter.enter(jobID)
 			defer meter.exit()
-			time.Sleep(transcodeWork) // the window the cap bounds; long enough to overlap
+			meter.hold(transcodeWork, transcodeMaxHold, transcodeCap) // the window the cap bounds
 			d.Set(keyDone, true)
 			return nil
 		})
