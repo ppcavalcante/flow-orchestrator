@@ -267,15 +267,19 @@ func TestPool_EmptyQueue_NoHotSpin(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- pool.Run(ctx) }()
 
+	// Measure from the first scan, not from Run: each worker opens its own store first, and on a
+	// slow -race runner those opens alone can outlast the window (CI 2026-12: zero scans in 200ms).
+	require.Eventually(t, func() bool { return claimScans.Load() > 0 }, 30*time.Second, time.Millisecond,
+		"the idle pool polled at least once")
+	start := claimScans.Load()
 	time.Sleep(window)
+	scans := claimScans.Load() - start
 	cancel()
 	require.NoError(t, <-done)
 
-	scans := claimScans.Load()
 	// Correct backoff: ~workers*(window/poll+1) ≈ 2*6 = 12 scans. Bound = that × 4 (jitter margin);
 	// a hot-spin makes THOUSANDS in the same 200ms window, so the bound bites hard.
 	upper := int64(workers) * (int64(window/poll) + 2) * 4
-	require.Positive(t, scans, "the idle pool polled at least once")
 	require.Less(t, scans, upper, "empty-queue backoff is bounded — no hot-spin (got %d scans, bound %d)", scans, upper)
 }
 
