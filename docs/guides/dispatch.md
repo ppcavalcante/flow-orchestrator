@@ -349,6 +349,82 @@ token-holder terminalizes). It is idempotent: a double-cancel or a cancel-of-ter
 invariant — a `cancel_requested` workflow is never resumed-from-frontier. See
 [ADR-0017](../architecture/adr/0017-cancel-of-running-workflow.md).
 
+## Long actions and lease renewal
+
+Use `WithLeaseHeartbeat` when an action, factory or compensation can run for a long time
+between checkpoints. It renews the claim on the worker's own store and sets a local deadline
+for giving up if the worker can no longer confirm ownership.
+
+```go
+// Pass this factory to NewPool, or call it once per standalone dispatcher.
+factory := func() (*workflow.SQLiteStore, error) {
+    return workflow.NewSQLiteStore("./shared.db",
+        workflow.WithMultiProcess(),
+        workflow.WithLeaseTTL(30*time.Second),
+        workflow.WithLeaseHeartbeat(0), // renew every 10 seconds
+    )
+}
+```
+
+**Omitting the option preserves existing behavior**, including the dispatcher's existing
+heartbeats. Passing zero explicitly enables the cutoff and selects one third of the lease
+duration (TTL). A single-process store refuses the option, even with zero. The resolved
+interval must be at least 10 ms and strictly below half the TTL. With the option enabled,
+the TTL cannot exceed 2⁶² nanoseconds. Invalid settings return `ErrValidation` before the
+store creates directories or files.
+
+### Which calls are covered?
+
+- **Dispatch** covers `RunNext`, `RunNextResult`, targeted and host-local dispatch, and
+  `Pool` workers. Renewal starts after the claim, before factory lookup and input seeding.
+  It continues through execution and drain, including compensation. The worker stops and
+  joins the renewer before settlement. It checks the exact claim inside the settlement
+  transaction and the local cutoff immediately before commit.
+  If settlement redirects to cancellation, renewal resumes under the existing deadline.
+  Parked work gets no further heartbeat.
+- **Direct drives** use `w.WithMultiProcessLocker(ownerID)` with the same concrete
+  `*SQLiteStore` that the workflow writes to. Give each competing owner a distinct ID.
+  A direct drive without a claim gets no heartbeat. A manual `store.Claim` followed by
+  `Execute` using the cached token returns `ErrValidation` on a heartbeat-enabled store.
+  Use the locker to acquire the claim as part of the drive. Store wrappers are unsupported.
+  Manual claim APIs alone do not start a renewer.
+
+### How the cutoff works
+
+With the settings above, the first heartbeat is due 10 seconds after the claim starts.
+The worker must confirm renewal before 20 seconds have elapsed. If it starts a renewal
+at second 10 and confirms it at second 12, the new cutoff is second 30. Each window
+starts **before** the claim or confirmed renewal transaction. Checkpoint writes can
+refresh the database lease without moving this local deadline.
+
+The cutoff uses monotonic elapsed time. Leave enough room for contention and commit
+latency in the interval between a scheduled heartbeat and the cutoff
+(`TTL - 2 × interval`). The worker retries transient contention within that window.
+An uncertain commit can end the drive earlier. The database lease's wall-clock expiry
+determines when a competitor can reclaim. The worker still checks the exact owner and
+token because a clock jump can let another worker claim before the local cutoff.
+
+### What to do after a loss
+
+Once the worker loses assurance, it cancels the drive context and refuses further
+admissions, owner writes and release under that claim. Any remaining lease is left to
+expire. A late renewal cannot restart the drive. A direct drive reports an error matching
+`ErrFencedOut`, which can mean local uncertainty even if no successor has claimed the run.
+
+For dispatch, inspect `RunNextResult` or the pool's `WithResultObserver`. A worker that
+loses its claim checks its own receipt read-only. It reports `DispositionSuperseded` when
+the receipt confirms supersession. If settlement cannot be confirmed, expect
+`DispositionUnknown` and an error matching `ErrDispositionUnknown`. Reconcile with
+`store.DispatchOutcome(ctx, res.WorkflowID, res.ClaimSequence)` before retrying.
+The local result can have `Executed=true` while the receipt still has `Executed=false`
+because the worker could no longer write that fact.
+
+A call admitted before takeover can still run. An owner commit authorized immediately
+before the cutoff can still complete under SQLite's writer lock. Honor context cancellation
+and use stable idempotency keys for external effects, including work inside your own wrappers.
+The cutoff limits how long the worker can authorize new work. Waiting for application code, locks or database I/O
+can delay its return.
+
 ## Dispatch metrics (added M18)
 
 Optional in-process **`DispatchMetrics`** — event counters over the dispatch layer, distinct from the

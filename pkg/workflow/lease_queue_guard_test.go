@@ -1,7 +1,7 @@
 package workflow
 
 // M26 R5a-2: the lease guard of a queue drive (a queued ready run, or a queued durable run, dispatched on a store with
-// withLeaseGuard). The dispatch's grant covers lookup, factory and the first bind (handed over to a managed renewal),
+// WithLeaseHeartbeat). The dispatch's grant covers lookup, factory and the first bind (handed over to a managed renewal),
 // then the queue drive's authority renews it; a loss settles nothing and writes nothing, not even the executed mark.
 
 import (

@@ -267,7 +267,7 @@ func TestReviewR5a2_GrantStartsAfterMaintenance(t *testing.T) {
 
 func TestReviewR5a2_GuardedParkAndReclaim(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
-	h := openSharedLeaseStores(t, 2, clk, withLeaseGuard(0))
+	h := openSharedLeaseStores(t, 2, clk, WithLeaseHeartbeat(0))
 	var calls atomic.Int32
 	reg := lqgRegistry(t, true, flaky(&calls, 1))
 	_, err := h[0].Enqueue("wf", "job", nil)

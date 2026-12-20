@@ -59,9 +59,29 @@ var leaseGuardBusyHookForTest func()
 // minLeaseGuardEvery is the smallest renewal interval a store accepts.
 const minLeaseGuardEvery = 10 * time.Millisecond
 
-// withLeaseGuard runs every claimed drive of a multi-process store under a lease guard renewing every `every`
-// (0 = TTL/3). PRIVATE in R5a-1: it becomes the public WithLeaseHeartbeat once queue drives use it too (R5a-2).
-func withLeaseGuard(every time.Duration) SQLiteOption {
+// WithLeaseHeartbeat enables periodic lease renewal and a local cutoff for
+// dispatchers and for direct drives using [Workflow.WithMultiProcessLocker].
+// Use the same concrete *SQLiteStore to claim and drive. An unclaimed drive
+// gets no heartbeat. Calling Claim manually and then relying on the cached
+// token in Execute returns [ErrValidation]. Omit this option to preserve
+// existing dispatch heartbeats and direct drive behavior.
+//
+// Use [WithMultiProcess]. A zero interval selects one third of the [WithLeaseTTL]
+// duration (10s with the default 30s lease). The resolved interval must be at
+// least 10ms and strictly less than half the lease duration. The lease duration
+// may be at most 1<<62 nanoseconds. [NewSQLiteStore] returns [ErrValidation]
+// for an invalid configuration before creating files or directories.
+//
+// The cutoff is one lease duration minus one interval from the monotonic
+// start of the claim or last confirmed heartbeat. Missing that cutoff or
+// losing the claim cancels the drive context and stops new admissions and
+// owner writes. An already admitted call or authorized commit can finish.
+// Actions should honor cancellation and make external effects idempotent.
+//
+// A direct drive reports loss through [ErrFencedOut]. For dispatch, inspect
+// [RunNextResult] and the claim's receipt. A local timeout alone cannot
+// establish that another worker took over.
+func WithLeaseHeartbeat(every time.Duration) SQLiteOption {
 	return func(d *sqliteDurability) {
 		d.guardSet = true
 		d.guardEvery = every

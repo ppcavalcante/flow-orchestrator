@@ -1,6 +1,6 @@
 package workflow
 
-// M26 R5a-2: the lease guard of a level dispatch (RunNext on a store with withLeaseGuard). The grant is anchored before
+// M26 R5a-2: the lease guard of a level dispatch (RunNext on a store with WithLeaseHeartbeat). The grant is anchored before
 // the claim's transaction and covers lookup, factory, seed, Execute and every settlement; a loss cancels the drive,
 // settles nothing and is reported.
 

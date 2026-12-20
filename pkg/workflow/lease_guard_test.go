@@ -22,7 +22,7 @@ import (
 func lgStores(t *testing.T, ttl, every time.Duration) (a, b *SQLiteStore) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "lg.db")
-	a, err := NewSQLiteStore(path, WithMultiProcess(), withSQLiteLeaseTTL(ttl), withLeaseGuard(every))
+	a, err := NewSQLiteStore(path, WithMultiProcess(), withSQLiteLeaseTTL(ttl), WithLeaseHeartbeat(every))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = a.Close() }) //nolint:errcheck // cleanup
 	b, err = NewSQLiteStore(path, WithMultiProcess(), withSQLiteLeaseTTL(ttl))
@@ -78,13 +78,13 @@ func TestLeaseGuard_OptionIsValidatedBeforeTheStoreIsCreated(t *testing.T) {
 		opts []SQLiteOption
 		ok   bool
 	}{
-		"single-process":     {[]SQLiteOption{withLeaseGuard(0)}, false},
-		"single-process 1s":  {[]SQLiteOption{withLeaseGuard(time.Second)}, false},
-		"negative":           {[]SQLiteOption{WithMultiProcess(), withLeaseGuard(-time.Second)}, false},
-		"below the floor":    {[]SQLiteOption{WithMultiProcess(), withLeaseGuard(time.Millisecond)}, false},
-		"half the TTL":       {[]SQLiteOption{WithMultiProcess(), withSQLiteLeaseTTL(time.Second), withLeaseGuard(500 * time.Millisecond)}, false},
-		"default TTL/3":      {[]SQLiteOption{WithMultiProcess(), withLeaseGuard(0)}, true},
-		"below half the TTL": {[]SQLiteOption{WithMultiProcess(), withSQLiteLeaseTTL(time.Second), withLeaseGuard(400 * time.Millisecond)}, true},
+		"single-process":     {[]SQLiteOption{WithLeaseHeartbeat(0)}, false},
+		"single-process 1s":  {[]SQLiteOption{WithLeaseHeartbeat(time.Second)}, false},
+		"negative":           {[]SQLiteOption{WithMultiProcess(), WithLeaseHeartbeat(-time.Second)}, false},
+		"below the floor":    {[]SQLiteOption{WithMultiProcess(), WithLeaseHeartbeat(time.Millisecond)}, false},
+		"half the TTL":       {[]SQLiteOption{WithMultiProcess(), withSQLiteLeaseTTL(time.Second), WithLeaseHeartbeat(500 * time.Millisecond)}, false},
+		"default TTL/3":      {[]SQLiteOption{WithMultiProcess(), WithLeaseHeartbeat(0)}, true},
+		"below half the TTL": {[]SQLiteOption{WithMultiProcess(), withSQLiteLeaseTTL(time.Second), WithLeaseHeartbeat(400 * time.Millisecond)}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sub := filepath.Join(dir, name)
@@ -104,7 +104,7 @@ func TestLeaseGuard_OptionIsValidatedBeforeTheStoreIsCreated(t *testing.T) {
 	require.NoError(t, err)
 	defer s.Close() //nolint:errcheck // cleanup
 	assert.Zero(t, s.guardEvery, "no option: no guard")
-	s2, err := NewSQLiteStore(filepath.Join(dir, "ttl3", "x.db"), WithMultiProcess(), withLeaseGuard(0))
+	s2, err := NewSQLiteStore(filepath.Join(dir, "ttl3", "x.db"), WithMultiProcess(), WithLeaseHeartbeat(0))
 	require.NoError(t, err)
 	defer s2.Close() //nolint:errcheck // cleanup
 	assert.Equal(t, defaultLeaseTTL/3, s2.guardEvery)
@@ -269,7 +269,7 @@ func TestLeaseGuard_AStaleRenewalAfterAReclaimIsRefused(t *testing.T) {
 	clk := NewFakeClock(time.Unix(1000, 0))
 	path := filepath.Join(t.TempDir(), "lg.db")
 	a, err := NewSQLiteStore(path, WithMultiProcess(), withSQLiteClock(clk), withSQLiteLeaseTTL(5*time.Second),
-		withLeaseGuard(time.Second))
+		WithLeaseHeartbeat(time.Second))
 	require.NoError(t, err)
 	defer a.Close() //nolint:errcheck // cleanup
 	b, err := NewSQLiteStore(path, WithMultiProcess(), withSQLiteClock(clk), withSQLiteLeaseTTL(5*time.Second))

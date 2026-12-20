@@ -34,6 +34,12 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Opt-in lease heartbeat for long actions** (M26 R5a). On a `WithMultiProcess()` SQLite store,
+  `WithLeaseHeartbeat(0)` renews every third of the lease duration and adds a monotonic cutoff to
+  dispatch and direct drives using `WithMultiProcessLocker`. Loss of ownership or an unconfirmed
+  renewal at the cutoff cancels the drive and stops new admissions and owner writes. An admitted
+  action or authorized commit can still finish. Omit the option to keep existing behavior.
+  See [Long actions and lease renewal](docs/guides/dispatch.md#long-actions-and-lease-renewal).
 - **Durable node retries run from the queue** (M26 R4d). Top-level `DurableReadyNodes` runs with
   `WithDurableRetry` require a `*SQLiteStore` opened with `WithMultiProcess()`. A parked run releases its
   slot and lease until a retry, timer or external poll is due, a cancellation is recorded or a resolution
