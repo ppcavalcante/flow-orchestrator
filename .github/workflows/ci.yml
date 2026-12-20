@@ -23,7 +23,7 @@ env:
 
 jobs:
   test:
-    name: Test (Go ${{ matrix.go }})
+    name: Test (Go ${{ matrix.go }}, race shard ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -37,6 +37,11 @@ jobs:
         # arms preserves cross-toolchain coverage (det-tax alloc counts can drift across
         # Go minor versions; the det-tax gate enforces on go1.25+, so both arms enforce).
         go: [ '1.26.0', '1.26.12' ]
+        # -race on pkg/workflow outgrew the 30m ceiling (2026-12: 1800s timeouts on both
+        # arms). scripts/testing/race_shard.sh splits its tests round-robin from
+        # `go test -list` on every run, so a new test needs no edit; shard 0 also runs every
+        # other package and the once-per-arm steps below.
+        shard: [ 0, 1, 2 ]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -52,6 +57,7 @@ jobs:
       - name: Build
         run: go build -v ./...
       - name: Pure-Go build (CGO_ENABLED=0, BLOCKING)
+        if: matrix.shard == 0
         # The pure-Go / zero-CGo embeddable moat is now load-bearing on the M15
         # SQLite dep (modernc.org/sqlite is pure-Go). A CGo regression — a new dep or
         # import that needs a C toolchain — must redden a merge, or the "builds
@@ -61,8 +67,10 @@ jobs:
           CGO_ENABLED=0 go build ./...
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build ./...
       - name: Vet
+        if: matrix.shard == 0
         run: go vet ./...
       - name: Gofmt (fail if any file is unformatted)
+        if: matrix.shard == 0
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -70,13 +78,17 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - name: Test (race)
+      - name: Race shard partition is complete
+        if: matrix.shard == 0
+        run: RACE_SHARD_CHECK=1 scripts/testing/race_shard.sh 0 3
+      - name: Test (race, shard ${{ matrix.shard }}/3)
         # -timeout 30m: the full -race suite is heavy; a rare intermittent full-run has
         # approached go's default 600s -timeout (F-VERIFY-P112-FLAKE — zero data race,
         # suite weight). Explicit headroom keeps CI from stranding on the aggregate
         # timeout while staying a hard ceiling on a genuine hang.
-        run: go test ./... -race -timeout 30m
+        run: scripts/testing/race_shard.sh ${{ matrix.shard }} 3
       - name: det-tax ceiling (non-race, BLOCKING)
+        if: matrix.shard == 0
         # The zero-determinism-tax alloc ceiling (TestPerfCeiling_DetTax) measures
         # allocs via testing.Benchmark().AllocsPerOp(), which the race detector inflates
         # — so it SKIPS under the -race step above. This dedicated non-race step keeps the
@@ -102,7 +114,7 @@ jobs:
         # patch releases — running the gate there is a PERMANENT false red.
         # The floor arm still gets full build/vet/gofmt/test-race coverage;
         # only the stdlib-vuln gate is 1.26.12-only.
-        if: matrix.go == '1.26.12'
+        if: matrix.go == '1.26.12' && matrix.shard == 0
         run: |
           # Pin the gate tool itself (A2) — @latest would let the scanner drift,
           # making a green/red result non-reproducible across runs.
