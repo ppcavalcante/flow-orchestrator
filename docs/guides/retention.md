@@ -181,7 +181,11 @@ leases and detailed attempt events. It retains permanent ID markers and journal
 revisions, retry summaries and truncation cursors, resolution history, prepared
 drive status and pin receipts. Schedule definitions, current schedule leases,
 slot history and active business keys survive. Plan for continued growth of
-this retained metadata.
+this retained metadata. A prepared retry drive retires its attempt ledger
+with terminal settlement. After pruning, use `PrepareDrive` to recover the
+original reference, `DriveStatus` and `AttemptSummary` for outcomes, and
+`RequestDriveAttemptResolution` with the original decision and key to replay
+a recorded resolution. `AttemptEvents` reports truncation for removed history.
 
 ## Cost
 

@@ -60,6 +60,9 @@ func (w *Workflow) newDirectRun(ctx context.Context, o *directOpening) *directRu
 	loss, lose := context.WithCancelCause(context.Background())
 	r := &directRun{directOpening: o, w: w, loss: loss, lose: lose}
 	ctx = clearPreparedGate(ctx)
+	if o.ledger != nil {
+		o.ledger.direct = r
+	}
 	r.ctx, r.interrupt = context.WithCancelCause(ctx)
 	return r
 }
@@ -103,7 +106,7 @@ func (r *directRun) observe() (int64, error) {
 	// SP holds the process-wide pin across a transient read failure.
 	// Retry the entire observation once. Never retry a missing grant, or
 	// admit from a cached result if the fresh snapshot is still unavailable.
-	if !s.dur.mp && !errors.Is(err, ErrFencedOut) && (errors.Is(err, ErrBusy) || errors.Is(err, ErrIO)) {
+	if s.retryDirectRead(err) {
 		stop, err = r.observeGrant(context.Background(), s.db, nil)
 	}
 	if err != nil {
@@ -116,6 +119,10 @@ func (r *directRun) observe() (int64, error) {
 		r.interrupt(errAdmissionCancelled)
 	}
 	return stop, nil
+}
+
+func (s *SQLiteStore) retryDirectRead(err error) bool {
+	return err != nil && !s.dur.mp && !errors.Is(err, ErrFencedOut) && (errors.Is(err, ErrBusy) || errors.Is(err, ErrIO))
 }
 
 func (r *directRun) forward(ctx context.Context) error {
@@ -217,7 +224,25 @@ func (r *directRun) checkpoint(w directWrite, stopping bool) error {
 			return err
 		}
 		if err := r.verifyGrant(ctx, q); err != nil {
+			if r.ledger != nil && errors.Is(err, ErrFencedOut) {
+				return r.lost(err)
+			}
 			return err
+		}
+		if lw := w.ledger; lw != nil {
+			st, e := readDirectStatus(ctx, q, q.id)
+			if e != nil {
+				return e
+			}
+			if lw.requests != nil && st.StopTrigger != r.status.StopTrigger {
+				return errResolutionsChanged
+			}
+			if st.StopTrigger != 0 && lw.reserves() {
+				return errAdmissionCancelled
+			}
+			if st.StopTrigger != 0 && lw.resolves() {
+				return errResolutionsChanged
+			}
 		}
 		if stopping {
 			if err := r.recordStop(ctx, q); err != nil {
@@ -248,6 +273,9 @@ func (r *directRun) checkpoint(w directWrite, stopping bool) error {
 }
 
 func (r *directRun) save(d *WorkflowData) error {
+	if r.ledger != nil {
+		return r.ledger.save(d)
+	}
 	return r.checkpoint(directWrite{op: directFull, data: d}, false)
 }
 
@@ -262,6 +290,9 @@ func (r *directRun) runForward() error {
 	d.beginDeltaCapture()
 	defer d.endDeltaCapture()
 	commit := func() error {
+		if r.ledger != nil {
+			return r.ledger.commit(d)
+		}
 		delta, _ := d.drainDeltaCapture()
 		if len(readyHardFailures(r.w.dag, d)) != 0 {
 			return r.checkpoint(directWrite{op: directFull, data: d}, true)
@@ -270,7 +301,7 @@ func (r *directRun) runForward() error {
 	}
 	ack := func(ids []string) error { return r.checkpoint(directWrite{op: directAck, ack: ids}, false) }
 	inv := &resumableInvocation{w: r.w}
-	err := r.w.executeReady(r.ctx, d, commit, ack, r.save, r.store, inv, nil, nil, r)
+	err := r.w.executeReady(r.ctx, d, commit, ack, r.save, r.store, inv, nil, r.ledger, r)
 	return shieldNestedInterruption(inv, err)
 }
 
@@ -281,6 +312,11 @@ func (r *directRun) runPass() error {
 	defer join()
 	r.result = 0
 	var cause error
+	if r.ledger != nil {
+		if err := r.reconcile(); err != nil {
+			return err
+		}
+	}
 	if r.status.StopTrigger == 0 {
 		cause = r.runForward()
 		if r.result == 0 {
@@ -291,9 +327,21 @@ func (r *directRun) runPass() error {
 		}
 	}
 	r.result = 0
+	if r.ledger != nil {
+		if err := r.reconcile(); err != nil {
+			return err
+		}
+	}
 	if r.status.State != directStopping {
 		r.data.setReserved(defDigestKey, r.auth.digest)
-		if err := r.checkpoint(directWrite{op: directFull, data: r.data}, true); err != nil {
+		var err error
+		if r.ledger != nil {
+			r.ledger.checkRequests = true
+			err = r.ledger.save(r.data)
+		} else {
+			err = r.checkpoint(directWrite{op: directFull, data: r.data}, true)
+		}
+		if err != nil {
 			return err
 		}
 	}

@@ -249,6 +249,7 @@ func withoutCurrentAttempt(ctx context.Context) context.Context {
 
 // WithDurableRetry gives a DurableReadyNodes node a durable retry policy. Drive the workflow directly on a
 // single-process *SQLiteStore or enqueue a top-level run on a *SQLiteStore opened with WithMultiProcess.
+// Prepared retries require single-process SQLite. Use ExecuteDrive for execution and recovery.
 // Keep IdempotencyKey(data, nodeName) stable across retries because a prior attempt may already have produced
 // its external effect. CurrentAttempt is diagnostic.
 // Build rejects a positive WithRetries count, a RetryableAction, or a suspendable, routing, merge, fan-out or

@@ -51,6 +51,8 @@ type directStatus struct {
 	CancelRequested, Drained, Terminal, PredecessorUnknown bool
 	Reason                                                 uint16
 	StopTrigger, Outcome                                   int64
+	NextWake                                               time.Time
+	Indeterminate                                          bool
 	LastRenewal                                            time.Time
 }
 
@@ -147,8 +149,13 @@ func (s *SQLiteStore) directImmediateLocked(ctx context.Context, id string, auth
 	// Even a callback that ignored a failed write cannot publish its gap.
 	// Both operations must have consumed their authorization before commit.
 	var open bool
-	if err = c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM direct_drives WHERE workflow_id=?1 AND w_open=1)
- OR EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=?1)`, id).Scan(&open); err != nil {
+	query := `SELECT EXISTS(SELECT 1 FROM direct_drives WHERE workflow_id=?1 AND w_open=1)
+ OR EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=?1)`
+	if strings.HasPrefix(id, directPrefix) {
+		query += ` OR EXISTS(SELECT 1 FROM attempt_runs ar LEFT JOIN workflows j ON j.id=ar.workflow_id
+ WHERE ar.workflow_id=?1 AND ar.active=1 AND ar.committed_rev IS NOT j.attempt_rev)`
+	}
+	if err = c.QueryRowContext(ctx, query, id).Scan(&open); err != nil {
 		return classifyTxErr("verify closed direct writers", err)
 	}
 	if open {
@@ -422,6 +429,8 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 const directStatusQuery = `SELECT d.workflow_id,d.store_id,d.generation,d.state,d.epoch,d.active_epoch IS NOT NULL,d.drained_epoch,
  d.cancel_at,d.cancel_reason,d.stop_trigger,d.outcome,d.predecessor_unknown,
  CASE WHEN renewal_epoch=active_epoch AND renewal_token=active_token THEN last_renewal END,
+ (SELECT min(fire_at) FROM waits WHERE workflow_id=d.workflow_id),
+ EXISTS(SELECT 1 FROM node_attempts WHERE workflow_id=d.workflow_id AND state IN (7,8)),
  (d.w_open=0 AND i.store_id IS d.store_id AND n.kind IS 2 AND
  NOT EXISTS(SELECT 1 FROM direct_lease_steps WHERE workflow_id=d.workflow_id) AND
  EXISTS(SELECT 1 FROM engine_features WHERE name='direct_drive.v1'))
@@ -433,9 +442,12 @@ type directScanner interface{ Scan(...any) error }
 func scanDirectStatus(row directScanner, discovery bool) (directStatus, error) {
 	var st directStatus
 	var sid []byte
-	var drained, at, reason, stop, outcome, last sql.NullInt64
+	var drained, at, reason, stop, outcome, last, wake sql.NullInt64
 	var valid bool
-	err := row.Scan(&st.Ref.WorkflowID, &sid, &st.Ref.Generation, &st.State, &st.Epoch, &st.Active, &drained, &at, &reason, &stop, &outcome, &st.PredecessorUnknown, &last, &valid)
+	err := row.Scan(&st.Ref.WorkflowID, &sid, &st.Ref.Generation, &st.State, &st.Epoch, &st.Active, &drained, &at, &reason, &stop, &outcome, &st.PredecessorUnknown, &last, &wake, &st.Indeterminate, &valid)
+	if wake.Valid {
+		st.NextWake = time.Unix(0, wake.Int64).UTC()
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return directStatus{}, errDriveRefStale
 	}

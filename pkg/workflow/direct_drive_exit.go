@@ -20,6 +20,9 @@ var errDirectRedirect = errors.New("prepared settlement observed a pending cance
 func (w *Workflow) executeDrive(ctx context.Context, ref driveRef) (directStatus, error) {
 	o, err := w.openDirectDrive(ctx, ref)
 	if err != nil {
+		if o != nil && errors.Is(err, ErrRunNotDue) {
+			return o.status, err
+		}
 		return directStatus{}, err
 	}
 	if o.status.Terminal {
@@ -122,7 +125,7 @@ func (r *directRun) exitDecision(st directStatus, d *WorkflowData) (directState,
 				return directSettled, directSuccess, nil
 			}
 		case readyParked:
-			if waiting {
+			if waiting || (r.ledger != nil && st.Indeterminate) {
 				return directParked, 0, nil
 			}
 		case readyShutdown:
@@ -187,7 +190,7 @@ func (r *directRun) finalize() (directStatus, error) {
 		var foreign bool
 		if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_queue WHERE workflow_id=?1)
  OR EXISTS(SELECT 1 FROM ready_runs WHERE workflow_id=?1)
- OR EXISTS(SELECT 1 FROM attempt_runs WHERE workflow_id=?1)`, q.id).Scan(&foreign); err != nil {
+ OR (?2 AND EXISTS(SELECT 1 FROM attempt_runs WHERE workflow_id=?1))`, q.id, r.ledger == nil).Scan(&foreign); err != nil {
 			return classifyTxErr("prepared obligations", err)
 		}
 		if foreign {
@@ -197,9 +200,40 @@ func (r *directRun) finalize() (directStatus, error) {
 		if err != nil {
 			return err
 		}
+		if r.ledger != nil {
+			policies, _ := durablePolicies(r.w.dag)
+			if _, err = validateLedgerBindingTx(ctx, q, q.id, a.digest, policies, false); err != nil {
+				return err
+			}
+			ob, e := boundObligations(ctx, q, q.id, 0, nil)
+			if e != nil {
+				return e
+			}
+			if ob.open > 0 || (state == directSettled && ob.any()) {
+				return errDirectCorrupt
+			}
+			if state == directSettled {
+				lw := &attemptWrite{auth: r.ledger.auth, expectRev: r.rev.journal, retire: true}
+				if e = r.store.writeDirectTx(ctx, q, a, directWrite{op: directFull, before: r.rev, data: snapshot.data, drain: true, ledger: lw}); e != nil {
+					return e
+				}
+			}
+		}
 		if r.store.dur.mp {
 			if err = r.store.directLeaseTx(ctx, q, a, directRelease); err != nil {
 				return err
+			}
+		}
+		if state == directSettled && r.ledger != nil {
+			if err = checkRetryLink(ctx, q, q.id, true); err != nil {
+				return err
+			}
+			ob, e := boundObligations(ctx, q, q.id, 0, nil)
+			if e != nil {
+				return e
+			}
+			if !ob.retired || ob.any() {
+				return errDirectCorrupt
 			}
 		}
 		if err = r.publishExitTx(ctx, q, st, state, outcome); err != nil {
@@ -225,13 +259,22 @@ func (r *directRun) finalize() (directStatus, error) {
 		}
 		return nil
 	})
-	return r.confirmExit(after, err)
+	st, err := r.confirmExit(after, err)
+	if st.Terminal && r.ledger != nil {
+		r.store.bounds.dropRun(a.ref.WorkflowID)
+	}
+	return st, err
 }
 
 // publishExitTx is the final compare-and-swap inside finalize's writer.
 // It independently rejects an obsolete epoch or success after intent.
 func (r *directRun) publishExitTx(ctx context.Context, q directDB, st directStatus, state directState, outcome int64) error {
 	a := r.auth
+	rev := r.rev
+	if state == directSettled && r.ledger != nil {
+		rev.writer++
+		rev.journal++
+	}
 	return execOneRow(ctx, q, "settle prepared drive", `UPDATE direct_drives SET
  active_epoch=NULL,active_owner=NULL,active_token=NULL,last_renewal=NULL,renewal_epoch=NULL,renewal_token=NULL,
  state=?1,outcome=NULLIF(?2,0),terminal_at=CASE WHEN ?1=7 THEN ?3 END,
@@ -240,8 +283,8 @@ func (r *directRun) publishExitTx(ctx context.Context, q directDB, st directStat
  AND active_owner IS NULLIF(?9,'') AND active_token IS NULLIF(?10,0)
  AND (SELECT rev FROM journal_revs WHERE workflow_id=?4)=?11
  AND (cancel_at IS NOT NULL)=?12 AND (cancel_at IS NULL OR (?1=7 AND ?2<>1))
- AND stop_trigger IS NULLIF(?13,0)`, state, outcome, unixNanoNow(), q.id, a.ref.Generation, a.ref.StoreID[:], a.epoch,
-		r.rev.writer, a.owner, a.token, r.rev.journal, st.CancelRequested, st.StopTrigger)
+ AND stop_trigger IS NULLIF(?13,0)`, state, outcome, r.store.clock.Now().UnixNano(), q.id, a.ref.Generation, a.ref.StoreID[:], a.epoch,
+		rev.writer, a.owner, a.token, rev.journal, st.CancelRequested, st.StopTrigger)
 }
 
 func (r *directRun) confirmExit(after directStatus, err error) (directStatus, error) {
@@ -250,6 +293,11 @@ func (r *directRun) confirmExit(after directStatus, err error) (directStatus, er
 		// Never claim its outcome or automatically repeat the previous call.
 		current, e := r.store.driveStatus(context.Background(), r.auth.ref)
 		if e == nil && current == after && after.Ref == r.auth.ref && after.Epoch == r.auth.epoch && !after.Active {
+			if current.Terminal && r.ledger != nil {
+				if e = checkRetryLink(context.Background(), r.store.db, current.Ref.WorkflowID, true); e != nil {
+					return directStatus{}, e
+				}
+			}
 			return current, nil
 		}
 	}

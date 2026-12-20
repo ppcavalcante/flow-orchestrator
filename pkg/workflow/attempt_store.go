@@ -310,7 +310,7 @@ func pinFullSync(ctx context.Context, conn *sql.Conn) error {
 
 // openAttemptGap advances id's anchor by one for a ledger write in tx: the binding must be active and at rest, and the
 // anchor write must advance the ordinary journal revision by exactly one (a skipped write is refused).
-func openAttemptGap(ctx context.Context, tx *sql.Tx, id string) error {
+func openAttemptGap(ctx context.Context, tx directSQL, id string) error {
 	var committed int64
 	err := tx.QueryRowContext(ctx, `SELECT committed_rev FROM attempt_runs WHERE workflow_id = ? AND active = 1`, id).
 		Scan(&committed)
@@ -335,7 +335,7 @@ func openAttemptGap(ctx context.Context, tx *sql.Tx, id string) error {
 }
 
 // closeAttemptGap ends a ledger write of id in tx: the binding catches up with the anchor (exactly one row).
-func closeAttemptGap(ctx context.Context, tx *sql.Tx, id string) error {
+func closeAttemptGap(ctx context.Context, tx directSQL, id string) error {
 	return execOneRow(ctx, tx, "close the attempt anchor gap", `UPDATE attempt_runs SET committed_rev = committed_rev + 1
 		WHERE workflow_id = ? AND active = 1
 		  AND committed_rev + 1 = (SELECT attempt_rev FROM workflows WHERE id = ?)`, id, id)
@@ -435,7 +435,7 @@ type attemptNodePolicy struct {
 // Mixed versions: a handle of a binary from before R4a does not check attempt membership before it runs actions; the
 // anchor triggers refuse its journal writes, but not the action it already ran. Quiesce such drivers of an id before
 // binding it.
-func bindAttemptRunTx(ctx context.Context, tx *sql.Tx, id string, queued bool, digest string, nodes []attemptNodePolicy,
+func bindAttemptRunTx(ctx context.Context, tx directSQL, id string, queued bool, digest string, nodes []attemptNodePolicy,
 	seed *WorkflowData, now int64) error {
 	if seed != nil && !queued {
 		return fmt.Errorf("%w: only a queued binding writes its seed", ErrValidation)
@@ -675,13 +675,17 @@ func (s *SQLiteStore) AttemptEvents(ctx context.Context, id, node string, after 
 
 // AttemptRuns returns up to limit (1..1000) active direct bindings of the attempt ledger, in id order after the id
 // after ("" = from the start): the runs a host drives after a process restart to recover their attempts. Retired runs
-// and queued runs (recovered by their queue) are not listed.
+// and queued runs (recovered by their queue) are not listed. Prepared IDs belong to the host work
+// list. Restore those with PrepareDrive and call ExecuteDrive.
 func (s *SQLiteStore) AttemptRuns(ctx context.Context, after string, limit int) ([]AttemptRun, error) {
 	if limit < 1 || limit > maxAttemptEventsPerPage {
 		return nil, fmt.Errorf("%w: AttemptRuns limit %d is outside 1..%d", ErrValidation, limit, maxAttemptEventsPerPage)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT workflow_id, generation FROM attempt_runs
-		WHERE workflow_id > ? AND active = 1 AND queued = 0 ORDER BY workflow_id LIMIT ?`, after, limit)
+		WHERE workflow_id > ? AND active = 1 AND queued = 0
+ AND CASE WHEN workflow_id GLOB 'wf-drive-*' THEN NOT EXISTS(
+ SELECT 1 FROM drive_namespace n WHERE n.workflow_id=attempt_runs.workflow_id AND n.kind=2) ELSE 1 END
+ ORDER BY workflow_id LIMIT ?`, after, limit)
 	if err != nil {
 		return nil, classifyTxErr("attempt runs", err)
 	}

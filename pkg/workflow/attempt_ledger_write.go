@@ -259,7 +259,7 @@ func (op ledgerOp) result() attemptRow {
 
 // applyLedgerOpTx applies op in tx: one exact compare-and-swap of the node's summary (state, used, reserved and gen,
 // plus the run's binding), its event when it has one, and the summary's last sequence. Caller has opened the gap.
-func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) error {
+func applyLedgerOpTx(ctx context.Context, tx directSQL, id string, op ledgerOp) error {
 	if err := op.validate(); err != nil {
 		return err
 	}
@@ -336,7 +336,7 @@ func applyLedgerOpTx(ctx context.Context, tx *sql.Tx, id string, op ledgerOp) er
 // supersedeResolutionTx records any pending request of a node that a stop retains as superseded, including one that
 // arrived after the drive read its snapshot. Zero rows is legal only when none is pending afterwards: a request left
 // pending on a retained node (a skipped update) aborts the transaction.
-func supersedeResolutionTx(ctx context.Context, tx *sql.Tx, id, node string, attempt uint32) error {
+func supersedeResolutionTx(ctx context.Context, tx directSQL, id, node string, attempt uint32) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE attempt_resolutions SET state = ? WHERE workflow_id = ? AND node_name = ?
 		AND state = ? AND attempt = ? AND decision = ?
 		AND generation = (SELECT r.generation FROM attempt_runs r WHERE r.workflow_id = ?)`,
@@ -378,7 +378,7 @@ func attemptNodeShapeOK(state AttemptState, status NodeStatus, wait int64, hasWa
 }
 
 // checkNodeShapeTx validates, in tx, the journal shape of op's node against the state op left.
-func checkNodeShapeTx(ctx context.Context, tx *sql.Tx, id, node string) error {
+func checkNodeShapeTx(ctx context.Context, tx directSQL, id, node string) error {
 	var (
 		state     int64
 		next      int64
@@ -471,7 +471,7 @@ func (lw *attemptWrite) resolves() bool {
 // beginLedgerWriteTx checks, in tx, that lw may write: its authority's binding active, of the same mode,
 // generation and definition, its anchor at rest, and the journal at the revision the drive read. It returns that
 // revision. The caller then opens the gap with openLedgerAnchorTx.
-func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int64, error) {
+func beginLedgerWriteTx(ctx context.Context, tx directSQL, lw *attemptWrite) (int64, error) {
 	a := lw.auth
 	var (
 		gen, queued, active, committed, anchor int64
@@ -537,7 +537,7 @@ func beginLedgerWriteTx(ctx context.Context, tx *sql.Tx, lw *attemptWrite) (int6
 
 // openLedgerAnchorTx is the one anchor write of a ledger write: the run-level scalars and attempt_rev + 1 together,
 // on the anchor at rest. It opens the gap and must advance the ordinary journal revision from pre by exactly one.
-func openLedgerAnchorTx(ctx context.Context, tx *sql.Tx, id string, d *WorkflowData, pre int64) error {
+func openLedgerAnchorTx(ctx context.Context, tx directSQL, id string, d *WorkflowData, pre int64) error {
 	if err := execOneRow(ctx, tx, "ledger anchor", `UPDATE workflows SET rolling_back = ?, trigger_cause = ?,
 		updated_at = ?, attempt_rev = attempt_rev + 1
 		WHERE id = ? AND attempt_rev = (SELECT committed_rev FROM attempt_runs WHERE workflow_id = ? AND active = 1)`,
@@ -562,7 +562,7 @@ func checkLedgerDigest(ctx context.Context, tx rowQuerier, id, digest string) er
 // checkLedgerChanges validates, in tx, the node shape of every durable node a write may have changed: the operations'
 // nodes, plus the delta's changed nodes and waits (an ordinary sibling has no ledger row and is skipped), or, for a
 // full replacement or a retirement, every durable node. It also checks each requested delta deletion left no row.
-func checkLedgerChanges(ctx context.Context, tx *sql.Tx, id string, seen map[string]bool, changes []shadowEdit, all bool) error {
+func checkLedgerChanges(ctx context.Context, tx directSQL, id string, seen map[string]bool, changes []shadowEdit, all bool) error {
 	if all {
 		rows, err := tx.QueryContext(ctx, `SELECT node_name FROM node_attempts WHERE workflow_id=?`, id)
 		if err != nil {
@@ -615,7 +615,7 @@ func checkLedgerChanges(ctx context.Context, tx *sql.Tx, id string, seen map[str
 // finishLedgerWriteTx applies lw's operations, validates all touched durable nodes, and closes the
 // gap — or, retiring, retires the run in the same compare-and-swap. A run retires only with no attempt open, deferred or
 // blocking.
-func finishLedgerWriteTx(ctx context.Context, tx *sql.Tx, id string, lw *attemptWrite, changes []shadowEdit, full bool) error {
+func finishLedgerWriteTx(ctx context.Context, tx directSQL, id string, lw *attemptWrite, changes []shadowEdit, full bool) error {
 	if lw.requests != nil || (lw.auth.queued && lw.resolves()) {
 		now, err := pendingResolutionsTx(ctx, tx, id)
 		if err != nil {
@@ -901,7 +901,7 @@ func (s *SQLiteStore) bindLedgerRun(f driveFence, id string, expectRev int64, di
 
 // validateLedgerBindingTx checks, in tx, that id's binding can be reopened by a direct drive of this definition:
 // active, direct, the same definition, its anchor at rest, and exactly the durable nodes and policies given.
-func validateLedgerBindingTx(ctx context.Context, tx *sql.Tx, id, digest string,
+func validateLedgerBindingTx(ctx context.Context, tx directSQL, id, digest string,
 	nodes []attemptNodePolicy, wantQueued bool) (*ledgerAuthority, error) {
 	var (
 		gen, queued, active, committed, anchor int64
@@ -1040,7 +1040,7 @@ func (s *SQLiteStore) readLedgerSnapshotOf(id, digest string, nodes []attemptNod
 }
 
 // readAttemptRowsTx reads every durable node's summary of id and checks each against data's journal shape.
-func readAttemptRowsTx(ctx context.Context, tx *sql.Tx, id string, data *WorkflowData) (map[string]attemptRow, error) {
+func readAttemptRowsTx(ctx context.Context, tx directSQL, id string, data *WorkflowData) (map[string]attemptRow, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT node_name, max_attempts, used, reserved, state, next_eligible, gen, decided_at, delay, rebased_for
 		FROM node_attempts WHERE workflow_id = ?`, id)
 	if err != nil {

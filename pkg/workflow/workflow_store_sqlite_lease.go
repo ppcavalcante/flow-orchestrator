@@ -315,7 +315,7 @@ func (s *SQLiteStore) checkJournalFencingLocked(ctx context.Context, tx *sql.Tx,
 
 // checkAnchorRevLocked confirms that a queued ready run's anchor write advanced its journal revision by exactly one.
 // A revision that did not move would leave an earlier rollback proof valid over a changed journal.
-func checkAnchorRevLocked(ctx context.Context, tx *sql.Tx, workflowID string, ar anchorRev) error {
+func checkAnchorRevLocked(ctx context.Context, tx rowQuerier, workflowID string, ar anchorRev) error {
 	if !ar.managed {
 		return nil
 	}

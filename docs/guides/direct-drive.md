@@ -8,9 +8,9 @@ to process a signal or finish cancellation. For jobs already on the queue, use t
 ## Before enabling prepared drives
 
 - Build a `DurableReadyNodes` workflow on a concrete `*workflow.SQLiteStore`.
-  Level execution, store wrappers and prepared graphs with `WithDurableRetry` are
-  unsupported. Ordinary retry waits can be interrupted. For durable node retry budgets,
-  see [Durable node retries](durable-retries.md).
+  Level execution and store wrappers are unsupported. Prepared graphs with
+  `WithDurableRetry` require single-process SQLite. For durable retries across
+  processes use a [top-level queued run](durable-retries.md#queued-runs).
 - Upgrade all writers and let older drivers finish before the first preparation.
   The first successful `PrepareDrive` installs persistent SQLite triggers and records
   `direct_drive.v1`. Older binaries may refuse to open the store. A database guard
@@ -67,6 +67,48 @@ parked workflow.
 Preparation excludes queue-owned IDs and IDs already used for raw execution.
 Once prepared, use `ExecuteDrive` for every pass. Raw `Execute`, `ExecuteResumable`,
 `Tick`, `DeliverAndResume`, manual claims and `Delete` cannot take over a prepared ID.
+
+## Durable node retries
+
+Before the first retry-enabled execution, upgrade every writer and drain older
+processes. The first such pin installs `direct_attempt.v1` and updates the
+prepared write guards in the same transaction that binds the retry policies.
+Older binaries may refuse to open the store. A prepared retry drive uses the
+process-wide lock for its ID. It acquires no lease and runs no heartbeat.
+
+Use the host's durable work list to recover the references with `PrepareDrive`.
+The raw recovery list returned by `AttemptRuns` excludes prepared IDs. Call
+`ExecuteDrive` at startup and after cancellation, signal delivery, a resolution
+request or a timer. It also repairs interrupted attempts and clock reversals.
+Neither `RepairDeferred` nor the ID-only resolution API accepts a prepared ID.
+
+- When the drive parks, use `DriveStatus.NextWake` for the earliest stored retry
+  or timer deadline. Zero means no timed wake. Poll periodically as well, including
+  for external conditions and a clock moving backwards. If a parked retry drive
+  has nothing due, `ExecuteDrive` returns the status and `ErrRunNotDue` without
+  acquiring a new epoch. An external condition can require a poll of user code.
+- A cancellation that wins before reservation spends no attempt. If the engine
+  confirms it never invoked a reserved action, the attempt is spent and closed
+  as abandoned. A lost owner cannot close an attempt. Recovery treats an open
+  reservation as an interrupted attempt whose external outcome is unknown.
+- For `ErrAttemptIndeterminate`, inspect `AttemptSummary` and reconcile the
+  external effect before deciding. A blocking unknown can coexist with
+  `ErrSuspended`. To record a failure decision for the last attempt, call
+  `store.RequestDriveAttemptResolution(ctx, ref, node, attempt, workflow.ResolveFailed, key)`,
+  then call `ExecuteDrive`. Repeat the same key and decision to read the result.
+  A committed stop refuses new decisions and supersedes pending ones.
+- **Check `AttemptSummary` even after settlement** when `DriveStatus.Indeterminate`
+  is true. A stop retains unknown outcomes as `IndeterminateRetained`. Drain
+  confirms the driver's work has returned, without certifying external effects.
+  Keep [idempotency keys](durable-retries.md) stable across attempts and epochs.
+
+### Clocks
+
+Retry and timer deadlines use the workflow clock, which defaults to `SystemClock()`.
+A live handle uses monotonic elapsed time to bound retry delays. After a restart
+the new handle must start from persisted wall time. SQLite timestamps settlement
+using the store clock. [Retention](retention.md) requires its own trusted clock.
+Advancing a workflow clock cannot shorten a retention window.
 
 ## Request cancellation and check drain
 

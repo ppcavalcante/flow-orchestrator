@@ -274,10 +274,6 @@ func TestDirectPin_Preflight(t *testing.T) {
 	b.AddNode("n").WithAction(readyNoop())
 	_, err = readyWF(t, b, s).openDirectDrive(ctx, ref)
 	require.ErrorIs(t, err, ErrValidation)
-	r := readyBuilder().WithWorkflowID(preparedID)
-	r.AddNode("n").WithAction(readyNoop()).WithDurableRetry(ddPolicy(2))
-	_, err = readyWF(t, r, s).openDirectDrive(ctx, ref)
-	require.ErrorIs(t, err, ErrValidation)
 	w := directPinWorkflow(t, s, preparedID, false)
 	stale := ref
 	stale.Generation++

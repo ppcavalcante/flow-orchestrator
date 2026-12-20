@@ -583,7 +583,11 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 					if errors.Is(err, errAdmissionCancelled) {
 						// M26 R4d-3 (C3): refused in its own transaction (nothing committed): the drive is interrupted
 						// for its cancellation pass and keeps what is draining.
-						x.qr.interruptFor(errQueueCancelObserved)
+						if x.direct != nil {
+							x.direct.interrupt(errAdmissionCancelled)
+						} else {
+							x.qr.interruptFor(errQueueCancelObserved)
+						}
 						break
 					}
 					if err != nil {
@@ -631,6 +635,11 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			r = <-results
 		}
 		running--
+		if fault == nil && x.direct != nil && x.ledger != nil {
+			if err := x.direct.check(); err != nil {
+				stop(err)
+			}
+		}
 		if fault == nil && x.qr != nil && !x.qr.a.usable() {
 			stop(fmt.Errorf("%w: %q: this drive lost its queue claim", ErrFencedOut, x.w.WorkflowID)) // result acceptance
 		}
@@ -642,7 +651,7 @@ func (x *readyDrive) run(hostCtx, ctx context.Context, tracer trace.Tracer) erro
 			endDurableSpan(r, 0, false) // the reservation stays open: the next drive closes it Interrupted{crash}
 		}
 		if x.ledger != nil && r.attempt.number != 0 && r.kind != readyFault {
-			kind, hard := x.acceptDurable(r, halted)
+			kind, hard := x.acceptDurable(r, halted || (x.direct != nil && errors.Is(context.Cause(hostCtx), errAdmissionCancelled)))
 			name := r.node.name
 			if x.ledger.pending[len(x.ledger.pending)-1].next == AttemptStateDeferred {
 				delete(launched, name) // it runs again once due
@@ -906,7 +915,7 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 			case own != nil && context.Cause(nctx) == own && errors.Is(err, errAdmissionCancelled): //nolint:errorlint // identity of this scope's marker
 				// The node's own timeout won its context before the cancellation was seen: its failure stands.
 				return readyResult{node: n, kind: readyFailed, err: fmt.Errorf("node %s execution failed: %w", n.name, own)}, true
-			case errors.Is(err, errAdmissionCancelled):
+			case errors.Is(err, errAdmissionCancelled) || err == errDirectStopped: //nolint:errorlint // exact prepared halt
 				// A positive refusal (M26 R4d-3, C3): the run's cancellation, not a loss, timeout or interruption.
 				return readyResult{node: n, kind: readyInterrupted, refused: true, err: fmt.Errorf("node %s: %w", n.name, err)}, true
 			case err != nil && ctx.Err() == nil: // a genuine loss or an unverifiable claim
@@ -946,7 +955,7 @@ func readyAttempts(ctx context.Context, n *Node, snapshot *WorkflowData, allowed
 		case ctx.Err() != nil:
 			// The watcher can win between Started and the first instruction of the worker.
 			// Confirm cancellation under this claim before recording non-invocation.
-			if n.durableRetry != nil && gate != nil && context.Cause(ctx) == errQueueCancelObserved { //nolint:errorlint // exact engine cause
+			if n.durableRetry != nil && gate != nil && (context.Cause(ctx) == errQueueCancelObserved || context.Cause(ctx) == errAdmissionCancelled || (nested != nil && context.Cause(ctx) == errFailFast)) { //nolint:errorlint // exact engine cause
 				if r, stop := gate(nodeCtx); stop {
 					r.gated = true
 					return r

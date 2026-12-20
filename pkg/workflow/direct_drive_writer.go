@@ -99,6 +99,8 @@ func readDirectRevision(ctx context.Context, q rowQuerier, id string) (directRev
 // writer sees only closed rows. This protocol does not sandbox arbitrary
 // SQL with permission to forge the entire authorization sequence.
 type directWrite struct {
+	ledger *attemptWrite
+	bind   []attemptNodePolicy
 	op     directOperation
 	before directRevision
 	data   *WorkflowData
@@ -167,7 +169,15 @@ func (s *SQLiteStore) writeDirectTx(ctx context.Context, q directDB, a directAut
 	next.writer++
 	switch w.op {
 	case directFull, directDelta:
-		if err = w.writeJournal(ctx, q, id); err != nil {
+		switch {
+		case w.bind != nil:
+			err = bindAttemptRunTx(ctx, q, id, false, a.digest, w.bind, nil, unixNanoNow())
+		case w.ledger != nil:
+			err = w.writeAttempts(ctx, q, id)
+		default:
+			err = w.writeJournal(ctx, q, id)
+		}
+		if err != nil {
 			return err
 		}
 		next.journal++
@@ -235,6 +245,10 @@ func (w directWrite) writeJournal(ctx context.Context, q directDB, id string) er
 		id, boolToInt(w.data.IsRollingBack()), int64(w.data.TriggerCause()), unixNanoNow()); err != nil {
 		return err
 	}
+	return w.writeRows(ctx, q, id)
+}
+
+func (w directWrite) writeRows(ctx context.Context, q directDB, id string) error {
 	if w.op == directDelta {
 		edits, err := writeDeltaRowsTx(ctx, q, id, w.delta, w.data)
 		if err != nil {

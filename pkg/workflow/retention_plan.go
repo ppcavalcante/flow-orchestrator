@@ -220,6 +220,9 @@ func (m *memberPlan) validate(ctx context.Context, q sqliteWorkflowQueryer) erro
 		return errIneligible
 	}
 	if authority == "prepared" {
+		if err := checkRetryLink(ctx, q, m.id, true); err != nil {
+			return err
+		}
 		st, e := readDirectStatus(ctx, q, m.id)
 		if e != nil {
 			return e

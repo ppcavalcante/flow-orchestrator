@@ -133,6 +133,7 @@ func classifyDurable(p *DurableRetryPolicy, err error) (dec RetryDecision) {
 // durableLedger is a durable drive's view of its binding: its authority, the journal revision it last committed or
 // read, each durable node's summary as of that revision, and the operations the next write carries.
 type durableLedger struct {
+	direct   *directRun
 	s        *SQLiteStore
 	auth     *ledgerAuthority
 	rev      int64
@@ -226,12 +227,18 @@ func (l *durableLedger) commit(d *WorkflowData) error {
 		return l.save(d)
 	}
 	changed, _ := d.drainDeltaCapture()
+	if l.direct != nil {
+		return l.write(func(lw *attemptWrite) error { return l.direct.writeRetry(lw, d, directDelta, changed) })
+	}
 	return l.write(func(lw *attemptWrite) error { return l.s.saveDeltaLedger(changed, d, l.fence, lw) })
 }
 
 // save writes d whole with the queued operations (rollback level saves and the final save).
 func (l *durableLedger) save(d *WorkflowData) error {
 	d.drainDeltaCapture() //nolint:errcheck,gosec // a full save writes everything; the captured set is obsolete
+	if l.direct != nil {
+		return l.write(func(lw *attemptWrite) error { return l.direct.writeRetry(lw, d, directFull, ChangeSet{}) })
+	}
 	return l.write(func(lw *attemptWrite) error { return l.s.saveLedger(d, l.fence, lw) })
 }
 
@@ -458,7 +465,7 @@ func (w *Workflow) reconcileDurable(d *WorkflowData, l *durableLedger, rebase ma
 	// M26 R4d-3 (C1, C2): a queued run's committed cancellation, with no halt or marker before it, is a stop of its
 	// own: it supersedes every unapplied request, closes deferred work and retains unknowns, even with nothing to
 	// compensate; compensation owed is armed in this same write (the marker), undone only once it is confirmed.
-	cancel := !stopping && l.qr != nil && l.qr.cancelOnly
+	cancel := !stopping && ((l.qr != nil && l.qr.cancelOnly) || (l.direct != nil && l.direct.status.StopTrigger == directStopCancel))
 	stopping = stopping || cancel
 	names := make([]string, 0, len(l.rows))
 	for name := range l.rows {
@@ -809,7 +816,12 @@ func (x *readyDrive) executeDurable(runCtx context.Context, n *Node, snapshot *W
 	if x.qr != nil {
 		admit = x.qr.admitForward // M26 R4d-3 (C3): the exact claim and no committed cancellation, in one read
 	}
-	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, nil, admit)
+	var nested preparedGate
+	if x.direct != nil {
+		nested = x.direct.forward
+		admit = func(ctx context.Context) error { return x.direct.admitAttempt(ctx, n.name, a.number) }
+	}
+	res := readyAttempts(actx, n, snapshot, allowed, nil, x.resumable != nil, nested, admit)
 	if !res.gated {
 		res.elapsed, res.elapsedKnown = int64(time.Since(start)), true
 	}
@@ -822,7 +834,7 @@ func (x *readyDrive) executeDurable(runCtx context.Context, n *Node, snapshot *W
 		switch {
 		case context.Cause(runCtx) == errFailFast: //nolint:errorlint // the coordinator's own cancellation marker
 			res.interruptedBy = InterruptHalt
-		case context.Cause(runCtx) == errQueueCancelObserved: //nolint:errorlint // the queue drive's own marker
+		case context.Cause(runCtx) == errQueueCancelObserved || context.Cause(runCtx) == errAdmissionCancelled: //nolint:errorlint // the queue drive's own marker
 			res.interruptedBy = InterruptCancel // M26 R4d-3: the operator's cancellation, not a host shutdown
 		case x.resumable != nil:
 			res.interruptedBy = InterruptHost

@@ -93,11 +93,8 @@ func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node str
 	if err := validateWorkflowID(id); err != nil {
 		return ResolutionRecord{}, err
 	}
-	switch {
-	case node == "":
-		return ResolutionRecord{}, fmt.Errorf("%w: a resolution request needs a node name", ErrValidation)
-	case attempt == 0 || attempt > MaxDurableAttempts:
-		return ResolutionRecord{}, fmt.Errorf("%w: attempt %d is not an attempt number", ErrValidation, attempt)
+	if err := validateResolutionTarget(node, attempt); err != nil {
+		return ResolutionRecord{}, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -113,27 +110,7 @@ func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node str
 		if err := s.liveLocked(ctx, tx, id, false); err != nil {
 			return err
 		}
-		if len(key) == 0 || len(key) > MaxResolutionKeyBytes {
-			return fmt.Errorf("%w: a resolution key is 1 to %d bytes", ErrValidation, MaxResolutionKeyBytes)
-		}
-		if d != ResolveFailed { // only a new request needs a decision this release supports
-			return fmt.Errorf("%w: resolution %v is not supported", ErrValidation, d)
-		}
-		gen, err := checkResolvableTx(ctx, tx, id, node, attempt)
-		if err != nil {
-			return err
-		}
-		rec.State, rec.RequestedAt = ResolutionPending, time.Unix(0, unixNanoNow()).UTC()
-		res, err := tx.ExecContext(ctx, `INSERT INTO attempt_resolutions (workflow_id, node_name, attempt, generation,
-			decision, key, requested_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, node, attempt, gen, d, []byte(key), rec.RequestedAt.UnixNano(), ResolutionPending)
-		if err != nil {
-			return attemptBoundErr("record a resolution request", classifyTxErr("resolution request", err))
-		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("%w: resolution request of node %q: insert did not affect one row", ErrCorruptData, node)
-		}
-		return nil
+		return insertResolution(ctx, tx, &rec, key)
 	})
 	if err != nil && !errors.Is(err, errFullTxCleanup) {
 		return ResolutionRecord{}, err
@@ -141,9 +118,126 @@ func (s *SQLiteStore) RequestAttemptResolution(ctx context.Context, id, node str
 	return rec, nil // a cleanup failure after the commit: the request is recorded
 }
 
+func validateResolutionTarget(node string, attempt uint32) error {
+	switch {
+	case node == "":
+		return fmt.Errorf("%w: a resolution request needs a node name", ErrValidation)
+	case attempt == 0 || attempt > MaxDurableAttempts:
+		return fmt.Errorf("%w: attempt %d is not an attempt number", ErrValidation, attempt)
+	}
+	return nil
+}
+
+func insertResolution(ctx context.Context, tx directSQL, rec *ResolutionRecord, key string) error {
+	id, node, attempt, d := rec.WorkflowID, rec.Node, rec.Attempt, rec.Decision
+	if len(key) == 0 || len(key) > MaxResolutionKeyBytes {
+		return fmt.Errorf("%w: a resolution key is 1 to %d bytes", ErrValidation, MaxResolutionKeyBytes)
+	}
+	if d != ResolveFailed { // only a new request needs a decision this release supports
+		return fmt.Errorf("%w: resolution %v is not supported", ErrValidation, d)
+	}
+	gen, err := checkResolvableTx(ctx, tx, id, node, attempt)
+	if err != nil {
+		return err
+	}
+	rec.State, rec.RequestedAt = ResolutionPending, time.Unix(0, unixNanoNow()).UTC()
+	res, err := tx.ExecContext(ctx, `INSERT INTO attempt_resolutions (workflow_id, node_name, attempt, generation,
+			decision, key, requested_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, node, attempt, gen, d, []byte(key), rec.RequestedAt.UnixNano(), ResolutionPending)
+	if err != nil {
+		return attemptBoundErr("record a resolution request", classifyTxErr("resolution request", err))
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("%w: resolution request of node %q: insert did not affect one row", ErrCorruptData, node)
+	}
+	return nil
+}
+
+// RequestDriveAttemptResolution records a decision for a prepared drive's
+// last unknown attempt. Repeating the same key and decision returns the
+// recorded state, even after cancellation or retirement. Call ExecuteDrive
+// to apply it. A committed stop supersedes pending requests.
+func (s *SQLiteStore) RequestDriveAttemptResolution(ctx context.Context, ref DriveRef, node string, attempt uint32, d AttemptResolution, key string) (ResolutionRecord, error) {
+	if err := ref.ref.validate(); err != nil {
+		return ResolutionRecord{}, err
+	}
+	if err := validateResolutionTarget(node, attempt); err != nil {
+		return ResolutionRecord{}, err
+	}
+	rec := ResolutionRecord{WorkflowID: ref.WorkflowID(), Node: node, Attempt: attempt, Decision: d}
+	read := func(q directSQL) (bool, error) {
+		st, err := readDirectRef(ctx, q, ref.ref)
+		if err != nil {
+			return false, err
+		}
+		found, err := replayResolutionTx(ctx, q, &rec, key)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			switch {
+			case st.Terminal:
+				return false, fmt.Errorf("%w: drive already settled", ErrValidation)
+			case st.CancelRequested:
+				return false, fmt.Errorf("%w: drive cancellation requested", ErrValidation)
+			case st.StopTrigger != 0:
+				return false, fmt.Errorf("%w: drive already stopping", ErrValidation)
+			}
+		}
+		var gen int64
+		if err = q.QueryRowContext(ctx, "SELECT generation FROM attempt_runs WHERE workflow_id=? AND queued=0", rec.WorkflowID).Scan(&gen); errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		if err != nil {
+			return false, classifyTxErr("prepared resolution binding", err)
+		}
+		var valid bool
+		if err = q.QueryRowContext(ctx, `SELECT attempt_gen IS ?2 AND EXISTS(SELECT 1 FROM attempt_runs ar WHERE ar.workflow_id=?1
+ AND CAST(ar.digest AS BLOB)=direct_drives.def_digest) AND NOT EXISTS(SELECT 1 FROM attempt_resolutions WHERE workflow_id=?1 AND generation<>?2)
+ FROM direct_drives WHERE workflow_id=?1`, rec.WorkflowID, gen).Scan(&valid); err != nil {
+			return false, classifyTxErr("prepared resolution generation", err)
+		}
+		if !valid || gen != 1 {
+			return false, errDirectCorrupt
+		}
+		return found, nil
+	}
+	snapshot := func() (bool, error) {
+		tx, e := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if e != nil {
+			return false, classifyTxErr("prepared resolution snapshot", e)
+		}
+		defer tx.Rollback() //nolint:errcheck // read only
+		return read(tx)
+	}
+	if found, e := snapshot(); e != nil {
+		return ResolutionRecord{}, e
+	} else if found {
+		return rec, nil
+	}
+	err := s.directImmediate(ctx, ref.WorkflowID(), nil, func(q directDB) error {
+		found, e := read(q)
+		if e != nil || found {
+			return e
+		}
+		return insertResolution(ctx, q, &rec, key)
+	})
+	if errors.Is(err, errRetiredID) || errors.Is(err, errDirectCommit) {
+		if found, e := snapshot(); e == nil && found {
+			return rec, nil
+		} else if e != nil {
+			return ResolutionRecord{}, e
+		}
+	}
+	if err != nil && !errors.Is(err, errFullTxCleanup) {
+		return ResolutionRecord{}, err
+	}
+	return rec, nil
+}
+
 // replayResolutionTx fills rec from the recorded request for its attempt, if there is one: the same key and decision
 // replay it, anything else is ErrConflict.
-func replayResolutionTx(ctx context.Context, tx *sql.Tx, rec *ResolutionRecord, key string) (bool, error) {
+func replayResolutionTx(ctx context.Context, tx directSQL, rec *ResolutionRecord, key string) (bool, error) {
 	var (
 		decision, state, requested, seq int64
 		stored                          []byte
@@ -170,7 +264,7 @@ func replayResolutionTx(ctx context.Context, tx *sql.Tx, rec *ResolutionRecord, 
 
 // checkResolvableTx checks that a new request may be recorded for attempt of node in id, and returns the binding's
 // generation the request is made against.
-func checkResolvableTx(ctx context.Context, tx *sql.Tx, id, node string, attempt uint32) (int64, error) {
+func checkResolvableTx(ctx context.Context, tx directSQL, id, node string, attempt uint32) (int64, error) {
 	var gen, active, rolling, atRest int64
 	err := tx.QueryRowContext(ctx, `SELECT r.generation, r.active, COALESCE(w.rolling_back, 0),
 		COALESCE(w.attempt_rev = r.committed_rev, 0)

@@ -256,7 +256,7 @@ func TestPreparedDrive_ReferenceErrors(t *testing.T) {
 
 func TestPreparedDrive_UnsupportedRetryBeforeAcquisition(t *testing.T) {
 	ctx := t.Context()
-	s := driveStore(t, filepath.Join(t.TempDir(), "retry.db"))
+	s := driveStore(t, filepath.Join(t.TempDir(), "retry.db"), workflow.WithMultiProcess())
 	ref, err := s.PrepareDrive(ctx, driveID)
 	require.NoError(t, err)
 	b := driveBuilder(s)
@@ -267,7 +267,7 @@ func TestPreparedDrive_UnsupportedRetryBeforeAcquisition(t *testing.T) {
 	}).WithDurableRetry(workflow.DurableRetryPolicy{
 		MaxAttempts: 2, InitialDelay: time.Second, MaxDelay: time.Second, Factor: 1, PolicyVersion: "v1",
 	})
-	_, err = buildDrive(t, b).ExecuteDrive(ctx, ref)
+	_, err = buildDrive(t, b).WithMultiProcessLocker("host").ExecuteDrive(ctx, ref)
 	require.ErrorIs(t, err, workflow.ErrValidation)
 	st, err := s.DriveStatus(ctx, ref)
 	require.NoError(t, err)
@@ -362,4 +362,33 @@ func TestPreparedDrive_UnknownRefSameDatabase(t *testing.T) {
 	require.NotErrorIs(t, err, workflow.ErrDriveStoreMismatch)
 	_, err = restored.RequestCancel(ctx, later, 1)
 	require.ErrorIs(t, err, workflow.ErrDriveRefStale)
+}
+
+func TestPreparedDrive_ResolveRetry(t *testing.T) {
+	ctx := t.Context()
+	s := driveStore(t, filepath.Join(t.TempDir(), "resolve.db"))
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b := driveBuilder(s)
+	b.AddNode("charge").WithActionFunc(func(ctx context.Context, _ *workflow.WorkflowData) error { cancel(); return ctx.Err() }).WithDurableRetry(workflow.DurableRetryPolicy{
+		MaxAttempts: 1, InitialDelay: time.Second, MaxDelay: time.Second, Factor: 1, PolicyVersion: "v1",
+	})
+	ref, e := s.PrepareDrive(ctx, driveID)
+	require.NoError(t, e)
+	w := buildDrive(t, b)
+	st, e := w.ExecuteDrive(run, ref)
+	require.Error(t, e)
+	require.True(t, st.Indeterminate)
+	require.False(t, st.Terminal)
+	rec, e := s.RequestDriveAttemptResolution(ctx, ref, "charge", 1, workflow.ResolveFailed, "order-123")
+	require.NoError(t, e)
+	require.Equal(t, workflow.ResolutionPending, rec.State)
+	st, e = w.ExecuteDrive(ctx, ref)
+	require.Error(t, e)
+	require.True(t, st.Terminal)
+	require.Equal(t, workflow.DriveFailed, st.Outcome)
+	require.False(t, st.Indeterminate)
+	rec, e = s.RequestDriveAttemptResolution(ctx, ref, "charge", 1, workflow.ResolveFailed, "order-123")
+	require.NoError(t, e)
+	require.Equal(t, workflow.ResolutionApplied, rec.State)
 }

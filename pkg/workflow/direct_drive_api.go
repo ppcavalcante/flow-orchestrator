@@ -75,6 +75,12 @@ type DriveStatus struct {
 	// LastRenewal is the active epoch's latest recorded lease renewal or
 	// zero if none. This timestamp cannot establish ownership.
 	LastRenewal time.Time
+	// NextWake is the earliest stored timer or retry deadline, or zero.
+	// An external input or cancellation may wake the drive sooner.
+	NextWake time.Time
+	// Indeterminate means a blocking or retained unknown exists. Inspect
+	// AttemptSummary even after settlement to reconcile external effects.
+	Indeterminate bool
 }
 
 func (s directStatus) publicStatus() DriveStatus {
@@ -83,7 +89,7 @@ func (s directStatus) publicStatus() DriveStatus {
 		CancelRequested: s.CancelRequested, Reason: s.Reason,
 		Terminal: s.Terminal, Outcome: DriveOutcome(s.Outcome),
 		Drained: s.Drained, DrainedEpoch: s.DrainedEpoch,
-		PredecessorUnknown: s.PredecessorUnknown, LastRenewal: s.LastRenewal,
+		PredecessorUnknown: s.PredecessorUnknown, LastRenewal: s.LastRenewal, NextWake: s.NextWake, Indeterminate: s.Indeterminate,
 	}
 }
 
@@ -102,7 +108,9 @@ func (s *SQLiteStore) PrepareDrive(ctx context.Context, id string) (DriveRef, er
 
 // ExecuteDrive runs or resumes a prepared [DurableReadyNodes] workflow on
 // its concrete [SQLiteStore]. Multi-process drives require [Workflow.WithMultiProcessLocker]
-// on that store. Prepared drives do not support [NodeBuilder.WithDurableRetry].
+// on that store. [NodeBuilder.WithDurableRetry] requires single-process SQLite.
+// A parked retry drive with no due work returns its status and [ErrRunNotDue]
+// without advancing Epoch. Resume it after NextWake or external input.
 // The first acquisition binds the definition. An incompatible resume returns
 // [ErrDefinitionChanged]. A settled replay returns the stored status and nil
 // without executing or reconstructing the previous error.

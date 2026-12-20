@@ -157,12 +157,13 @@ func (w *Workflow) durableTickDue(s *SQLiteStore, now time.Time) (bool, error) {
 	return len(w.dueTimersFrom(snap.data, now)) > 0, nil
 }
 
-// RepairDeferred is the maintenance entry of a durable run (M26 R4b-3c): under the drive's lease it reopens the
+// RepairDeferred is the maintenance entry of a raw durable run (M26 R4b-3c): under the drive's lease it reopens the
 // run's existing binding and commits only its reconciliation — reservations a crash left open, a committed stop's
 // cleanup, the once-per-attempt rebase of a deferral the wall clock contradicts, and the host's pending resolution
 // requests (M26 R4b-3d). It invokes no action or compensation, reserves no attempt and never binds: an id with no
 // binding is ErrNotFound, a retired one ErrAttemptRunBound. repaired reports whether a write committed.
 //
+// Prepared runs use ExecuteDrive for repair and refuse RepairDeferred.
 // DueTimers stays read-only and due-only, so a host services repair independently of it: page AttemptRuns (with
 // wraparound) and call RepairDeferred and Tick for each run periodically, call Execute at startup to recover every
 // run, and call Execute after requesting a resolution, after a repair that reports repaired, or when new work may be

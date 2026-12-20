@@ -85,7 +85,7 @@ const (
 // knownEngineFeatures is every engine_features name this binary implements.
 var knownEngineFeatures = map[string]bool{featureBusinessKey: true, featureChildVersion: true, featureScheduleDecisions: true,
 	featureReadyQueue: true, featureAttemptLedger: true, featureAttemptQueue: true, featureDirectDrive: true, featureRetention: true,
-	featureSagaDebt: true}
+	featureSagaDebt: true, featureDirectAttempt: true}
 
 // admissionSchema runs AFTER the additive ALTERs (the index and triggers reference business_key, which an
 // existing database only gains there). Every statement is IF NOT EXISTS → idempotent on every open.

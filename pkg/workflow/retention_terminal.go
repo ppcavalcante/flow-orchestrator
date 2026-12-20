@@ -116,6 +116,11 @@ func publishMember(ctx context.Context, q directSQL, id string, p terminalProof,
 }
 
 func recordMember(ctx context.Context, q directSQL, id string, p terminalProof, now time.Time) error {
+	if p.authority == "prepared" {
+		if err := checkRetryLink(ctx, q, id, true); err != nil {
+			return err
+		}
+	}
 	// Check the persisted partition independently of the in-memory DAG
 	// result. Only nodes declaring undo are obligations.
 	undo := "[]"
@@ -300,7 +305,7 @@ const memberEvidence = ` SELECT m.id,m.root,m.generation,?2,coalesce(j.rev,0),?3
     AND p.workflow_id IS NULL AND w.workflow_id IS NULL AND coalesce(a.queued,0)=0)
   OR (?3='prepared' AND m.kind='prepared' AND d.state=7 AND d.w_open=0 AND d.active_epoch IS NULL
     AND d.predecessor_unknown=0 AND d.epoch=?2 AND p.epoch=?2 AND p.nonce=?9
-    AND (d.cancel_at IS NULL OR d.drained_epoch=d.epoch) AND w.workflow_id IS NULL AND a.workflow_id IS NULL)
+    AND (d.cancel_at IS NULL OR d.drained_epoch=d.epoch) AND w.workflow_id IS NULL AND (a.workflow_id IS NULL OR (a.queued=0 AND a.generation=1 AND CAST(a.digest AS BLOB)=d.def_digest)))
   OR (m.kind IN('queue','queued') AND w.state=?4 AND w.parked IS NULL AND w.park_reason IS NULL
     AND d.workflow_id IS NULL AND p.workflow_id IS NULL AND coalesce(a.queued,1)=1
     AND ((?3='pending-cancel' AND w.state='cancelled' AND w.attempts=0 AND jr.id IS NULL

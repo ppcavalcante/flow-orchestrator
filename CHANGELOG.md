@@ -12,7 +12,7 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
 
 **Changed:**
 - **A finished durable run is retired** (M26 R4b-3b). When a run with a durable node finishes (success, a halt, or a
-  finished rollback), its final write retires it. Direct drives then return `ErrAttemptRunBound` instead of `nil`,
+  finished rollback), its final write retires it. Raw direct drives then return `ErrAttemptRunBound` instead of `nil`,
   because a finished durable run may have failed. Start new work under a fresh ID; the journal, `AttemptSummary`,
   `AttemptEvents` and resolution replay stay readable. `DeliverSignal` refuses a retired run. `DeliverAndResume` of
   a durable graph binds first and writes the mailbox only for that exact binding.
@@ -34,6 +34,10 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
   `[]`. Empty collections are still copied as empty.
 
 **Added:**
+- **Prepared drives support durable node retries on single-process SQLite.**
+  `DriveStatus` reports `NextWake` and `Indeterminate`. Use `RequestDriveAttemptResolution`
+  for a prepared reference. The [direct-drive guide](docs/guides/direct-drive.md#durable-node-retries)
+  covers the one-way writer upgrade, cancellation and recovery.
 - **Opt-in SQLite family retention** (M26 R7). After a one-way offline cutover and clock
   attestation, use `PruneTerminal` and `ExpireReceipts` for separate bounded maintenance
   passes. The minimum replay window is 24 hours. Retired IDs stay unavailable.
@@ -43,7 +47,7 @@ must be settled before any frozen 1.0, letting them soak across alphas; 1.0 is a
 - **Durable cancellation for unqueued SQLite workflows** (M26 R5b). Use `SQLiteStore.PrepareDrive`
   and `Workflow.ExecuteDrive` with a `DurableReadyNodes` graph. `RequestCancel` records the first
   reason and `DriveStatus` reports settlement, drain and uncertainty about earlier owners.
-  Prepared drives do not yet support `WithDurableRetry`. The first preparation adds row triggers
+  The first preparation adds row triggers
   that affect every write to the guarded engine tables on that store, including claims, heartbeat
   renewals, queue and signal writes. Only delta checkpoints were measured. A local arm64 interleaved
   A/B run of `BenchmarkSQLiteDeepDurable_Delta/delta-batched-wal/depth=1000` took 345 ms before

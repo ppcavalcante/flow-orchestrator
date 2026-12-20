@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -81,6 +82,15 @@ func TestRetention_Census(t *testing.T) {
 		require.NoError(t, s.db.QueryRow("SELECT group_concat(name) FROM pragma_table_xinfo(?)", table).Scan(&cols))
 		require.Equal(t, expected, cols, "review new columns for workflow ID references in %s", table)
 	}
+	// The optional generation is an attempt counter, never a workflow ID.
+	var original, upgraded string
+	const colsSQL = `SELECT group_concat(name) FROM pragma_table_xinfo('direct_drives')`
+	require.NoError(t, s.db.QueryRow(colsSQL).Scan(&original))
+	wf, ref := retryFixture(t, s, preparedID, ddPolicy(1), func(context.Context, *WorkflowData) error { return nil })
+	_, err = wf.ExecuteDrive(t.Context(), ref)
+	require.NoError(t, err)
+	require.NoError(t, s.db.QueryRow(colsSQL).Scan(&upgraded))
+	require.Equal(t, original+",attempt_gen", upgraded)
 	for _, table := range tables {
 		for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
 			var ddl string

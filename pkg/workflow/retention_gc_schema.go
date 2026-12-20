@@ -53,9 +53,18 @@ func purgeDDL() []string {
 
 // Derive the scoped variants from the same definitions used by the lazy
 // installer. The only permitted anchor change is the delete-trigger UPSERT.
-func scopedDirectGuard(ddl string) string {
+func scopedDirectGuard(ddl string, upgraded bool) string {
 	var key string
 	switch strings.Fields(ddl)[5] {
+	case "trg_direct_attempt_events_workflow_id_DELETE", "trg_direct_node_attempts_workflow_id_UPDATE", "trg_direct_attempt_runs_workflow_id_UPDATE":
+		if !upgraded {
+			return ddl
+		}
+		key = "OLD.workflow_id AND EXISTS(SELECT 1 FROM attempt_runs ar WHERE ar.workflow_id=OLD.workflow_id AND ar.active=0 AND ar.queued=0)"
+		if !strings.Contains(ddl, "_DELETE") {
+			key += " AND OLD.workflow_id=NEW.workflow_id AND NEW.removed_through>OLD.removed_through"
+		}
+		return strings.Replace(ddl, "THEN NOT COALESCE((", "THEN NOT EXISTS(SELECT 1 FROM retention_scope WHERE id="+key+") AND NOT COALESCE((", 1)
 	case "trg_direct_workflows_id_DELETE":
 		key = "OLD.id"
 	case "trg_direct_nodes_workflow_id_DELETE", "trg_direct_waits_workflow_id_DELETE", "trg_direct_signals_workflow_id_DELETE", "trg_direct_data_kv_workflow_id_DELETE", "trg_direct_leases_workflow_id_DELETE":
@@ -100,8 +109,12 @@ func migratePurgeGuards(ctx context.Context, q directSQL) error {
 		return err
 	}
 	if prepared {
-		for _, ddl := range directGuards() {
-			if scopedDirectGuard(ddl) != ddl {
+		upgraded, err := directAttemptEnabled(ctx, q)
+		if err != nil {
+			return err
+		}
+		for _, ddl := range driveGuards(upgraded) {
+			if scopedDirectGuard(ddl, upgraded) != ddl {
 				if err := drop(strings.Fields(ddl)[5], ddl); err != nil {
 					return err
 				}

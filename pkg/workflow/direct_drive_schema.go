@@ -228,9 +228,16 @@ func installDirectSchemaIn(ctx context.Context, tx *sql.Conn) error {
 // SQLite's schema change before they can write. Check the actual definition,
 // since IF NOT EXISTS accepts a same-name trigger with a different body.
 func installDirectGuards(ctx context.Context, q directSQL, scoped bool) error {
-	for _, ddl := range directGuards() {
+	upgraded, err := directAttemptEnabled(ctx, q)
+	if err != nil {
+		return err
+	}
+	return verifyDirectGuards(ctx, q, scoped, upgraded)
+}
+func verifyDirectGuards(ctx context.Context, q directSQL, scoped, upgraded bool) error {
+	for _, ddl := range driveGuards(upgraded) {
 		if scoped {
-			ddl = scopedDirectGuard(ddl)
+			ddl = scopedDirectGuard(ddl, upgraded)
 		}
 		if _, err := q.ExecContext(ctx, ddl); err != nil {
 			return classifyTxErr("install direct guard", err)
@@ -250,7 +257,8 @@ func installDirectGuards(ctx context.Context, q directSQL, scoped bool) error {
 
 // The table and column names and all predicates are engine constants.
 // Use CASE so ordinary IDs skip membership lookups even on old connections.
-func directGuards() []string {
+func directGuards() []string { return driveGuards(false) }
+func driveGuards(upgraded bool) []string {
 	guards := make([]string, 0, 51)
 	guard := func(table, key, event, allow string) {
 		member := func(side string) string {
@@ -275,7 +283,11 @@ func directGuards() []string {
 	for _, table := range []string{"work_queue", "ready_runs", "attempt_runs", "node_attempts", "attempt_events", "attempt_resolutions",
 		"admission_receipts", "dispatch_receipts", "schedule_decisions"} {
 		for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
-			guard(table, "workflow_id", event, "0")
+			allow := "0"
+			if upgraded {
+				allow = directAttemptPermission(table, event)
+			}
+			guard(table, "workflow_id", event, allow)
 		}
 	}
 	for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
@@ -306,7 +318,11 @@ func directGuards() []string {
 			guard("leases", "workflow_id", event, "0")
 			guard("signals", "workflow_id", event, `EXISTS(SELECT 1 FROM direct_drives d WHERE d.workflow_id=OLD.workflow_id AND d.w_open=1 AND d.w_op=3)`)
 		} else {
-			guard("signals", "workflow_id", event, `EXISTS(SELECT 1 FROM direct_drives d WHERE d.workflow_id=NEW.workflow_id AND d.cancel_at IS NULL AND d.state<>7 AND d.w_open=0)`)
+			extra := ""
+			if upgraded {
+				extra = " AND (d.attempt_gen IS NULL OR d.stop_trigger IS NULL)"
+			}
+			guard("signals", "workflow_id", event, `EXISTS(SELECT 1 FROM direct_drives d WHERE d.workflow_id=NEW.workflow_id AND d.cancel_at IS NULL AND d.state<>7 AND d.w_open=0`+extra+")")
 			guard("leases", "workflow_id", event, `EXISTS(SELECT 1 FROM direct_lease_steps x WHERE x.workflow_id=NEW.workflow_id AND
     x.owner=NEW.owner_id AND x.token=NEW.fencing_token AND x.expiry=NEW.expiry AND x.rev=NEW.lease_rev)`)
 		}

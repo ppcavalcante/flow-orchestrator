@@ -11,12 +11,14 @@ This guide covers what the engine guarantees, what the host must do, and the lim
 
 - The workflow runs in `DurableReadyNodes` mode.
 - For a direct drive, use a single-process `*SQLiteStore` as `Workflow.Store` without a wrapper.
-  Drive it with `Execute`, `ExecuteResumable`, `Tick` or `DeliverAndResume`. Use `RepairDeferred` to maintain
+  For [prepared drives](direct-drive.md#durable-node-retries) call `ExecuteDrive`
+  for every pass. The raw direct entry points below apply only to unprepared runs.
+  Drive a raw run with `Execute`, `ExecuteResumable`, `Tick` or `DeliverAndResume`. Use `RepairDeferred` to maintain
   an existing run without invoking actions.
 - For a [queued run](#queued-runs), open the store with `WithMultiProcess()` even with a single worker.
   Durable retries are supported only on top-level queue entries. Direct multi-process drives and queued
   children refuse them.
-- Every direct drive of one workflow ID in the process uses the same `Workflow.Locker` (the default in-process locker
+- Every raw direct drive of one workflow ID in the process uses the same `Workflow.Locker` (the default in-process locker
   does).
 
 ```go
@@ -66,9 +68,9 @@ and a queue worker records `DispositionParked`.
 A final failure without `WithContinueOnError` halts the run or starts rollback when the graph has compensations.
 A stop closes pending retries and retains unknown outcomes for external reconciliation.
 
-## The host loop for direct runs
+## The host loop for raw direct runs
 
-The host drives each direct run. `AttemptRuns` lists only active direct bindings. Queue workers handle
+The host drives each raw run. `AttemptRuns` lists only active raw direct bindings. Queue workers handle
 [queued runs](#queued-runs) separately.
 
 1. At startup, page `AttemptRuns` and call `Execute` for each active run. This recovers any attempt a crash left
@@ -112,7 +114,9 @@ rec, err := store.RequestAttemptResolution(ctx, "order-42", "charge", attempt,
 ```
 
 - A successful new request records a pending decision. It starts no drive. A running sibling may still finish.
-  For direct runs, `Execute`, `Tick` or `RepairDeferred` can apply it during reconciliation. If repair consumes the only
+  For prepared runs, use `RequestDriveAttemptResolution` with the full reference in place
+  of the ID. Call `ExecuteDrive` to apply the request or finish a pending stop.
+  For raw direct runs, `Execute`, `Tick` or `RepairDeferred` can apply it during reconciliation. If repair consumes the only
   pending request, call `Execute` to run any released dependents, finish rollback or retire the run.
   For queued runs a pending request makes a parked run eligible for dispatch. A committed cancellation
   or halt blocks new requests and supersedes pending ones during cleanup.
@@ -133,19 +137,21 @@ a success that arrives later.
 
 When a durable run finishes — success, a halt, or a finished rollback — its final write retires it. After that:
 
-- For direct runs, `Execute`, `ExecuteResumable`, `Tick`, `RepairDeferred` and `DeliverAndResume` return
+- For prepared runs, settlement retires the retry ledger atomically. Replay with
+  `ExecuteDrive` returns the stored terminal status.
+- For raw direct runs, `Execute`, `ExecuteResumable`, `Tick`, `RepairDeferred` and `DeliverAndResume` return
   `ErrAttemptRunBound`. For queued runs, terminal settlement retires the ledger in the same transaction.
   A matching specific dispatch of a terminal queue entry returns `ErrRunTerminal`. Use a fresh ID for new work.
 - `Load` (while the journal is kept), `AttemptSummary`, `AttemptEvents` and resolution replay keep working. Use them
   to find the outcome after a lost response.
-- Direct runs leave `AttemptRuns`. You may delete the journal after retirement. The ID stays reserved.
+- Raw direct runs leave `AttemptRuns`. You may delete the journal after retirement. The ID stays reserved.
 
-If a crash interrupts retirement, call `Execute` for a direct run or continue polling for a queued run.
+If a crash interrupts retirement, call `ExecuteDrive` for a prepared run, `Execute` for a raw run or continue polling for a queued run.
 If work was still outstanding, recovery can run actions or compensations.
 
 ## Signals
 
-For a direct run, `DeliverAndResume` takes the drive's lease, binds the run (or validates its binding),
+For a raw direct run, `DeliverAndResume` takes the drive's lease, binds the run (or validates its binding),
 and conditions the mailbox write on that exact binding. A caller with another definition, a retired run or a run with
 a queue entry adds and replaces nothing. Binding, delivery and drive commit separately. If a full mailbox
 rejects delivery after a fresh bind, the ID stays bound and appears in `AttemptRuns`. No action ran in that

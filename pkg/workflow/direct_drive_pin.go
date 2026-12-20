@@ -27,6 +27,7 @@ const (
 // holds unlock through its last owner transaction and all owned calls.
 // unlock never releases a durable lease or acknowledges a drain.
 type directOpening struct {
+	ledger *durableLedger
 	store  *SQLiteStore
 	status directStatus
 	auth   directAuthority
@@ -69,8 +70,8 @@ func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOp
 	if !w.dag.built {
 		return nil, ErrDAGNotBuilt
 	}
-	if w.dag.mode != DurableReadyNodes || w.durableDrive() {
-		return nil, fmt.Errorf("%w: prepared drives need ready nodes without durable retries", ErrValidation)
+	if w.dag.mode != DurableReadyNodes {
+		return nil, fmt.Errorf("%w: prepared drives need ready nodes", ErrValidation)
 	}
 	if err := w.preflightReady(); err != nil {
 		return nil, err
@@ -102,6 +103,14 @@ func (w *Workflow) openDirectDrive(ctx context.Context, ref driveRef) (*directOp
 			o.unlock()
 		}
 	}()
+	if w.durableDrive() {
+		if err = w.prepareRetry(ctx, o); err != nil {
+			return o, err
+		}
+		if o.status.Terminal {
+			return o, nil
+		}
+	}
 	if _, err = rand.Read(o.nonce[:]); err != nil {
 		return nil, err
 	}
@@ -168,6 +177,11 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
 	if mode != 0 && string(digest) != a.digest {
 		return ErrDefinitionChanged
 	}
+	if o.ledger == nil {
+		if err = checkRetryLink(ctx, q, id, false); err != nil {
+			return err
+		}
+	}
 	if st.Epoch == math.MaxInt64 {
 		return errDirectCorrupt
 	}
@@ -179,7 +193,14 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
 	if st.State == directStopping || st.CancelRequested {
 		state = st.State
 	}
-	if err = execOneRow(ctx, q, "pin direct drive", `UPDATE direct_drives SET
+	bind := ""
+	if o.ledger != nil && mode == 0 {
+		if err = o.store.enableDirectAttempt(ctx, q); err != nil {
+			return err
+		}
+		bind = " attempt_gen=1,"
+	}
+	if err = execOneRow(ctx, q, "pin direct drive", `UPDATE direct_drives SET`+bind+`
  mode=?1,def_digest=?2,epoch=?3,active_epoch=?3,state=?4,active_owner=NULLIF(?5,''),active_token=NULLIF(?6,0),
  predecessor_unknown=CASE WHEN active_epoch IS NOT NULL THEN 1 ELSE predecessor_unknown END,
  last_renewal=NULL,renewal_epoch=NULL,renewal_token=NULL
@@ -200,6 +221,12 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
  WHERE direct_pin_receipts.epoch<excluded.epoch`, id, a.epoch, o.nonce[:]); err != nil {
 		return err
 	}
+	if bind != "" {
+		policies, _ := durablePolicies(w.dag)
+		if err = o.store.writeDirectTx(ctx, q, *a, directWrite{op: directFull, data: NewWorkflowData(id), drain: true, bind: policies}); err != nil {
+			return err
+		}
+	}
 	if err = w.loadDirectTx(ctx, q, o); err != nil {
 		return err
 	}
@@ -212,6 +239,11 @@ func (w *Workflow) pinDirectTx(ctx context.Context, q directDB, o *directOpening
 	}
 	if o.status.State != state || o.status.PredecessorUnknown != (st.PredecessorUnknown || st.Active) {
 		return errDirectCorrupt
+	}
+	if o.ledger != nil {
+		if err = w.loadRetry(ctx, q, o); err != nil {
+			return err
+		}
 	}
 	return o.verifyGrant(ctx, q)
 }
@@ -279,6 +311,12 @@ func (o *directOpening) observeGrant(ctx context.Context, q rowQuerier, rev *dir
  AND ((d.mode=1 AND NOT EXISTS(SELECT 1 FROM leases WHERE workflow_id=?1))
  OR (d.mode=2 AND d.active_owner=?10 AND d.active_token=?11 AND EXISTS
  (SELECT 1 FROM leases WHERE workflow_id=?1 AND owner_id=?10 AND fencing_token=?11)))`
+	if o.ledger != nil {
+		query += ` AND EXISTS(SELECT 1 FROM engine_features WHERE name='direct_attempt.v1')
+ AND d.attempt_gen=1 AND EXISTS(SELECT 1 FROM attempt_runs ar JOIN workflows j ON j.id=ar.workflow_id
+ WHERE ar.workflow_id=d.workflow_id AND ar.generation=d.attempt_gen AND ar.active=1 AND ar.queued=0
+ AND CAST(ar.digest AS BLOB)=?6 AND ar.committed_rev=j.attempt_rev)`
+	}
 	if o.store.retention {
 		query += " AND NOT EXISTS(SELECT 1 FROM retired_ids WHERE id=d.workflow_id)"
 	}
