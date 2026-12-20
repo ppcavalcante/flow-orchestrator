@@ -782,3 +782,91 @@ active. Time is abstract.
 | `DirectDriveWIntentAfterAllResults` | witness: intent after every result was recorded; all undone | `NotIntentAfterAllResults` |
 | `DirectDriveWRecoveryDrain` | witness: the incarnation that saw intent is lost; a later one drains | `NotRecoveryDrain` |
 | `DirectDriveWSuccessorDrainUnknown` | witness: a successor drains with the predecessor unknown | `NotSuccessorDrainUnknown` |
+
+## M26 R7d — bounded retirement of terminal families
+
+Three modules extend the existing models. The configurations run sequentially in
+`scripts/formal/run_tlc.sh`. Each `Break` selects one defect. Each `W` keeps the
+guards and negates a history so that a counterexample demonstrates reachability.
+The results cover bounded safety and specific executions. They make no fairness
+or eventual deletion claim.
+
+| Configuration | Distinct states | Scope |
+|---|---:|---|
+| `WorkQueueRetention` | 46,802 | Two competing pruners, two index entries and a changing proof |
+| `WorkQueueRetentionReplay` | 4,278 | Successive claims, lost reply, keyed decision and incremental expiry |
+| `WorkQueueRetentionRecovery` | 880 | Two workers with a scan between lapse and takeover |
+| `WorkQueueRetentionSweep` | 1,379 | Strict cutoff, absolute promise, invalidation and a later sweep |
+| `MPFencingRetention` | 314 | Cutover floor, release, lease deletion and delayed operations |
+| `MPFencingRetentionForced` | 308 | The same allocator under forced ID reuse |
+| `MCM19CompositionRetention` | 220 | Parent and one successful or failing child, at most one crash |
+
+### Queue and receipts
+
+The models assume drained offline activation. First use under the writer after
+cutover can enroll a family. Evidence at bootstrap or sticky prior use excludes
+it. Enrollment uses no ID prefix. In the scan arm the first page probes a
+three-unit family against a two-unit budget. The next page selects a fitting
+family. The writer checks for cancellation of the maintenance call, proof
+replacement, external references, clock distrust, a raised minimum or a
+competing retirement. Queue cancellation has its own transition.
+
+`Released` checks the surviving owner and the terminal writer's actual receipt
+at retirement. After dependent GC it uses a snapshot of the settlement.
+`BreakOwner` retains the owner at exit. `BreakUndrained` publishes in
+`ReclaimCancels`, where the reclaimer owns the lease and has no terminal
+settlement. Both violate `Released`. The two-worker witness scans a parked
+claim after lapse. Another worker takes over, settles and releases. Only a
+fresh watermark reaches the new proof. A superseded open receipt also excludes
+publication, but that guard is conservative and unchecked here: no seeded break
+removes it, and the harm from a fenced old worker is covered by the MPFencing floor.
+The stale-scan watermark check in the recovery arm is likewise only a reachability
+witness (`WReclaimed`), because a lapsed scan's zero cutoff refuses the page anyway. The replay arm checks the exact earlier parked and later terminal
+receipts, including a lost reply. The original R6 `ReportIsOwnTransition`
+and `OnlyTheCurrentClaimIsOpen` apply until dependent GC starts. The keyed
+admission survives retirement. Expiring its payload preserves the permanent
+refusal of the old ID.
+
+A tick is one day. Each sweep freezes trusted time N and cutoff C equal to
+the smaller of FinishedBefore and N. The terminal timestamp T must satisfy
+T < C even if the clock advances before the writer starts. In the sweep arm
+the old proof promises day six (day three plus three days). A replacement
+proof with an earlier terminal timestamp of day two keeps that absolute
+promise. `BreakPromise` permits removal at day five. The later sweep has a
+fresh watermark and larger budget. Separate witnesses show the formerly
+oversized family fitting and the republished candidate being rediscovered.
+Distrust suspends both retirement and expiry.
+
+### Fencing and composition
+
+The cutover high-water mark is zero or two. Both absent-row allocators share
+one abstract allocation. Ordinary takeover uses the inherited `Claim` and
+`LeaseLapse`. The bootstrap stress case injects a delayed operation holding a
+token in 1..cut for an absent lease. This tests the allocator independently
+of offline drain. `BreakBootstrap` allows that delayed operation to overwrite
+a successor. Both `Forced` and `BreakFloor` bypass the permanent marker once
+after expiry. Only the latter skips folding the deleted token into the floor.
+`NoOldIncarnationWrite` detects the delayed payload even when the numeric
+tokens coincide. `BreakMarker` exposes a delayed id-only signal. The previous
+`BreakLapse` checked only a simulated owner flag. The queue recovery arm now
+tests the actual owner and missing terminal settlement at deletion.
+
+The M19 model follows a real spawn and the parked parent journal. Child
+completion may precede the park checkpoint. A lost notification can be
+redelivered on recovery. A crash after volatile Finish and before Save
+requires another read of the result. The terminal parent checkpoint cites
+the exact consumed child proof. `BreakUndelivered` selects the child proof
+during a lost notification. `BreakStale` ignores a newer child proof. Both
+violate `Discharged`. The child-only deletion leaves the parent's actual
+waiting edge pointing at a missing row and violates `LiveEdge`.
+
+### Scope of the checks
+
+`Origin`, `TrustedOnly`, `GCTrusted` and `CurrentProof` are proxies for the
+first-use census, clock trust (for retirement and for expiry) and exact
+publication checks. No clock jump is modelled. External dependencies use a
+bounded blocker field. Row costs, manifest verification and the atomic family
+writer are abstractions. Implementation tests cover the detailed SQL guards,
+partial failures, overflow, ConfirmClock and cumulative monotonic elapsed
+time. R7a tests also cover CompensationFailed as a finished rollback. That
+outcome has no distinct transition here.
