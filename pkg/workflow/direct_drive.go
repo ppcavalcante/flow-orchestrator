@@ -320,6 +320,20 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 	if err := validateDirectID(id); err != nil {
 		return driveRef{}, err
 	}
+	// The live-only writer refuses a pruned ID. The immutable terminal
+	// reference is still replayable without acquiring that writer.
+	var activeRef driveRef
+	if s.retention {
+		st, err := readDirectStatus(ctx, s.db, id)
+		if err == nil {
+			if st.Terminal {
+				return st.Ref, nil
+			}
+			activeRef = st.Ref
+		} else if !errors.Is(err, errDriveRefStale) {
+			return driveRef{}, err
+		}
+	}
 	var ref driveRef
 	err := s.directImmediate(ctx, id, nil, func(q directDB) error {
 		kind, e := directKind(ctx, q, id)
@@ -386,6 +400,12 @@ func (s *SQLiteStore) prepareDirectDrive(ctx context.Context, id string) (driveR
 		}
 		return nil
 	})
+	if errors.Is(err, errRetiredID) && activeRef != (driveRef{}) {
+		// Settlement and pruning won after the initial read.
+		if st, e := s.driveStatus(ctx, activeRef); e == nil && st.Terminal {
+			return st.Ref, nil
+		}
+	}
 	if errors.Is(err, errDirectCommit) {
 		if st, e := readDirectStatus(ctx, s.db, id); e == nil {
 			return st.Ref, nil
